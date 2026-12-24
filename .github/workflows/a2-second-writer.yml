@@ -1,0 +1,39 @@
+name: a2-second-writer
+
+# Probe A2: can a second writer (GitHub Actions' own token) create a branch under epic/*?
+on:
+  push:
+    branches: [probe/a2-dry, probe/a2-run]
+
+permissions:
+  contents: read
+
+jobs:
+  second-writer:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Create the target branch at main
+        env:
+          PROBE_BRANCH: ${{ github.ref_name }}
+          TRIGGER_ACTOR: ${{ github.actor }}
+        run: |
+          case "$PROBE_BRANCH" in
+            probe/a2-dry) target=refs/heads/probe/a2-dry-target ;;
+            probe/a2-run) target=refs/heads/epic/22 ;;
+            *) echo "unexpected branch"; exit 1 ;;
+          esac
+          sha=$(git rev-parse origin/main)
+          echo "pushing actor: github-actions[bot] via GITHUB_TOKEN (run triggered by $TRIGGER_ACTOR)"
+          echo "target: $target"
+          echo "sha: $sha"
+          set +e
+          git push origin "$sha:$target" 2>&1
+          code=$?
+          echo "git exit: $code"
+          exit "$code"
