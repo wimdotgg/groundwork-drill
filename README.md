@@ -1,5 +1,7 @@
 # groundwork
 
+This copy is the disposable drill repository.
+
 A template and rules kit for GitHub. AI agents plan, build, review and merge work. Deterministic gates (CI checks, rulesets, a merge queue) decide what lands. One human owner sets the goals and approves the risky steps. Status: `0.x`.
 
 ## Who it is for
