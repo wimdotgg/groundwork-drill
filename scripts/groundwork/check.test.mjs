@@ -273,7 +273,7 @@ function githubReadbackRules(ruleset) {
   });
 }
 
-test('#366 AC5: real branch rulesets expose only read-back extras and unreadable bypass actors', async () => {
+test('#370 AC1: real branch rulesets match the read-back except unreadable bypass actors', async () => {
   const desired = await loadDesiredState({ root: REAL_ROOT });
   desired.rulesets = desired.rulesets.filter((ruleset) => ['epic-branches', 'main'].includes(ruleset.name));
   const liveRulesets = desired.rulesets.map((ruleset) => {
@@ -285,15 +285,18 @@ test('#366 AC5: real branch rulesets expose only read-back extras and unreadable
   const live = { rulesets: { readable: true, value: liveRulesets } };
   const context = { repoKind: 'control', config: CONFIG, signals: { kitInstalled: true, codeScanningConfigured: true, pass2Ran: true } };
   const rows = compareStates(desired, live, context).filter((row) => row.section === 'rulesets');
-  const parameter = 'rules.pull_request.require_extra_approval_for_unattributed_changes';
+  const parameter = 'require_extra_approval_for_unattributed_changes';
   assert.deepEqual(rows.filter((row) => row.result !== 'match').map((row) => row.key).sort(), [
-    'epic-branches.bypass_actors', `epic-branches.${parameter}`, 'main.bypass_actors', `main.${parameter}`,
+    'epic-branches.bypass_actors', 'main.bypass_actors',
   ]);
   for (const name of ['epic-branches', 'main']) {
+    const ruleset = desired.rulesets.find((ruleset) => ruleset.name === name);
+    const pullRequest = ruleset.rules.find((rule) => rule.type === 'pull_request');
+    assert.equal(pullRequest.parameters[parameter], true);
     assert.equal(rows.find((row) => row.key === `${name}.bypass_actors`).result, 'unreadable');
-    const extra = rows.find((row) => row.key === `${name}.${parameter}`);
-    assert.equal(extra.result, 'extra');
-    assert.equal(extra.live, true);
+    const match = rows.find((row) => row.key === `${name}.rules.pull_request`);
+    assert.equal(match.result, 'match');
+    assert.equal(match.live.parameters[parameter], true);
     assert.equal(rows.some((row) => row.key.endsWith('required_reviewers')), false);
     assert.equal(rows.some((row) => row.key.endsWith('dismissal_restriction')), false);
   }
