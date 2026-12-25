@@ -4,8 +4,8 @@ import { spawnSync } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { createFixtureClient } from '../lib/github.mjs';
-import { deriveStatus } from '../lib/issue-model.mjs';
-import { hasMarker } from '../lib/markdown.mjs';
+import { deriveStatus, parseFooter } from '../lib/issue-model.mjs';
+import { hasMarker, hasMarkerLine } from '../lib/markdown.mjs';
 import { parseArguments, release, ReleaseRefusal } from './release.mjs';
 
 const REPO = { owner: 'o', repo: 'r' };
@@ -102,6 +102,19 @@ test('decision label: matching is case-insensitive', async () => {
   });
   assert.equal((await run(client, 'decision')).changed, false);
   assert.deepEqual(writes, []);
+});
+
+test('decision: a quoted marker does not suppress the real marker above the footer', async () => {
+  const quoted = prBody().replace('Gotchas:     footer stays last', `Gotchas:     \`${MARKER}\``);
+  const opener = prBody().replace(FOOTER, `## Review log\n- \`<!--\`\n\n${FOOTER}`);
+  for (const original of [quoted, opener, `${prBody()}\n<!-- open`, `${prBody()}\n~~~`, `${quoted}\n<!-- closed -->`]) {
+    const { client, writes } = decisionClient({ [PULLS]: ok([pull({ body: original })]), [PATCH_PULL]: ok({}) });
+    await run(client, 'decision');
+    const { body } = writes[0].body;
+    assert.equal(hasMarkerLine(body, 'released'), true);
+    assert.equal(body.split('\n').filter((line) => line === MARKER).length, 1);
+    assert.equal(parseFooter(body)?.session, SESSION);
+  }
 });
 
 test('decision: a ready PR is converted to draft first, then marked', async () => {

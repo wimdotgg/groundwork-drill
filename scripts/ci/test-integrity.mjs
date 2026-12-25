@@ -114,21 +114,32 @@ function parsePatch(patch) {
 
 const viewFor = (hunk, marker) => hunk.filter((entry) => entry.marker === ' ' || entry.marker === marker);
 
-const QUOTED = String.raw`'(?:\\[\s\S]|[^'\\\n])*(?:'|(?=\n|$))|"(?:\\[\s\S]|[^"\\\n])*(?:"|(?=\n|$))`;
-const TEMPLATE = '`(?:\\\\[\\s\\S]|[^`\\\\])*(?:`|$)';
+const QUOTED = String.raw`'(?:\\(?:[\s\S]|$)|[^'\\\n])*(?:'|(?=\n|$))|"(?:\\(?:[\s\S]|$)|[^"\\\n])*(?:"|(?=\n|$))`;
+const TEMPLATE = '`(?:\\\\(?:[\\s\\S]|$)|[^`\\\\])*(?:`|$)';
 // Regex classes are capped at 200 characters: without a cap, many unclosed ones on a line take quadratic time.
 const TOKEN_PATTERNS = {
   javascript: new RegExp(String.raw`//[^\n]*|/\*[\s\S]*?(?:\*/|$)|${QUOTED}|${TEMPLATE}|/(?<!\*\/)(?<!(?:\+\+|--)\s*\/)(?<=(?:[([{=,:;!&|?+\-*%^~<>]|\breturn|^|\n)\s*/)(?:\\[^\n]|\[(?:\\[^\n]|[^\]\\\n]){0,200}\]|[^/\\\n\[])*(?:/|[^\n]*)`, 'g'),
   python: new RegExp(String.raw`'''[\s\S]*?(?:'''|$)|"""[\s\S]*?(?:"""|$)|#[^\n]*|${QUOTED}`, 'g'),
 };
 const KEY_PATTERN = /(?:\b(?:skip|todo)\b|(['"])(?:skip|todo)\1|\[\s*(['"])(?:skip|todo)\2\s*\])\s*:/g;
+function maskToken(token) {
+  if (/^(['"])\w+\1$/.test(token)) return token;
+  const quote = /['"`]/.test(token[0]) ? token[0] : null;
+  return token.replace(/[^\n]/g, (character, position) => {
+    const tokenBoundary = position === 0 || position === token.length - 1;
+    return character === quote && tokenBoundary ? character : ' ';
+  });
+}
+
 function maskText(text, language, scan = { starts: {} }) {
   return text.replace(TOKEN_PATTERNS[language], (token, index) => {
     const delimiter = language === 'javascript' ? (token[0] === '`' ? '`' : null) : /^(?:'''|""")/.exec(token)?.[0] ?? null;
     if (delimiter) scan.starts[delimiter] ??= index;
     scan.lastDelimiter = delimiter;
     scan.lastClosed = delimiter && token.length >= delimiter.length * 2 && token.endsWith(delimiter);
-    return /^(['"])\w+\1$/.test(token) ? token : token.replace(/[^\n]/g, ' ');
+    // No later slash on the line: a division or a closing tag, not a regular expression.
+    if (token[0] === '/' && token[1] !== '*' && !token.includes('/', 1)) return `/${maskText(token.slice(1), language)}`;
+    return maskToken(token);
   });
 }
 
@@ -177,10 +188,10 @@ function hunkCounts(hunk, language, rules) {
 const lexicalCounts = (hunks, language, rules) => hunks.map((hunk) => hunkCounts(hunk, language, rules))
   .reduce((sum, counts) => ({ lost: sum.lost + counts.lost, gained: sum.gained + counts.gained }), { lost: 0, gained: 0 });
 
-function previousSignificant(text, index) {
+function previousSignificantIndex(text, index) {
   let cursor = index - 1;
   while (cursor >= 0 && /\s/.test(text[cursor])) cursor -= 1;
-  return text[cursor];
+  return cursor;
 }
 
 function addedKeyEntries(view, language, startMode) {
@@ -193,9 +204,10 @@ function addedKeyEntries(view, language, startMode) {
   let line = 0;
   for (const match of masked.matchAll(KEY_PATTERN)) {
     while (lineStarts[line + 1] <= match.index) line += 1;
-    const previous = previousSignificant(masked, match.index);
+    const previousIndex = previousSignificantIndex(masked, match.index);
+    const previous = masked[previousIndex];
     const lineStart = lineStarts[line];
-    if (previous === '?' || !['{', ','].includes(previous) && !/^\s*$/.test(masked.slice(lineStart, match.index))) continue;
+    if (previous === '?' || !['{', ','].includes(previous) && previousIndex >= lineStart) continue;
     const colonLine = line + (match[0].match(/\n/g) ?? []).length;
     const entry = view[line].marker === '+' ? view[line] : view[colonLine];
     if (entry.marker === '+') entries.add(entry);

@@ -7,9 +7,10 @@ import { sameLogin } from '../lib/trust.mjs';
 import {
   TITLE_TYPES, claimCommitMessage, findNearestEpic, isValidAgent, isValidSessionId, leaseState, loadIssueFacts,
   parseClaimCommit, parseConventionalTitle, parseFooter, resolveBase,
+  footerAnalysis, footerRefusal,
 } from '../lib/issue-model.mjs';
 import { unmetReadiness } from './next.mjs';
-import { fillTemplate, findClosingRefs, hasMarker, removeMarker, templateSection } from '../lib/markdown.mjs';
+import { fillTemplate, findClosingRefs, hasMarkerLine, removeMarkerLine, stripCommentsAndFences, templateSection } from '../lib/markdown.mjs';
 import './token.mjs'; // exits on an unsupported Node before the script runs
 
 /** @typedef {import('../lib/github.mjs').GitHubClient} GitHubClient */
@@ -99,7 +100,7 @@ async function findHeldDrafts(context) {
       && pull.head?.ref?.startsWith('issue/')
       && pull.head.ref !== issueBranch(number)
       && isOurPull(context, pull)
-      && !hasMarker(pull.body ?? '', 'released')
+      && !hasMarkerLine(pull.body ?? '', 'released')
       && footerSession(pull.body) === session)
     .map((pull) => pull.number);
 }
@@ -133,7 +134,7 @@ async function headIsOwnClaimCommit(context, sha) {
 }
 
 async function branchBelongsToSession(context, sha, openPull) {
-  if (openPull) return !hasMarker(openPull.body ?? '', 'released') && footerSession(openPull.body) === context.session;
+  if (openPull) return !hasMarkerLine(openPull.body ?? '', 'released') && footerSession(openPull.body) === context.session;
   return headIsOwnClaimCommit(context, sha);
 }
 
@@ -166,12 +167,29 @@ async function postComment({ client, repo }, issueNumber, body) {
 const formatFooter = (agent, session) => `Agent: ${agent} · session ${session}`;
 const labelNames = (pull) => (pull.labels ?? []).map((label) => (typeof label === 'string' ? label : label?.name));
 
-/** Puts the new footer last, under a `---` break, which the footer parsers need; a body without a footer gets both appended. */
+const FOOTER_TEXT = /Agent: \S+ · session (?:(?!<!--)\S)+/;
+function withoutFooter(line) {
+  if (FOOTER_TEXT.test(line)) return line.replace(FOOTER_TEXT, '');
+  return FOOTER_TEXT.test(stripCommentsAndFences(line)) ? '' : null;
+}
+
+/** Drops every visible footer and its break, then puts the new footer last under one break. */
 function rewriteFooter(body, agent, session) {
-  const lines = String(body ?? '').trimEnd().split(/\r?\n/);
-  if (footerSession(body) !== null) lines.pop();
+  let lines = String(body ?? '').replace(/\r\n?/g, '\n').split('\n');
+  let { visible } = footerAnalysis(body);
+  for (let index = lines.length - 1; index >= 0 && visible > 0; index -= 1) {
+    const kept = withoutFooter(lines[index] ?? '');
+    if (kept === null) continue;
+    const candidate = [...lines];
+    candidate.splice(index, 1, ...(kept.trim() === '' ? [] : [kept]));
+    if (kept.trim() === '' && candidate[index - 1] === '---') candidate.splice(index - 1, 1);
+    const analysis = footerAnalysis(candidate.join('\n'));
+    if (analysis.visible >= visible) continue;
+    lines = candidate;
+    visible = analysis.visible;
+  }
   while (lines.length > 0 && lines.at(-1).trim() === '') lines.pop();
-  if (lines.at(-1)?.trim() !== '---') lines.push('', '---');
+  if (lines.at(-1) !== '---') lines.push('', '---');
   return `${[...lines, formatFooter(agent, session)].join('\n')}\n`;
 }
 
@@ -184,7 +202,7 @@ async function isTakeoverCandidate({ client, repo, config, now }, pull, issue) {
     .map((comment) => comment.created_at)
     .sort();
   const lease = leaseState({
-    draft: true, released: hasMarker(pull.body ?? '', 'released'), createdAt: pull.created_at, lastAgentCommentAt: agentTimes.at(-1) ?? null,
+    draft: true, released: hasMarkerLine(pull.body ?? '', 'released'), createdAt: pull.created_at, lastAgentCommentAt: agentTimes.at(-1) ?? null,
   }, { config, now, claimCommentAt: null, claimCommitAt: null });
   return lease.expired || lease.released;
 }
@@ -222,6 +240,14 @@ async function moveRefToTakeover({ client, repo, number, session }, headSha, tre
   }
 }
 
+function takeoverRefusal(number, analysis) {
+  const kind = analysis.kind === 'comment' ? 'comment' : 'code fence';
+  const closer = analysis.kind === 'comment' ? '-->' : 'the closing fence';
+  const view = `node scripts/agent/token.mjs exec -- gh pr view ${number} --json body --jq .body`;
+  const edit = `node scripts/agent/token.mjs exec -- gh pr edit ${number} --body-file <file>`;
+  return `PR #${number} cannot be taken over: an unclosed ${kind} starting on body line ${analysis.tailStart + 1} of the current PR body would hide the new footer; close it with ${closer} directly after the text it belongs to; fetch the body into a file with \`${view}\`, then save it with \`${edit}\`; then rerun claim`;
+}
+
 /**
  * Takeover per 6.4. The PR body is rewritten before the comment: the comment restarts the lease, so a comment
  * first and then a crash would leave the PR under the old footer for the rest of the configured lease (default 4 hours), owned by nobody.
@@ -233,12 +259,18 @@ async function takeOver(context, branchSha, pull, issue) {
   if (!await isTakeoverCandidate(context, pull, issue)) return held;
   const headCommit = (await client.request('GET', apiPath(`${REPO_PATH}/git/commits/{branchSha}`, repoParams(repo, { branchSha })))).data;
   if (isRecentForeignTakeover(context, headCommit)) return held;
-  const strippedBody = removeMarker(pull.body ?? '', 'released');
+  const strippedBody = removeMarkerLine(pull.body ?? '', 'released');
   const takeoverComment = renderComment(templates, 'PR takeover', {
     issue: number, session, 'previous session': footerSession(strippedBody) ?? UNKNOWN_SESSION,
   });
-  if (!await moveRefToTakeover(context, branchSha, headCommit.tree.sha)) return held;
   const body = rewriteFooter(strippedBody, agent, session);
+  if (parseFooter(body)?.session !== session) {
+    const analysis = footerAnalysis(pull.body ?? '');
+    const reason = analysis.tailStart === -1
+      ? footerRefusal(body, pull.number) : takeoverRefusal(pull.number, analysis);
+    return { exitCode: EXIT_ERROR, reason };
+  }
+  if (!await moveRefToTakeover(context, branchSha, headCommit.tree.sha)) return held;
   await client.request('PATCH', apiPath(`${REPO_PATH}/pulls/{pullNumber}`, repoParams(repo, { pullNumber: pull.number })), { body: { body } });
   await postComment(context, pull.number, takeoverComment);
   return { exitCode: EXIT_CLAIMED, pr: pull.number, mode: 'takeover' };

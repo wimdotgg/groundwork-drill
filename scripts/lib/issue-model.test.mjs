@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
 import { GitHubError, createFixtureClient } from './github.mjs';
 import * as model from './issue-model.mjs';
 import {
@@ -638,6 +639,13 @@ test('loadIssueFacts: draft PR with agent comments and the released marker', asy
     headRepo: 'acme/app', createdAt: '2026-01-01T02:00:00Z', lastAgentCommentAt: '2026-01-01T05:00:00Z', labels: ['needs-decision'],
   });
   assert.equal(facts.claimCommitAt, null);
+  const quoted = await load({
+    [`GET ${REPO}/pulls?head=acme:issue/5&per_page=100&state=all`]: found([
+      { number: 7, state: 'open', draft: true, created_at: '2026-01-01T02:00:00Z', head: { ref: 'issue/5', repo: { full_name: 'acme/app' } }, body: 'state\n`<!-- groundwork:released -->`' },
+    ]),
+    [`GET ${REPO}/issues/7/comments?per_page=100`]: found([]), 'POST /graphql': mergeQueueReply(false),
+  });
+  assert.equal(quoted.pr.released, false);
 });
 
 test('loadIssueFacts: merged PR is closed and merged, and skips the merge-queue read', async () => {
@@ -850,4 +858,68 @@ test('parseFooter rejects a missing break, a trailing line, a bad agent and no b
   assert.equal(parseFooter('x\n---\n## More\ntext\nAgent: a/b · session s1\n'), null);
   assert.equal(parseFooter('x\n---\nAgent: a/b · session s1\n---\nmore\n'), null);
   assert.equal(parseFooter(null), null);
+});
+
+const VISIBLE_FOOTER = '---\nAgent: sonnet/claude-code · session w87-a1';
+const OTHER_FOOTER = '---\nAgent: a/b · session other';
+const expectedFooter = { agent: 'sonnet/claude-code', session: 'w87-a1' };
+
+test('parseFooter rejects an only footer hidden by an unclosed comment or fence', () => {
+  for (const [kind, opener] of [['comment', '<!-- note'], ['fence', '```']]) {
+    const body = `text\n${opener}\n${VISIBLE_FOOTER}`;
+    assert.equal(parseFooter(body), null, kind);
+    const refusal = model.footerRefusal(body, 7);
+    assert.match(refusal, new RegExp(`unclosed ${kind}.*line 2`), kind);
+    assert.match(refusal, /close/, kind);
+    assert.ok(refusal.includes('node scripts/agent/token.mjs exec -- gh pr edit 7 --body-file <file>'), kind);
+    assert.equal(refusal.split('\n').length, 1, kind);
+  }
+});
+
+test('parseFooter rejects a second footer in the hidden tail and multiple visible footers', () => {
+  for (const opener of ['<!-- note', '~~~']) {
+    for (const breakLine of ['---', ' ---', '--- ']) {
+      const body = `text\n${VISIBLE_FOOTER}\n${opener}\n${breakLine}\nAgent: a/b · session other`;
+      assert.equal(parseFooter(body), null, `${opener} ${breakLine}`);
+      assert.match(model.footerRefusal(body, 7), /second Agent footer.*keep one/);
+    }
+  }
+  for (const body of [`text\n---\nAgent: a/b · session one\nAgent: a/b · session two`, `text\n${VISIBLE_FOOTER}\n${OTHER_FOOTER}`]) {
+    assert.equal(parseFooter(body), null);
+    const refusal = model.footerRefusal(body, 7);
+    assert.match(refusal, /visible Agent footers.*keep one.*last lines/);
+    assert.match(refusal, /newest claim or takeover comment/);
+    assert.ok(refusal.includes('gh pr edit 7 --body-file <file>'));
+  }
+});
+
+test('parseFooter accepts one visible footer followed by a hidden tail without another footer', () => {
+  for (const opener of ['<!-- forgotten', '```']) {
+    assert.deepEqual(parseFooter(`text\n${VISIBLE_FOOTER}\n${opener}`), expectedFooter, opener);
+  }
+});
+
+test('parseFooter ignores footers quoted in closed comments and fences on either side', () => {
+  const quoted = [`<!--\n${OTHER_FOOTER}\n-->`, `~~~\n${OTHER_FOOTER}\n~~~`];
+  for (const quote of quoted) assert.deepEqual(parseFooter(`${quote}\n${VISIBLE_FOOTER}\n${quote}`), expectedFooter, quote);
+});
+
+test('parseFooter keeps honest template, marker, prose, table, rule and CRLF bodies', async () => {
+  const template = await readFile(new URL('../../.github/pull_request_template.md', import.meta.url), 'utf8');
+  const filled = template.replaceAll('<agent>', 'sonnet/claude-code').replaceAll('<session>', 'w87-a1').replace(/<[^>]+>/g, 'filled');
+  const controls = [
+    filled,
+    `<!-- groundwork:released -->\n---\n<!-- groundwork:claim -->\nAgent: sonnet/claude-code · session w87-a1`,
+    `Agent: in prose\n| Agent: | value |\n---\nrule\n${VISIBLE_FOOTER}`,
+    `    ---\n    Agent: a/b · session other\n${VISIBLE_FOOTER}`,
+    `text\r\n${VISIBLE_FOOTER.replaceAll('\n', '\r\n')}\r\n`,
+  ];
+  for (const body of controls) assert.deepEqual(parseFooter(body), expectedFooter);
+});
+
+test('footerRefusal explains a missing footer in one line', () => {
+  const refusal = model.footerRefusal('text', 7);
+  assert.match(refusal, /no Agent footer at its end outside comments and fences.*newest claim or takeover comment.*gh pr edit 7 --body-file <file>/);
+  assert.match(refusal, /gh pr edit 7 --body-file <file>`; then rerun the command$/);
+  assert.equal(refusal.includes('\n'), false);
 });

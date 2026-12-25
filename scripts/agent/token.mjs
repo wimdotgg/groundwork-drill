@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
 import { createSign } from 'node:crypto';
+import { accessSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -43,6 +44,25 @@ function windowsStorePath({ env, platform, slug }, suffix) {
   if (platform !== 'win32' || !env.APPDATA) return undefined;
   return path.win32.join(env.APPDATA, 'groundwork', `${slug}${suffix}`);
 }
+
+function sourceConfigured(file, checkAccess) {
+  if (!file) return false;
+  try {
+    checkAccess(file);
+    return true;
+  } catch (error) {
+    return error.code !== 'ENOENT';
+  }
+}
+
+/** Only an absent source can be skipped; a present but broken source must keep the existing failure. */
+export function credentialSourcesConfigured(sources, checkAccess = accessSync) {
+  const client = Boolean(sources.env[CLIENT_ID_VARIABLE]) || sourceConfigured(windowsStorePath(sources, '.json'), checkAccess);
+  const key = Boolean(sources.env[KEY_FILE_VARIABLE]) || sourceConfigured(windowsStorePath(sources, '.pem.dpapi'), checkAccess);
+  return client && key;
+}
+
+const isAutomaticCheckpoint = (rest) => rest.length === 4 && rest[1] === 'node' && rest[2] === 'scripts/agent/checkpoint.mjs' && rest[3] === '--auto';
 
 /**
  * @param {KeySources} sources
@@ -184,6 +204,10 @@ async function main(argv) {
     env: process.env, platform: process.platform, slug,
     readText: (file) => readFile(file, 'utf8'), decryptDpapi: decryptWithPowershell,
   };
+  if (!isCredential && isAutomaticCheckpoint(rest) && !credentialSourcesConfigured(sources)) {
+    process.stdout.write(`token: automatic checkpoint skipped; set ${CLIENT_ID_VARIABLE} and ${KEY_FILE_VARIABLE}; see docs/setup.md\n`);
+    return 0;
+  }
   const jwt = createAppJwt({ clientId: await resolveClientId(sources), privateKey: await resolvePrivateKey(sources) });
   const token = await mintInstallationToken(createClient({ env: process.env, token: jwt }), config.org);
   if (isCredential) {

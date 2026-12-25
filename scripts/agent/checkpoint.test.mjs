@@ -126,6 +126,28 @@ test('AC1: pushes, rewrites State with the next checkpoint number, keeps the foo
   });
 });
 
+test('AC6: an unclosed comment in a State field is refused before any write', async () => {
+  const cases = [
+    { ...FIELDS, Done: '<!-- hidden' },
+    { ...FIELDS, Done: 'prefix <!-- hidden', Next: '-->' },
+    { ...FIELDS, Done: '<!-->', Next: '-->' },
+    { ...FIELDS, Done: 'before\n```\nhidden' },
+  ];
+  for (const fields of cases) {
+    const env = setup();
+    await withInput({ fields, journal: 'ok' }, async (file) => {
+      await assert.rejects(run(env, options(file)), (error) => /Done/.test(error.message) && /close or remove the comment/.test(error.message));
+      assert.deepEqual(env.gitCalls, ['rev-parse --abbrev-ref HEAD']);
+      assert.deepEqual(env.calls.filter((call) => !call.startsWith('GET')), []);
+      assert.equal(existsSync(file), true);
+    });
+  }
+  const fields = { ...FIELDS, Done: '`<!-- groundwork:x -->`\n```\nhidden\n```' };
+  await withInput({ fields, journal: 'ok' }, async (file) => {
+    assert.equal((await run(setup(), options(file))).checkpoint, 3);
+  });
+});
+
 test('AC2: placeholders and over-limit text are refused before any write', async () => {
   const cases = [
     ['State placeholder', { fields: { ...FIELDS, Next: 'do <thing>' }, journal: 'ok' }, /placeholder/],
@@ -335,4 +357,31 @@ test('a failed journal post throws and keeps the input file', async () => {
     await assert.rejects(run(env, options(file)), /500|POST/);
     assert.equal(existsSync(file), true);
   });
+});
+
+test('takeover repairs leave the new session with one usable visible footer', async () => {
+  const oldFooter = FOOTER.replace('w87-a1', 'old-1'), olderFooter = FOOTER.replace('w87-a1', 'older-1');
+  const newFooter = FOOTER.replace('w87-a1', 'new-1');
+  const cases = [
+    { body: PR_BODY.replace(FOOTER, `<!-- hidden\n${oldFooter}\n\n${newFooter}`), expected: /Agent footer text only in an unclosed comment/,
+      close: (text) => text.replace('<!-- hidden\n', '<!-- hidden\n-->\n') },
+    { body: PR_BODY.replace(FOOTER, `${oldFooter}\n${olderFooter}\n\n${newFooter}`), expected: /3 visible Agent footers/ },
+    { body: PR_BODY.replace(FOOTER, `${oldFooter}\n\n${newFooter}`), expected: /2 visible Agent footers/ },
+    { body: `${PR_BODY.replace(FOOTER, oldFooter)}\n<!--\nclosed\n\n${newFooter}\n`, expected: /second Agent footer hidden by an unclosed comment/,
+      close: (text) => text.replace('closed\n', 'closed\n-->\n') },
+    { body: `${PR_BODY.replace(FOOTER, oldFooter)}\n<!--\n ---\nAgent: sonnet/claude-code · session new-1\n`, expected: /second Agent footer hidden by an unclosed comment/,
+      close: (text) => text.replace(' ---\n', '-->\n---\n') },
+  ];
+  for (const { body, expected, close = (text) => text } of cases) {
+    await withInput(null, async (file) => {
+      const attempt = (session, prBody) => run(setup({ pr: { number: 5, draft: true, body: prBody } }), options(file, { auto: true, session }));
+      const held = (prBody) => assert.rejects(attempt('old-1', prBody), (error) => [1, 3].includes(error.exitCode));
+      await held(body);
+      await assert.rejects(attempt('new-1', body), (error) => error.exitCode === 1 && expected.test(error.message)
+        && error.message.includes('gh pr edit 5 --body-file <file>'));
+      const repaired = close(body).replaceAll(`${oldFooter}\n`, '').replaceAll(`${olderFooter}\n`, '');
+      await held(repaired);
+      assert.equal((await attempt('new-1', repaired)).checkpoint, 2);
+    });
+  }
 });
