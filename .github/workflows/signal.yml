@@ -5,4 +5,7 @@ jobs:
   signal:
     runs-on: ubuntu-latest
     steps:
-      - run: echo "${{ github.event_name }} ${{ github.event.pull_request.number || github.event.merge_group.head_sha }}"
+      - env:
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_REF: ${{ github.event.pull_request.number || github.event.merge_group.head_sha }}
+        run: echo "$EVENT_NAME $EVENT_REF"

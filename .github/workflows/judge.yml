@@ -18,7 +18,8 @@ jobs:
           permission-checks: write
       - env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
         run: >-
-          gh api --method POST "repos/${{ github.repository }}/check-runs"
-          -f name=Gate -f head_sha="${{ github.event.workflow_run.head_sha }}"
+          gh api --method POST "repos/$GITHUB_REPOSITORY/check-runs"
+          -f name=Gate -f head_sha="$HEAD_SHA"
           -f status=completed -f conclusion=success
