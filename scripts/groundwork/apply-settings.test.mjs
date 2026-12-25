@@ -240,6 +240,7 @@ test('control repo: full apply in spec order with rulesets last and controlRepos
     `POST ${base}/rulesets`,
     `POST ${base}/rulesets`,
     `POST ${base}/rulesets`,
+    `POST ${base}/rulesets`,
   ];
   const reads = readRoutes(CONTROL, { setupState: 'not_configured', labels: [{ name: 'bug', color: 'd73a4a', description: null }] });
   const outcome = succeeded(await runOp({ root, reads, writes: okWrites(expected) }));
@@ -277,6 +278,7 @@ test('project repo: no controlRepository fields and project environments only', 
     `gh secret set RELEASE_APP_KEY --env release --repo wimdotgg/${PROJECT}`,
     `gh variable set RELEASE_APP_CLIENT_ID --env release --repo wimdotgg/${PROJECT}`,
     `POST ${base}/labels`,
+    `POST ${base}/rulesets`,
     `POST ${base}/rulesets`,
     `POST ${base}/rulesets`,
     `POST ${base}/rulesets`,
@@ -701,7 +703,7 @@ const SECTION_WRITES = {
     `gh variable set RELEASE_APP_CLIENT_ID --env release --repo wimdotgg/${PROJECT}`,
   ],
   variables: [`POST ${PROJECT_BASE}/actions/variables`],
-  rulesets: Array(4).fill(`POST ${PROJECT_BASE}/rulesets`),
+  rulesets: Array(5).fill(`POST ${PROJECT_BASE}/rulesets`),
 };
 
 async function runGroups(groups) {

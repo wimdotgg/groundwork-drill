@@ -271,6 +271,7 @@ test('KIT_PATHS match the kit and never the project, stub or deploy paths', () =
     'scripts/agent/next.mjs',
     '.claude/skills/groundwork-worker/SKILL.md',
     '.github/workflows/plan-lint.yml',
+    '.github/groundwork/rulesets/epic-branches.json',
     'scripts/kit-update.mjs',
   ];
   for (const kitPath of kitFiles) {
@@ -282,12 +283,32 @@ test('KIT_PATHS match the kit and never the project, stub or deploy paths', () =
     '.github/workflows/deploy.yml',
     '.github/workflows/ci.yml',
     '.claude/skills/mine/SKILL.md',
+    '.github/groundwork/rulesets/main.json',
+    '.github/groundwork/settings.json',
     'scripts/groundwork/check.mjs',
   ];
   for (const other of otherFiles) {
     assert.ok(!isKitPath(other), other);
   }
   assert.ok(KIT_PATHS.length > 0 && UNMODIFIED_ONLY_PATHS.every((file) => !isKitPath(file)));
+});
+
+test('#366 run delivers the epic ruleset and preserves project-owned settings files', async () => {
+  const projectFiles = {
+    ...PROJECT_FILES,
+    '.github/groundwork/rulesets/main.json': 'project main\n',
+    '.github/groundwork/rulesets/project.json': 'project rules\n',
+    '.github/groundwork/settings.json': 'project settings\n',
+  };
+  const newTree = { ...NEW_TREE, '.github/groundwork/rulesets/epic-branches.json': 'epic rules\n' };
+  await withProject(projectFiles, {}, async (project) => {
+    const result = await execute(project, releasesClient(OLD_TREE, newTree));
+    assert.equal(await readProject(project, '.github/groundwork/rulesets/epic-branches.json'), 'epic rules\n');
+    assert.equal(await readProject(project, '.github/groundwork/rulesets/main.json'), 'project main\n');
+    assert.equal(await readProject(project, '.github/groundwork/rulesets/project.json'), 'project rules\n');
+    assert.equal(await readProject(project, '.github/groundwork/settings.json'), 'project settings\n');
+    assert.ok(result.changed.includes('.github/groundwork/rulesets/epic-branches.json'));
+  });
 });
 
 test('#290 AC1 run writes the worker skill and no path under the control-only groundwork-setup skill', async () => {

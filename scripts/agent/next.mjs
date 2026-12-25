@@ -1,19 +1,21 @@
 import { GitHubError, apiPath, createClient, currentRepo } from '../lib/github.mjs';
 import { loadConfig, loadHotspots, repoRoot } from '../lib/config.mjs';
 import {
-  STANDALONE_TYPES, deriveStatus, isHotfixLane, leaseState, loadIssueFacts, normalizeIssueBody, validateTaskBody,
+  DEFAULT_BASE, STANDALONE_TYPES, deriveStatus, isHotfixLane, leaseState, loadIssueFacts, normalizeIssueBody, resolveBase,
+  validateTaskBody,
 } from '../lib/issue-model.mjs';
 import { parseSections } from '../lib/markdown.mjs';
 import { isTrustedAuthor, normalizeLabel, validLabels } from '../lib/trust.mjs';
 import './token.mjs'; // exits on an unsupported Node before the script runs
 
 /** @typedef {import('../lib/issue-model.mjs').IssueFacts} IssueFacts */
-/** @typedef {{ kind: 'takeover'|'fresh', number: number, pr: number|null, epic: number|null, title: string, reason: string }} Pick */
+/** @typedef {{ kind: 'takeover'|'fresh', number: number, pr: number|null, epic: number|null, base: string|null,
+ *   title: string, reason: string }} Pick */
 /** @typedef {{ number: number, code: string, reason: string }} Skip */
 /** @typedef {{ pick: Pick, key: number[], touches: string }} Ranked   touches: the `## Touches` text, for hotspot exclusion */
 /** @typedef {import('../lib/config.mjs').Hotspot} Hotspot */
 /** @typedef {{ hotspot: Hotspot, pr: number }} HeldHotspot */
-/** @typedef {{ number: number, epic: number|null, position: number, skipEntry?: Skip }} Candidate */
+/** @typedef {{ number: number, epic: number|null, base: string, position: number, skipEntry?: Skip }} Candidate */
 
 const REPO_PATH = '/repos/{owner}/{repo}';
 const USAGE = 'usage: next.mjs [--json]';
@@ -43,9 +45,9 @@ async function listIssues(client, repoRef, query) {
 }
 
 // Epics, untrusted authors and blocked tasks are skipped from the list payload, so their facts are never loaded.
-function candidateFrom(issue, { epic, position }, config) {
+function candidateFrom(issue, { epic, position, base }, config) {
   const ineligible = ineligibleReason({ type: issue.type?.name, author: issue.user?.login }, config);
-  const candidate = { number: issue.number, epic, position };
+  const candidate = { number: issue.number, epic, position, base };
   if (ineligible) return { ...candidate, skipEntry: { number: issue.number, ...ineligible } };
   const openBlockers = issue.issue_dependencies_summary?.blocked_by ?? 0;
   if (typeof openBlockers !== 'number' || !(openBlockers > 0)) return candidate;
@@ -67,10 +69,10 @@ async function collectChildren({ client, repoRef, config }, { parent, depth }, s
     state.position += 1;
     if (isGrouping) {
       const skipEntry = { number: child.number, code: 'needs-format', reason: 'sub-issues below the depth limit' };
-      state.found.push({ number: child.number, epic: state.epic, position: state.position, skipEntry });
+      state.found.push({ number: child.number, epic: state.epic, base: state.base, position: state.position, skipEntry });
       continue;
     }
-    state.found.push(candidateFrom(child, { epic: state.epic, position: state.position }, config));
+    state.found.push(candidateFrom(child, { epic: state.epic, position: state.position, base: state.base }, config));
   }
 }
 
@@ -92,20 +94,25 @@ async function findCandidates(context) {
   const { client, repoRef, config } = context;
   const candidates = [];
   const epicRanks = new Map();
+  const bases = [];
   for (const epic of await listIssues(client, repoRef, { type: 'Epic' })) {
+    const base = (await resolveBase(client, repoRef, epic.number)).name;
+    bases.push({ epic: epic.number, base });
     epicRanks.set(epic.number, await epicPriority(context, epic));
-    await collectChildren(context, { parent: epic.number, depth: 1 }, { epic: epic.number, position: 0, found: candidates });
+    await collectChildren(context, { parent: epic.number, depth: 1 }, {
+      epic: epic.number, base, position: 0, found: candidates,
+    });
   }
   const seen = new Set(candidates.map((candidate) => candidate.number));
   for (const issue of await listIssues(client, repoRef, {})) {
     if (seen.has(issue.number) || !isOutsideEpicCandidate(issue)) continue;
-    const candidate = candidateFrom(issue, { epic: null, position: issue.number }, config);
+    const candidate = candidateFrom(issue, { epic: null, position: issue.number, base: DEFAULT_BASE }, config);
     if (issue.sub_issues_summary?.total > 0 && !candidate.skipEntry) {
       candidate.skipEntry = { number: issue.number, code: 'grouping', reason: GROUPING_REASON };
     }
     candidates.push(candidate);
   }
-  return { candidates, epicRanks };
+  return { candidates, epicRanks, bases };
 }
 
 function skipReasonForFresh(facts) {
@@ -128,13 +135,16 @@ function takeoverReason(facts, { config, now }) {
 const withoutClaim = (facts) => ({ ...facts, branch: { exists: false, sha: null }, pr: null });
 const groupingRefusal = (facts) => facts.subIssueCount > 0
   ? { code: 'grouping', reason: GROUPING_REASON } : null;
+const unknownGroupingRefusal = (facts) => facts.subIssueCount === null || facts.subIssueCount === undefined
+  ? { code: 'grouping', reason: 'unknown sub-issue count; cannot tell whether this is a grouping issue' } : null;
 
 /** A takeover must still meet everything except the claim itself. */
 function unmetWithoutClaim(facts, context) {
   const grouping = groupingRefusal(facts);
   if (grouping) return grouping;
   const { status, reason } = deriveStatus(withoutClaim(facts), context);
-  return status === 'ready' ? null : { code: status, reason };
+  if (status !== 'ready') return { code: status, reason };
+  return unknownGroupingRefusal(facts);
 }
 
 /**
@@ -150,7 +160,7 @@ export function unmetReadiness(facts, context) {
   if (grouping) return grouping;
   const { status, reason } = deriveStatus(facts, context);
   if (status !== 'ready') return { code: status, reason };
-  return skipReasonForFresh(facts);
+  return unknownGroupingRefusal(facts) ?? skipReasonForFresh(facts);
 }
 
 function rankKey(candidate, hotfix, takeover) {
@@ -165,7 +175,7 @@ function rankKey(candidate, hotfix, takeover) {
  * @param {{ config: object, now: Date }} context
  * @returns {{ ranked: Ranked }|{ skipEntry: Skip }}
  */
-export function classify({ facts, epic, position, epicRank }, context) {
+export function classify({ facts, epic, position, epicRank, base }, context) {
   const skip = (code, reason) => ({ skipEntry: { number: facts.number, code, reason } });
   const ineligible = ineligibleReason({ type: facts.type, author: facts.author }, context.config);
   if (ineligible) return skip(ineligible.code, ineligible.reason);
@@ -179,8 +189,8 @@ export function classify({ facts, epic, position, epicRank }, context) {
   const unmet = takeover ? unmetWithoutClaim(facts, context) : unmetReadiness(facts, context);
   if (unmet) return skip(unmet.code, unmet.reason);
   const pick = {
-    kind: takeover ? 'takeover' : 'fresh', number: facts.number, pr: facts.pr?.number ?? null, epic, title: facts.title,
-    reason: takeover ?? reason,
+    kind: takeover ? 'takeover' : 'fresh', number: facts.number, pr: facts.pr?.number ?? null, epic,
+    base: takeover ? null : base, title: facts.title, reason: takeover ?? reason,
   };
   const key = rankKey({ facts, epic, position, epicRank }, hotfix, takeover);
   const touches = parseSections(normalizeIssueBody(facts.type, facts.body)).byName.Touches ?? '';
@@ -242,16 +252,16 @@ async function classifyCandidate(context, epicRanks, candidate) {
   const { client, repoRef, config } = context;
   const facts = await loadIssueFacts(client, { ...repoRef, number: candidate.number }, { config });
   const epicRank = candidate.epic === null ? NO_PRIORITY : epicRanks.get(candidate.epic);
-  return classify({ facts, epic: candidate.epic, position: candidate.position, epicRank }, context);
+  return classify({ facts, epic: candidate.epic, position: candidate.position, epicRank, base: candidate.base }, context);
 }
 
 /**
  * @param {{ client: import('../lib/github.mjs').GitHubClient, repoRef: { owner: string, repo: string },
  *   config: object, now: Date }} context
- * @returns {Promise<{ ranked: Ranked[], skipped: Skip[] }>}
+ * @returns {Promise<{ ranked: Ranked[], skipped: Skip[], bases: { epic: number, base: string }[] }>}
  */
 export async function rankCandidates(context) {
-  const { candidates, epicRanks } = await findCandidates(context);
+  const { candidates, epicRanks, bases } = await findCandidates(context);
   const results = [];
   for (let start = 0; start < candidates.length; start += LOAD_CONCURRENCY) {
     const chunk = candidates.slice(start, start + LOAD_CONCURRENCY);
@@ -260,18 +270,20 @@ export async function rankCandidates(context) {
   return {
     ranked: results.filter((result) => result.ranked).map((result) => result.ranked).sort(compareKeys),
     skipped: results.filter((result) => result.skipEntry).map((result) => result.skipEntry),
+    bases,
   };
 }
 
 /**
- * @param {{ next: Pick|null, skipped: Skip[] }} result
+ * @param {{ next: Pick|null, skipped: Skip[], bases: { epic: number, base: string }[] }} result
  * @param {{ json: boolean }} options
  * @returns {string}
  */
-export function formatOutput({ next, skipped }, { json }) {
-  if (json) return JSON.stringify({ ok: true, next, skipped });
+export function formatOutput({ next, skipped, bases = [] }, { json }) {
+  if (json) return JSON.stringify({ ok: true, next, skipped, bases });
   const lines = next
-    ? [`${next.kind} #${next.number}${next.pr ? ` (PR #${next.pr})` : ''}: ${next.title} [${next.reason}]`]
+    ? [`${next.kind} #${next.number}${next.pr ? ` (PR #${next.pr})` : ''}: ${next.title} [${next.reason}]`
+      + `${next.base ? `, base ${next.base}` : ''}`]
     : ['nothing ready'];
   return [...lines, ...skipped.map((entry) => `skipped #${entry.number} ${entry.code}: ${entry.reason}`)].join('\n');
 }
@@ -286,9 +298,9 @@ async function main(argv) {
   const config = await loadConfig({ root: repoRoot(import.meta.url) });
   const client = createClient({ env: process.env });
   const repoRef = await currentRepo();
-  const { ranked, skipped } = await rankCandidates({ client, repoRef, config, now: new Date() });
+  const { ranked, skipped, bases } = await rankCandidates({ client, repoRef, config, now: new Date() });
   const held = await findHeldHotspots({ client, repoRef }, await loadHotspots({ root: repoRoot(import.meta.url) }));
-  console.log(formatOutput(chooseNext(ranked, skipped, held), { json }));
+  console.log(formatOutput({ ...chooseNext(ranked, skipped, held), bases }, { json }));
 }
 
 if (import.meta.main) {

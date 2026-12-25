@@ -6,6 +6,8 @@
 /scripts/groundwork/            @wianvdm
 /scripts/owner/                 @wianvdm
 /admin-ops/                     @wianvdm
+/docs/plans/                    @wianvdm
+# docs/overhaul/ stays unprotected for logs, probes and gate records.
 /AGENTS.md                      @wianvdm
 /CLAUDE.md                      @wianvdm
 /.claude/                       @wianvdm

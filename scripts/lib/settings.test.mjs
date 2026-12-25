@@ -6,6 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { loadConfig } from './config.mjs';
 import { GitHubError, createFixtureClient } from './github.mjs';
+import { evaluate as evaluateSettingsPlan } from '../ci/settings-plan.mjs';
 import {
   PROTECTED_LABELS_EVENT_POLICY as EVENT_POLICY, SettingsError, appliesToKind, assertionState, compareStates, loadDesiredState,
   readLiveState, readSignals, repoKind, resolvePlaceholders,
@@ -593,6 +594,7 @@ const readLive = async (overrides = {}, options) => {
 };
 
 test('readLiveState: every section is readable and has the documented shape', async () => {
+  const desired = await resolvedDesiredState();
   const live = await readLive();
   for (const value of Object.values(live)) assert.equal(value.readable, true);
   assert.equal(live.repository.value.name, 'groundwork');
@@ -617,7 +619,7 @@ test('readLiveState: every section is readable and has the documented shape', as
     variables: ['ADMIN_APP_CLIENT_ID', 'RELEASE_APP_CLIENT_ID'],
   });
   assert.equal(live.labels.value[0].name, 'accepted');
-  assert.equal(live.rulesets.value.length, 4);
+  assert.equal(live.rulesets.value.length, desired.rulesets.length);
   assert.equal(live.rulesets.value[0].id, 1);
 });
 
@@ -639,6 +641,103 @@ test('readLiveState output feeds compareStates unchanged and matches the real de
   assert.equal(find(driftedRows, 'security', 'vulnerability_alerts').result, 'differ');
   assert.equal(find(driftedRows, 'labels', 'accepted').result, 'missing');
   assert.equal(find(driftedRows, 'labels', 'stray').result, 'extra');
+});
+
+function githubReadbackRules(ruleset) {
+  return ruleset.rules.map((rule) => {
+    if (rule.type !== 'pull_request') return structuredClone(rule);
+    return {
+      ...structuredClone(rule),
+      parameters: {
+        ...rule.parameters,
+        required_reviewers: [],
+        dismissal_restriction: { enabled: false, allowed_actors: [] },
+        require_extra_approval_for_unattributed_changes: true,
+      },
+    };
+  });
+}
+
+test('#366 AC5: GitHub read-back exposes only the enabled undeclared parameter and unreadable bypass actors', () => {
+  const desired = desiredState();
+  const live = liveState();
+  desired.rulesets[0].rules = [{ type: 'pull_request', parameters: {} }];
+  live.rulesets.value[0].rules = githubReadbackRules(desired.rulesets[0]);
+  delete live.rulesets.value[0].bypass_actors;
+  const rows = compareStates(desired, live, { repoKind: 'control', config: CONFIG, signals: SIGNALS });
+  const parameter = 'main.rules.pull_request.require_extra_approval_for_unattributed_changes';
+  assert.deepEqual(rows.filter((entry) => entry.result !== 'match').map((entry) => entry.key).sort(), [
+    'main.bypass_actors', parameter,
+  ]);
+  assert.equal(find(rows, 'rulesets', 'main.bypass_actors').result, 'unreadable');
+  const extra = find(rows, 'rulesets', parameter);
+  assert.equal(extra.result, 'extra');
+  assert.equal(extra.live, true);
+  assert.equal(extra.desired, 'undeclared; owner decides: declare it in the ruleset file or turn it off live');
+  assert.equal(find(rows, 'rulesets', 'main.rules.pull_request.required_reviewers'), undefined);
+  assert.equal(find(rows, 'rulesets', 'main.rules.pull_request.dismissal_restriction'), undefined);
+});
+
+test('#366 AC5: an undeclared zero is extra while empty and off parameters stay silent', () => {
+  const desired = desiredState();
+  desired.rulesets[0].rules = [{ type: 'pull_request', parameters: {} }];
+  const live = liveState();
+  live.rulesets.value[0].rules = [{
+    type: 'pull_request',
+    parameters: {
+      zero: 0, nil: null, missing: undefined, disabled: false, blank: '', list: [],
+      nested: { enabled: false, allowed_actors: [] },
+    },
+  }];
+  const rows = compareStates(desired, live, { repoKind: 'control', config: CONFIG, signals: SIGNALS });
+  assert.deepEqual(rows.filter((entry) => entry.result !== 'match').map((entry) => entry.key), [
+    'main.rules.pull_request.zero',
+  ]);
+  assert.equal(find(rows, 'rulesets', 'main.rules.pull_request.zero').live, 0);
+});
+
+test('#366 AC5: merge-method, strictness and repository drift stay visible beside the read-back row', () => {
+  const desired = desiredState();
+  desired.settings.repository.allow_merge_commit = true;
+  desired.rulesets[0].rules = [
+    { type: 'pull_request', parameters: { allowed_merge_methods: ['squash', 'merge'] } },
+    { type: 'required_status_checks', parameters: {
+      strict_required_status_checks_policy: true,
+      do_not_enforce_on_create: true,
+      required_status_checks: [{ context: 'Check', integration_id: 15368 }],
+    } },
+  ];
+  const live = liveState();
+  live.rulesets.value[0].rules = githubReadbackRules(desired.rulesets[0]);
+  live.rulesets.value[0].rules[0].parameters.allowed_merge_methods = ['squash'];
+  delete live.rulesets.value[0].rules[1].parameters.strict_required_status_checks_policy;
+  delete live.repository.value.allow_merge_commit;
+  const rows = compareStates(desired, live, { repoKind: 'control', config: CONFIG, signals: SIGNALS });
+  assert.equal(find(rows, 'rulesets', 'main.rules.pull_request').result, 'differ');
+  assert.equal(find(rows, 'rulesets', 'main.rules.required_status_checks').result, 'differ');
+  assert.equal(find(rows, 'repository', 'allow_merge_commit').result, 'missing');
+});
+
+test('#366 AC5: denied ruleset reads are unreadable', () => {
+  const live = liveState();
+  live.rulesets = { readable: false, status: 403 };
+  const rows = compare(live);
+  assert.equal(find(rows, 'rulesets', 'main').result, 'unreadable');
+});
+
+test('#366 AC5: the complete owner-decision sentence reaches settings-plan', () => {
+  const desired = desiredState();
+  const live = liveState();
+  desired.rulesets[0].rules = [{ type: 'pull_request', parameters: {} }];
+  live.rulesets.value[0].rules = githubReadbackRules(desired.rulesets[0]);
+  const expected = 'undeclared; owner decides: declare it in the ruleset file or turn it off live';
+  assert.ok(JSON.stringify(expected).length <= 80);
+  const plan = evaluateSettingsPlan({
+    eventName: 'pull_request', touched: true, repoKind: 'control', desired, loadError: null,
+    live, signals: SIGNALS, baseSettings: desired.settings,
+  }, CONFIG);
+  assert.match(plan.details, /main\.rules\.pull_request\.require_extra_approval_for_unattributed_changes/);
+  assert.ok(plan.details.includes(expected), plan.details);
 });
 
 const SECTION_FAILURE_ROUTES = {
@@ -718,7 +817,7 @@ test('readLiveState: lists rulesets with includes_parents=false then reads each 
   const client = createFixtureClient(liveRoutes(desired), { onCall: (record) => calls.push(record.path) });
   await readLiveState(client, REPO, { sections: ['rulesets'] });
   assert.deepEqual(calls.slice(0, 2), [`${R}/rulesets?includes_parents=false&per_page=100`, `${R}/rulesets/1`]);
-  assert.equal(calls.length, 5);
+  assert.equal(calls.length, desired.rulesets.length + 1);
 });
 
 test('readLiveState: only the requested sections are read, and an unknown one is a SettingsError', async () => {

@@ -1,9 +1,9 @@
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createFixtureClient } from '../lib/github.mjs';
+import { GitHubError, createFixtureClient } from '../lib/github.mjs';
 import { loadConfig } from '../lib/config.mjs';
-import { loadIssueFacts } from '../lib/issue-model.mjs';
+import { findNearestEpic, loadIssueFacts, resolveBase } from '../lib/issue-model.mjs';
 import { chooseNext, findHeldHotspots, formatOutput, parseArgs, rankCandidates, unmetReadiness } from './next.mjs';
 
 const configRoot = fileURLToPath(new URL('../lib/fixtures/config-root/', import.meta.url));
@@ -40,7 +40,7 @@ function issueRoutes(issue) {
     ...(parent ? { [`GET ${BASE}/issues/${parent.number}/timeline?per_page=100`]: { status: 200, data: labeledEvents(parent.labels, issue.parentActor ?? OWNER) } } : {}),
     [`GET ${own}/parent`]: parent
       ? { status: 200, data: {
-        number: parent.number, repository_url: `https://api.github.com${BASE}`, type: { name: 'Epic' },
+        number: parent.number, repository_url: `https://api.github.com${BASE}`, type: { name: parent.type ?? 'Epic' },
         labels: parent.labels.map((name) => ({ name })), body: '## Success criteria\n- [ ] E1 done\n',
       } }
       : { status: 404, data: {} },
@@ -70,6 +70,7 @@ function world({ epics = [], bugs = [], tasks = [], onCall }) {
     issue_dependencies_summary: issue.issue_dependencies_summary,
   });
   const routes = {
+    [`GET ${BASE}/git/ref/heads/main`]: { status: 200, data: { object: { sha: 'main-sha' } } },
     [`GET ${BASE}/issues?per_page=100&state=open&type=Epic`]: { status: 200, data: epics.map((epic) => ({
       number: epic.number, labels: epic.labels.map((name) => ({ name })),
     })) },
@@ -96,6 +97,7 @@ function world({ epics = [], bugs = [], tasks = [], onCall }) {
     }
   };
   for (const epic of epics) {
+    routes[`GET ${BASE}/git/ref/heads/epic/${epic.number}`] = epic.ref ?? { status: 404, data: {} };
     addIssue({ ...epic, type: 'Epic' });
     addChildren(epic);
   }
@@ -134,6 +136,9 @@ test('AC1: a takeover candidate ranks before every fresh task', async () => {
   assert.equal(result.ranked[0].pick.reason, 'PR #921 carries the released marker');
   assert.equal(result.ranked[1].pick.reason, 'lease on PR #912 expired');
   assert.equal(result.ranked[2].pick.kind, 'fresh');
+  assert.equal(result.ranked[0].pick.base, null);
+  assert.equal(result.ranked[1].pick.base, null);
+  assert.equal(result.ranked[2].pick.base, 'main');
 });
 
 test('AC1: a live lease and a needs-decision task are not takeover candidates', async () => {
@@ -156,7 +161,45 @@ test('AC2: p0 hotfix, then epic priority, then sub-issue order', async () => {
   });
   assert.deepEqual(order(result), [40, 21, 22, 11, 12, 31]);
   assert.equal(result.ranked[0].pick.epic, null);
+  assert.equal(result.ranked[0].pick.base, 'main');
   assert.equal(result.ranked[1].pick.epic, 20);
+});
+
+test('epic base: next matches the shared resolver and reads each Epic ref once', async () => {
+  const calls = [];
+  const client = world({
+    onCall: (call) => calls.push(call),
+    epics: [
+      {
+        ...accepted(334, [task(1), { number: 3, type: 'Feature', labels: [], children: [task(4)] }]),
+        ref: { status: 200, data: { object: { sha: 'epic-sha' } } },
+      },
+      accepted(335, [task(2)]),
+    ],
+  });
+  const result = await rankCandidates({ client, repoRef, config, now: NOW });
+  assert.deepEqual(order(result), [1, 4, 2]);
+  assert.deepEqual(result.bases, [{ epic: 334, base: 'epic/334' }, { epic: 335, base: 'main' }]);
+  assert.deepEqual(result.ranked.map((entry) => entry.pick.base), ['epic/334', 'epic/334', 'main']);
+  for (const epic of [334, 335]) {
+    assert.equal(calls.filter((call) => call.path === `${BASE}/git/ref/heads/epic/${epic}`).length, 1);
+  }
+  for (const { pick } of result.ranked) {
+    const issue = { number: pick.number, parent_issue_url: `${BASE}/issues/${pick.epic}` };
+    const epic = await findNearestEpic(client, repoRef, issue);
+    assert.equal(pick.base, (await resolveBase(client, repoRef, epic)).name);
+  }
+  assert.match(formatOutput({ ...chooseNext(result.ranked, result.skipped), bases: result.bases }, { json: false }), /base epic\/334/);
+});
+
+test('epic base: a 403 rejects next with the branch and next action', async () => {
+  const epic = { ...accepted(10, [task(11)]), ref: { status: 403, data: { message: 'forbidden' } } };
+  await assert.rejects(run({ epics: [epic] }), (error) => {
+    assert.ok(error instanceof GitHubError);
+    assert.equal(error.status, 403);
+    assert.match(error.message, /epic\/10.*forbidden.*check the agent App token.*then rerun/);
+    return true;
+  });
 });
 
 test('AC3: every skipped candidate carries its code and reason', async () => {
@@ -190,12 +233,15 @@ test('AC3: every skipped candidate carries its code and reason', async () => {
 
 test('AC4: --json prints the shape fixed in spec 13', async () => {
   const result = await run({ epics: [accepted(10, [task(11), task(12, { labels: [] })])] });
-  const json = JSON.parse(formatOutput(chooseNext(result.ranked, result.skipped), { json: true }));
+  const choice = chooseNext(result.ranked, result.skipped);
+  const json = JSON.parse(formatOutput({ ...choice, bases: result.bases }, { json: true }));
   assert.deepEqual(json, {
     ok: true,
-    next: { kind: 'fresh', number: 11, pr: null, epic: 10, title: 'task 11', reason: 'accepted ancestor' },
+    next: { kind: 'fresh', number: 11, pr: null, epic: 10, base: 'main', title: 'task 11', reason: 'accepted ancestor' },
     skipped: [{ number: 12, code: 'size', reason: 'needs exactly one of size:S or size:M' }],
+    bases: [{ epic: 10, base: 'main' }],
   });
+  assert.match(formatOutput({ ...choice, bases: result.bases }, { json: false }), /base main/);
 });
 
 test('AC1: list payload open blockers skip without loading facts', async () => {
@@ -261,6 +307,7 @@ test('AC5: every candidate blocked formats as ok with null next and all reasons'
       { number: 11, code: 'blocked', reason: '1 open blocker' },
       { number: 12, code: 'blocked', reason: '2 open blockers' },
     ],
+    bases: [],
   });
 });
 
@@ -397,6 +444,11 @@ test('readiness: an accepted, sized, unblocked task has nothing unmet', async ()
   assert.equal(await readinessOf({ number: 5, labels: sized(), parent: { number: 1, labels: ['accepted'] } }), null);
 });
 
+test('readiness: standalone empty Serves is valid', async () => {
+  const body = OK_BODY.replace('## Serves\nE1', '## Serves\n');
+  assert.equal(await readinessOf(standalone(5, 'Feature', { body })), null);
+});
+
 test('readiness: names the first unmet item (proposed ancestor, open blocker, missing size, untrusted author)', async () => {
   const parent = { number: 1, labels: ['accepted'] };
   const cases = [
@@ -416,6 +468,7 @@ test('standalone: all four task types with size S or M rank and pass readiness',
   const result = await run({ tasks });
   assert.deepEqual(order(result), [1, 2, 3, 4, 5, 6, 7, 8]);
   assert.ok(result.ranked.every((entry) => entry.pick.reason === 'standalone task'));
+  assert.ok(result.ranked.every((entry) => entry.pick.base === 'main'));
   for (const spec of tasks) assert.equal(await readinessOf(spec), null, spec.type);
 });
 
@@ -438,6 +491,22 @@ test('standalone: unsafe or incomplete tasks are refused with actionable reasons
   for (const [number, text] of [[11, 'size:L'], [12, 'size:S or size:M'], [16, 'sub-issues'], [17, 'unknown sub-issue'], [19, 'sub-issues']]) {
     assert.match(result.skipped.find((entry) => entry.number === number).reason, new RegExp(text));
   }
+});
+
+test('unknown sub-issue counts refuse ready children and hotfixes, including takeover, but standalone stays proposed', async () => {
+  const stale = { createdAt: minutesAgo(300) };
+  const result = await run({
+    epics: [accepted(10, [
+      task(11, { subIssueCount: null, listSubIssueCount: 0 }),
+      task(12, { subIssueCount: null, listSubIssueCount: 0, ref: true, pr: stale }),
+    ])],
+    bugs: [standalone(40, 'Bug', { labels: sized(['priority:p0']), subIssueCount: null })],
+    tasks: [standalone(50, 'Feature', { subIssueCount: null })],
+  });
+  assert.deepEqual(result.skipped.map(({ number, code }) => [number, code]), [
+    [11, 'grouping'], [12, 'grouping'], [40, 'grouping'], [50, 'proposed'],
+  ]);
+  for (const entry of result.skipped.slice(0, 3)) assert.match(entry.reason, /unknown sub-issue count/);
 });
 
 test('standalone: children still require known nearest-Epic Serves ids, Bugs included', async () => {

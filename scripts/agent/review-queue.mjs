@@ -60,6 +60,14 @@ async function checksAreGreen(client, repoRef, sha) {
   return latest.length > 0 && latest.every((run) => run.status === 'completed' && PASSING_CONCLUSIONS.includes(run.conclusion));
 }
 
+function targetsDefaultBranch(pull) {
+  if (!pull.base?.ref) throw new GitHubError(`PR #${pull.number} base.ref is missing; refresh the PR data and rerun review-queue`);
+  if (!pull.base.repo?.default_branch) {
+    throw new GitHubError(`PR #${pull.number} base.repo.default_branch is missing; refresh the PR data and rerun review-queue`);
+  }
+  return pull.base.ref === pull.base.repo.default_branch;
+}
+
 async function awaitsReview(client, repoRef, { pull, config }) {
   const session = parseFooter(pull.body)?.session ?? null;
   const reviews = await client.paginate(apiPath(`${REPO_PATH}/pulls/{number}/reviews`, { ...repoRef, number: pull.number }));
@@ -87,8 +95,9 @@ async function readyDependabotPull(client, repoRef, pull) {
 export async function reviewQueue(client, repoRef, { config }) {
   const pulls = await client.paginate(apiPath(`${REPO_PATH}/pulls`, repoRef), { query: { state: 'open' } });
   const queue = { review: [], dependabot: [] };
+  const candidates = pulls.filter((candidate) => !candidate.draft && targetsDefaultBranch(candidate));
   // One request at a time: concurrent calls per PR are what trips GitHub's secondary rate limits.
-  for (const pull of pulls.filter((candidate) => !candidate.draft)) {
+  for (const pull of candidates) {
     if (sameLogin(pull.user?.login, DEPENDABOT_LOGIN)) {
       const entry = await readyDependabotPull(client, repoRef, pull);
       if (entry) queue.dependabot.push(entry);

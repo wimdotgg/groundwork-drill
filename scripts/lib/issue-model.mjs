@@ -16,6 +16,7 @@ import { normalizeLabel, sameLogin, validLabels } from './trust.mjs';
  *   claimCommitAt: committer date of the ref head when `parseClaimCommit` accepts its message for this issue (claim or takeover commit), else null */
 
 export const ISSUE_TYPES = ['Epic', 'Feature', 'Bug', 'Chore', 'Spike'];
+export const DEFAULT_BASE = 'main';
 
 const TASK_HEADINGS = [
   'Outcome', 'Serves', 'Scope', 'Touches', 'Acceptance criteria', 'Verification plan', 'Risk', 'Context',
@@ -358,19 +359,76 @@ function assertSameRepository(parent, { owner, repo }) {
   }
 }
 
+async function readParent(client, repoRef, child) {
+  const path = apiPath(`${REPO_PATH}/issues/{number}/parent`, { ...repoRef, number: child.number });
+  const response = await client.request('GET', path, { okStatuses: [NOT_FOUND] });
+  if (response.status !== NOT_FOUND) {
+    assertSameRepository(response.data, repoRef);
+    return response.data;
+  }
+  if (child.parent_issue_url != null) throw new GitHubError(`parent of #${child.number} exists but cannot be read`);
+  return null;
+}
+
+/** @returns {Promise<number|null>} the nearest Epic in the raw issue's parent chain
+ * An unreadable parent must never count as absent: that would put a child on main. */
+export async function findNearestEpic(client, repoRef, issue) {
+  const seen = new Set([issue.number]);
+  let child = issue;
+  for (;;) {
+    const parent = await readParent(client, repoRef, child);
+    if (parent === null) return null;
+    if (parent.type === undefined) {
+      throw new GitHubError(`parent #${parent.number} issue type could not be read; no base was chosen; rerun`);
+    }
+    if (parent.type?.name === 'Epic') return parent.number;
+    if (seen.has(parent.number)) throw new GitHubError(`issue #${issue.number} has a parent cycle at #${parent.number}`);
+    seen.add(parent.number);
+    child = parent;
+  }
+}
+
+function baseReadFailure(branch, error) {
+  const message = `base branch ${branch} could not be read: ${error.message}; `
+    + 'check the agent App token can read the branch, then rerun; no base was chosen';
+  return new GitHubError(message, {
+    status: error.status, method: error.method, path: error.path, apiMessage: error.apiMessage,
+  });
+}
+
+async function readBaseRef(client, path, { branch, okStatuses = [] }) {
+  try {
+    const response = await client.request('GET', path, { okStatuses });
+    if (response.status === NOT_FOUND || typeof response.data?.object?.sha === 'string') return response;
+    throw new GitHubError(`GET ${path}: response has no string object.sha`, {
+      status: response.status, method: 'GET', path,
+    });
+  } catch (error) {
+    throw baseReadFailure(branch, error);
+  }
+}
+
+/** Resolve the nearest Epic branch or main after its 404.
+ * An unreadable branch must never count as absent: that would put a child on main. */
+export async function resolveBase(client, repoRef, epic) {
+  if (epic !== null) {
+    const branch = `epic/${epic}`;
+    const path = apiPath(`${REPO_PATH}/git/ref/heads/epic/{epic}`, { ...repoRef, epic });
+    const response = await readBaseRef(client, path, { branch, okStatuses: [NOT_FOUND] });
+    if (response.status !== NOT_FOUND) return { name: branch, sha: response.data.object.sha };
+  }
+  const path = apiPath(`${REPO_PATH}/git/ref/heads/${DEFAULT_BASE}`, repoRef);
+  const response = await readBaseRef(client, path, { branch: DEFAULT_BASE });
+  return { name: DEFAULT_BASE, sha: response.data.object.sha };
+}
+
 async function loadAncestors(client, repoRef, issue, config) {
   const ancestors = [];
   const seen = new Set([issue.number]);
   let child = issue;
   for (;;) {
-    const parentPath = apiPath(`${REPO_PATH}/issues/{number}/parent`, { ...repoRef, number: child.number });
-    const response = await client.request('GET', parentPath, { okStatuses: [NOT_FOUND] });
-    if (response.status === NOT_FOUND) {
-      if (child.parent_issue_url != null) throw new GitHubError(`parent of #${child.number} exists but cannot be read`);
-      return ancestors;
-    }
-    const parent = response.data;
-    assertSameRepository(parent, repoRef);
+    const parent = await readParent(client, repoRef, child);
+    if (parent === null) return ancestors;
     if (seen.has(parent.number)) throw new GitHubError(`issue #${issue.number} has a parent cycle at #${parent.number}`);
     seen.add(parent.number);
     const { valid } = await loadLabels(client, repoRef, parent, config);

@@ -1,7 +1,8 @@
 import { parseArgs } from 'node:util';
 import { GitHubError, createClient, currentRepo, repoFromEnv } from '../lib/github.mjs';
 import { loadConfig, repoRoot } from '../lib/config.mjs';
-import { isValidSessionId, parseFooter } from '../lib/issue-model.mjs';
+import { DEFAULT_BASE, isValidSessionId, parseFooter } from '../lib/issue-model.mjs';
+import { stripCommentsAndFences } from '../lib/markdown.mjs';
 import { isTrustedAuthor } from '../lib/trust.mjs';
 import './token.mjs'; // exits on an unsupported Node before the script runs
 
@@ -9,9 +10,11 @@ const EXIT_ERROR = 1;
 const EXIT_OTHER_SESSION = 3;
 const MAX_REVIEW_THREADS = 100;
 const ISSUE_BRANCH = /^issue\/\d+$/;
+const EPIC_BRANCH = /^epic\/([1-9]\d*)$/;
+const EPIC_LINE = /^Epic: #[1-9]\d*$/;
 const USAGE = 'usage: resolve-thread.mjs <PR number> (<thread id> | --list) [--session <id>] [--json]';
 const PULL_QUERY = 'query($owner: String!, $repo: String!, $number: Int!) { repository(owner: $owner, name: $repo) '
-  + '{ pullRequest(number: $number) { state headRefName isCrossRepository headRepository { nameWithOwner } body '
+  + '{ pullRequest(number: $number) { state headRefName baseRefName isCrossRepository headRepository { nameWithOwner } body '
   + `reviewThreads(first: ${MAX_REVIEW_THREADS}) { pageInfo { hasNextPage } nodes { id isResolved path line originalLine `
   + 'comments(first: 1) { nodes { author { __typename login } body } } } } } } }';
 const RESOLVE_MUTATION = 'mutation($threadId: ID!) { resolveReviewThread(input: { threadId: $threadId }) { thread { id isResolved } } }';
@@ -35,6 +38,19 @@ function commentSummary(comment, config) {
   return firstLine(comment.body);
 }
 
+/** Issue PRs need no Epic marker; a landing must name its own Epic exactly once in visible Markdown. */
+function headRefusal(pull, number) {
+  if (ISSUE_BRANCH.test(pull.headRefName)) return null;
+  const epic = EPIC_BRANCH.exec(pull.headRefName);
+  if (!epic) return refusal(EXIT_ERROR, `PR #${number} head ${pull.headRefName} is not issue/N or epic/E; use an issue or epic landing PR this session holds`);
+  if (pull.baseRefName !== DEFAULT_BASE) {
+    return refusal(EXIT_ERROR, `PR #${number} base ${pull.baseRefName} is not ${DEFAULT_BASE}; use the ${pull.headRefName} landing PR to ${DEFAULT_BASE}`);
+  }
+  const lines = stripCommentsAndFences(pull.body ?? '').split('\n').map((line) => line.trim()).filter((line) => EPIC_LINE.test(line));
+  if (lines.length === 1 && lines[0] === `Epic: #${epic[1]}`) return null;
+  return refusal(EXIT_ERROR, `PR #${number} must have exactly one Epic: #${epic[1]} line outside comments and fences; fix the landing PR body`);
+}
+
 /** Refusal for a PR this session may not touch, or null when it holds the PR (the footer rule `resume` uses). */
 function holdRefusal(pull, { owner, repo, number, session }) {
   if (!pull) return refusal(EXIT_ERROR, `pull request #${number} not found`);
@@ -42,7 +58,8 @@ function holdRefusal(pull, { owner, repo, number, session }) {
   if (pull.isCrossRepository || pull.headRepository?.nameWithOwner !== `${owner}/${repo}`) {
     return refusal(EXIT_ERROR, `PR #${number} head is not in ${owner}/${repo}`);
   }
-  if (!ISSUE_BRANCH.test(pull.headRefName)) return refusal(EXIT_ERROR, `PR #${number} head ${pull.headRefName} is not issue/N`);
+  const refusedHead = headRefusal(pull, number);
+  if (refusedHead) return refusedHead;
   const heldBy = parseFooter(pull.body)?.session ?? null;
   if (heldBy === null) return refusal(EXIT_ERROR, `PR #${number} has no Agent footer, so session ${session} cannot be checked`);
   if (heldBy !== session) return refusal(EXIT_OTHER_SESSION, `PR #${number} footer names session ${heldBy}, not ${session}`);

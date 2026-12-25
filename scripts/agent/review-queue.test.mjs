@@ -9,10 +9,12 @@ const config = { accounts: { owner: 'owner1', agent: 'agent-bot[bot]' } };
 const found = (data) => ({ status: 200, data, headers: {} });
 const footer = (session) => `Closes #1\n\n---\nAgent: a/b · session ${session}`;
 const agentPull = (number, session, overrides = {}) => ({
-  number, title: `feat: change ${number}`, draft: false, user: { login: 'agent-bot[bot]' }, body: footer(session), head: { sha: `sha${number}` }, ...overrides,
+  number, title: `feat: change ${number}`, draft: false, user: { login: 'agent-bot[bot]' }, body: footer(session), head: { sha: `sha${number}` },
+  base: { ref: 'main', repo: { default_branch: 'main' } }, ...overrides,
 });
 const dependabotPull = (number, title, overrides = {}) => ({
-  number, title, draft: false, user: { login: 'dependabot[bot]' }, body: '', head: { sha: `sha${number}` }, auto_merge: null, ...overrides,
+  number, title, draft: false, user: { login: 'dependabot[bot]' }, body: '', head: { sha: `sha${number}` }, auto_merge: null,
+  base: { ref: 'main', repo: { default_branch: 'main' } }, ...overrides,
 });
 const review = (body, overrides = {}) => ({ state: 'COMMENTED', user: { login: 'agent-bot[bot]' }, commit_id: 'sha7', body, ...overrides });
 const reviewsRoute = (number, reviews) => ({ [`GET ${REPO}/pulls/${number}/reviews?per_page=100`]: found(reviews) });
@@ -67,6 +69,31 @@ test('AC1: a PR without a footer counts any Reviewer session as another session'
   const routes = { ...reviewsRoute(7, [review('Reviewer: c/d · session s2')]), ...reviewsRoute(8, []) };
   const { review: listed } = await run(pulls, routes);
   assert.deepEqual(listed.map((entry) => entry.number), [8]);
+});
+
+test('AC2: only PRs targeting the repository default branch are listed', async () => {
+  const child = agentPull(7, 's1', { base: { ref: 'epic/334', repo: { default_branch: 'main' } } });
+  const trunk = agentPull(8, 's2', { base: { ref: 'trunk', repo: { default_branch: 'trunk' } } });
+  const routes = reviewsRoute(8, []);
+  const { review: listed } = await run([child, trunk], routes);
+  assert.deepEqual(listed.map((entry) => entry.number), [8]);
+});
+
+test('AC2: a Dependabot PR targeting a non-default branch is absent', async () => {
+  const pull = dependabotPull(9, 'build(deps): bump x from 1.0.0 to 1.0.1', {
+    base: { ref: 'epic/334', repo: { default_branch: 'main' } },
+  });
+  assert.deepEqual((await run([pull])).dependabot, []);
+});
+
+test('AC2: missing base metadata fails with the field and next step', async () => {
+  const cases = [
+    [{ ref: '', repo: { default_branch: 'main' } }, /PR #7 base\.ref is missing; refresh the PR data and rerun review-queue/],
+    [{ ref: 'main', repo: {} }, /PR #7 base\.repo\.default_branch is missing; refresh the PR data and rerun review-queue/],
+  ];
+  for (const [base, reason] of cases) {
+    await assert.rejects(run([agentPull(7, 's1', { base })]), reason);
+  }
 });
 
 test('AC2: draft PRs are in neither list', async () => {

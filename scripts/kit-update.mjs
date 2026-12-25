@@ -17,6 +17,7 @@ export const KIT_PATHS = [
   '.github/ISSUE_TEMPLATE/',
   '.github/pull_request_template.md',
   '.github/groundwork/templates/',
+  '.github/groundwork/rulesets/epic-branches.json',
   '.github/workflows/issue-format.yml',
   '.github/workflows/pr-metadata.yml',
   '.github/workflows/protected-labels.yml',

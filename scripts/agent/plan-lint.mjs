@@ -240,8 +240,10 @@ function contentFailures(task, epicCriteria) {
 function pathTokens(text) {
   return text
     .split(/[\s,;`()]+/)
-    .map((token) => token.replace(/:\d+$/, '').replace(/[.:;]+$/, '').replace(/\/+$/, ''))
-    .filter((token) => PATH_LIKE.test(token) && !NOT_A_PATH.test(token));
+    .map((token) => token.replace(/:\d+$/, '').replace(/[.:;]+$/, ''))
+    .filter((token) => PATH_LIKE.test(token))
+    .map((token) => token.replace(/\/+$/, ''))
+    .filter((token) => token !== '' && !NOT_A_PATH.test(token));
 }
 
 /** What a task claims in `## Touches`: path tokens, and the hotspots held by `next.mjs` semantics. */

@@ -1,7 +1,7 @@
 import { parseArgs } from 'node:util';
 import { GitHubError, apiPath, createClient, currentRepo, repoFromEnv } from '../lib/github.mjs';
 import { loadConfig, repoRoot } from '../lib/config.mjs';
-import { deriveStatus, isValidSessionId, loadIssueFacts, parseFooter } from '../lib/issue-model.mjs';
+import { DEFAULT_BASE, deriveStatus, isValidSessionId, loadIssueFacts, parseFooter } from '../lib/issue-model.mjs';
 import { hasMarker, parseSections, parseStateSection, removeMarker } from '../lib/markdown.mjs';
 import { isTrustedAuthor, sameLogin, untrustedBlock } from '../lib/trust.mjs';
 import './token.mjs'; // exits on an unsupported Node before the script runs
@@ -69,12 +69,21 @@ function journalSection({ comments }, config) {
   return section('Journal', ...entries.map((comment) => textBlock(removeMarker(comment.body, 'checkpoint').trim(), { login: comment.user.login, kind: 'comment' }, config)));
 }
 
+function diffGuidance(base) {
+  if (base !== DEFAULT_BASE && !/^epic\/\d+$/.test(base)) {
+    return plain(`PR base ${base} is unexpected; stop and ask before updating`);
+  }
+  return plain(`Update from the base with git merge origin/${base}; never rebase`);
+}
+
 function diffSection({ pull, files }, config) {
-  if (!pull) return noPullRequest('Diff against main');
+  if (!pull) return noPullRequest('Diff');
+  const base = oneLine(pull.base.ref);
   const added = files.reduce((sum, file) => sum + file.additions, 0);
   const deleted = files.reduce((sum, file) => sum + file.deletions, 0);
   const rows = files.map((file) => `${file.filename} +${file.additions} -${file.deletions}`);
-  return section('Diff against main', textBlock([`${files.length} files, +${added} -${deleted}`, ...rows].join('\n'), { login: pull.user?.login, kind: 'pull-request' }, config));
+  const summary = textBlock([`${files.length} files, +${added} -${deleted}`, ...rows].join('\n'), { login: pull.user?.login, kind: 'pull-request' }, config);
+  return section(`Diff against ${base}`, diffGuidance(base), summary);
 }
 
 function ciSection({ checks }) {
