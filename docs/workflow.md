@@ -37,6 +37,20 @@ flowchart TD
 
 A worker session runs these as `node scripts/agent/token.mjs exec -- node scripts/agent/<name>.mjs` on Node 24+. Every GitHub call, reads included, goes through `node scripts/agent/token.mjs exec -- `, so GitHub sees the agent App and never your login. A bare `gh` or `gh.exe` is denied outright. Stage 1a (#349, #350, #351) changes diagnostics, makes `next` skip blocked tasks from the list payload, and adds the `release --decision` refusal for an issue without `needs-decision`; acceptance, branch targets, required checks and owner permissions remain unchanged.
 
+For chat intake, reuse an issue with `node scripts/gw.mjs start --issue N`, or validate and create a draft from `.github/groundwork/templates/` with `node scripts/gw.mjs start --type <Feature|Bug|Chore|Spike> --size <S|M> --title <title> --body-file <path>`. Both paths print the claim command; run it before editing. A standalone parentless Feature, Bug, Chore or Spike may leave `## Serves` empty and needs exactly one of `size:S` or `size:M`; a child names `E` criteria of its nearest Epic.
+
+`pr-size` treats Epic pair branches differently once `PR metadata` accepts their contract:
+
+| PR | What counts toward 400 lines and 20 files |
+|---|---|
+| `epic/E` landing | No cap; the summary still reports its non-excluded line and file totals |
+| `sync/E` | Only the non-`main` delta, including conflict resolutions; `size-exception` does not lift the cap |
+| Ordinary, child and `plan/E` | The normal non-excluded file list; an owner `size-exception` can turn overages into warnings |
+
+A pair with contract errors stays on the ordinary rule, and its summary names those errors.
+
+Claude Code alone has the `PreToolUse` edit guard: it refuses tracked-file edits and new non-ignored files unless their checkout is on `issue/N`, `epic/N`, `plan/N` or `sync/N`. A refusal names the branch and next commands. Other harnesses follow the written intake rule without that hook.
+
 | Step | Command | Does |
 |---|---|---|
 | Pick | `next` | Next ready task or takeover candidate, with the reason for every skipped one |
@@ -54,13 +68,13 @@ Planner and reviewer sessions use two more scripts, driven by the `groundwork-pl
 |---|---|---|
 | Planner | `plan-lint N [--post]` | Lints the epic's plan and prints lane width; `--post` creates or updates the one report comment. `plan-lint.yml` posts it on epic events too |
 | Planner | `plan-lint N --close` | Checks the epic against the close list (4.5) before you close it; writes nothing |
-| Reviewer | `review-queue` | Ready PRs with no review from the agent account on the current head, and Dependabot PRs. A review counts with a `Reviewer:` line first or last, on the current head. It does not exclude your own session |
+| Reviewer | `review-queue` | Ready PRs targeting the repository default branch with no review from the agent account on the current head, and Dependabot PRs to that branch. A review counts with a `Reviewer:` line first or last, on the current head. It does not exclude your own session |
 
 Sections: planning [6.2](spec.md), worker loop [6.3](spec.md), PR contract [7](spec.md), CI [8](spec.md), rulesets [9](spec.md), releases [11](spec.md).
 
 ## Your touchpoints
 
-- Accept epics: apply the `accepted` label once the plan reads right. Nothing is built before this.
+- Accept epics: apply the `accepted` label once the plan reads right. This authorizes their children; standalone tasks need no accepted Epic.
 - Answer `needs-decision` issues. The agent stops and waits (6.6).
 - Approve PRs that touch protected paths (CODEOWNERS, 9.4).
 - Approve admin runs in the browser or the GitHub mobile app (section 12).

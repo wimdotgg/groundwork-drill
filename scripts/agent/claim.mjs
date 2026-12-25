@@ -5,8 +5,8 @@ import { GitHubError, apiPath, createClient, currentRepo, repoFromEnv } from '..
 import { loadConfig, repoRoot } from '../lib/config.mjs';
 import { sameLogin } from '../lib/trust.mjs';
 import {
-  TITLE_TYPES, claimCommitMessage, isValidAgent, isValidSessionId, leaseState, loadIssueFacts, parseClaimCommit,
-  parseConventionalTitle, parseFooter,
+  TITLE_TYPES, claimCommitMessage, findNearestEpic, isValidAgent, isValidSessionId, leaseState, loadIssueFacts,
+  parseClaimCommit, parseConventionalTitle, parseFooter, resolveBase,
 } from '../lib/issue-model.mjs';
 import { unmetReadiness } from './next.mjs';
 import { fillTemplate, findClosingRefs, hasMarker, removeMarker, templateSection } from '../lib/markdown.mjs';
@@ -22,8 +22,6 @@ import './token.mjs'; // exits on an unsupported Node before the script runs
 export const EXIT_CLAIMED = 0;
 export const EXIT_ERROR = 1;
 export const EXIT_HELD = 3;
-const DEFAULT_BRANCH = 'main';
-const EPIC_TYPE = 'Epic';
 const NOT_FOUND = 404;
 const UNPROCESSABLE = 422;
 const CREATED = 201;
@@ -137,42 +135,6 @@ async function headIsOwnClaimCommit(context, sha) {
 async function branchBelongsToSession(context, sha, openPull) {
   if (openPull) return !hasMarker(openPull.body ?? '', 'released') && footerSession(openPull.body) === context.session;
   return headIsOwnClaimCommit(context, sha);
-}
-
-/** @returns {Promise<number|null>} the nearest ancestor of type Epic, or null when there is none */
-async function findNearestEpic({ client, repo, number }) {
-  const seen = new Set([number]);
-  let child = number;
-  for (;;) {
-    const response = await client.request('GET', apiPath(`${REPO_PATH}/issues/{child}/parent`, repoParams(repo, { child })), {
-      okStatuses: [NOT_FOUND],
-    });
-    if (response.status === NOT_FOUND) return null;
-    const parent = response.data;
-    if (parent.type?.name === EPIC_TYPE) return parent.number;
-    if (seen.has(parent.number)) throw new GitHubError(`claim: #${number} has a parent cycle at #${parent.number}`);
-    seen.add(parent.number);
-    child = parent.number;
-  }
-}
-
-async function findEpicBase(context) {
-  const { client, repo } = context;
-  const epic = await findNearestEpic(context);
-  if (epic === null) return null;
-  const response = await client.request('GET', apiPath(`${REPO_PATH}/git/ref/heads/epic/{epic}`, repoParams(repo, { epic })), {
-    okStatuses: [NOT_FOUND],
-  });
-  return response.status === NOT_FOUND ? null : { name: `epic/${epic}`, sha: response.data.object.sha };
-}
-
-/** @returns {Promise<{ name: string, sha: string }>} the nearest Epic's `epic/E` when that branch exists, else main */
-async function selectBase(context) {
-  const epicBase = await findEpicBase(context);
-  if (epicBase) return epicBase;
-  const { client, repo } = context;
-  const response = await client.request('GET', apiPath(`${REPO_PATH}/git/ref/heads/{branch}`, repoParams(repo, { branch: DEFAULT_BRANCH })));
-  return { name: DEFAULT_BRANCH, sha: response.data.object.sha };
 }
 
 /**
@@ -346,7 +308,7 @@ export async function runClaim(context) {
     const unmet = await context.findUnmetReadiness(number);
     if (unmet) return { exitCode: EXIT_HELD, reason: `#${number} is not ready (${unmet.code}): ${unmet.reason}` };
   }
-  const base = openPull ? null : await selectBase(context);
+  const base = openPull ? null : await resolveBase(client, repo, await findNearestEpic(client, repo, issue));
   if (!branch.exists && !await createClaimRef(context, base.sha)) {
     return { exitCode: EXIT_HELD, reason: `${issueBranch(number)} is already claimed` };
   }

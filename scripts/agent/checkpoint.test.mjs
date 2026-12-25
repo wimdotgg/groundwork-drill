@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { cp, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -30,6 +30,8 @@ function setup({
     'PATCH /repos/o/r/pulls/5': { status: 200, data: {}, headers: {} },
     'POST /repos/o/r/issues/5/comments': { status: commentStatus, data: {}, headers: {} },
   };
+  const pull = pr ? { base: { ref: 'main' }, ...pr } : null;
+  routes['GET /repos/o/r/pulls?head=o%3Aissue%2F87&state=open'].data = pull ? [pull] : [];
   const bodies = [];
   const client = createFixtureClient(routes, { onCall: (record) => calls.push(`${record.method} ${record.path}`) });
   const request = client.request.bind(client);
@@ -101,10 +103,10 @@ test('checkpoint --json reports a failure on stdout and one matching stderr line
 });
 
 test('AC1: pushes, rewrites State with the next checkpoint number, keeps the footer, posts the journal, deletes input', async () => {
-  const env = setup();
+  const env = setup({ pr: { number: 5, draft: true, body: PR_BODY, base: { ref: 'epic/334' } } });
   await withInput(valid, async (file) => {
     const result = await run(env, options(file));
-    assert.deepEqual(result, { ok: true, number: 87, pr: 5, checkpoint: 3 });
+    assert.deepEqual(result, { ok: true, number: 87, pr: 5, checkpoint: 3, base: 'epic/334' });
     assert.deepEqual(env.gitCalls, ['rev-parse --abbrev-ref HEAD', 'push origin issue/87']);
     assert.deepEqual(env.calls.filter((call) => !call.startsWith('GET')), [
       'PATCH /repos/o/r/pulls/5', 'POST /repos/o/r/issues/5/comments',
@@ -164,10 +166,10 @@ test('AC3: a rejected push exits non-zero before the PR is edited', async () => 
 test('checkpoint reports the rejected Git line', async () => {
   const stderr = 'To origin\n ! [rejected] issue/2 -> issue/2 (non-fast-forward)\nerror: failed to push some refs\n';
   for (const auto of [false, true]) {
-    const env = setup({ pushCode: 1, pushStderr: stderr });
+    const env = setup({ pr: { number: 5, draft: true, body: PR_BODY, base: { ref: 'epic/334' } }, pushCode: 1, pushStderr: stderr });
     await withInput(valid, async (file) => {
       await assert.rejects(run(env, options(file, { auto })), (error) => error.message
-        === 'push of issue/87 was rejected: ! [rejected] issue/2 -> issue/2 (non-fast-forward)');
+        === 'push of issue/87 was rejected: ! [rejected] issue/2 -> issue/2 (non-fast-forward); if the remote branch moved, merge origin/issue/87; update from the base with git merge origin/epic/334; never rebase or force');
       assert.equal(existsSync(file), true);
     });
   }
@@ -184,8 +186,16 @@ test('checkpoint chooses remote, fatal, or fallback Git error lines', async () =
   ];
   for (const [pushStderr, expected] of cases) {
     await assert.rejects(run(setup({ pushCode: 1, pushStderr }), options('unused.json', { auto: true })),
-      (error) => error.message === `push of issue/87 was rejected: ${expected}`);
+      (error) => error.message === `push of issue/87 was rejected: ${expected}; if the remote branch moved, merge origin/issue/87; update from the base with git merge origin/main; never rebase or force`);
   }
+});
+
+test('checkpoint rejected push stops and asks for an unexpected base without quoting it', async () => {
+  const base = 'main; echo unsafe';
+  const env = setup({ pr: { number: 5, draft: true, body: PR_BODY, base: { ref: base } }, pushCode: 1 });
+  await assert.rejects(run(env, options('unused.json', { auto: true })), (error) => error.message
+    .endsWith('if the remote branch moved, merge origin/issue/87; the PR base is unexpected; stop and ask; never rebase or force')
+    && !error.message.includes(base));
 });
 
 test('AC4: --auto skips with no write off an issue branch, with no PR, or on a ready PR', async () => {
@@ -206,7 +216,7 @@ test('--auto without an input file pushes after the footer check and writes noth
   const env = setup();
   await withInput(null, async (file) => {
     const result = await run(env, options(file, { auto: true }));
-    assert.deepEqual(result, { ok: true, number: 87, pr: 5, checkpoint: 2 });
+    assert.deepEqual(result, { ok: true, number: 87, pr: 5, checkpoint: 2, base: 'main' });
     assert.deepEqual(env.gitCalls, ['rev-parse --abbrev-ref HEAD', 'push origin issue/87']);
     assert.deepEqual(env.calls.filter((call) => !call.startsWith('GET')), []);
   });
@@ -223,6 +233,46 @@ test('footer naming another session exits 3 before any push, with and without --
       assert.equal(env.gitCalls.some((call) => call.startsWith('push')), false);
       assert.deepEqual(env.calls.filter((call) => !call.startsWith('GET')), []);
     });
+  }
+});
+
+test('checkpoint --json refuses another session in a temporary repository before any push', async () => {
+  const temporaryRoot = await mkdtemp(path.join(tmpdir(), 'checkpoint-script-'));
+  try {
+    await cp(path.join(root, 'scripts'), path.join(temporaryRoot, 'scripts'), { recursive: true });
+    const runGit = (args) => {
+      const result = spawnSync('git', args, { cwd: temporaryRoot, encoding: 'utf8' });
+      assert.equal(result.status, 0, result.stderr);
+    };
+    runGit(['init', '--initial-branch', 'issue/87']);
+    runGit(['-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgsign=false', 'commit', '--allow-empty', '-m', 'test']);
+    const body = PR_BODY.replace(FOOTER, FOOTER.replace('w87-a1', 'other'));
+    const routes = {
+      'GET /repos/o/r/pulls?head=o%3Aissue%2F87&state=open': {
+        status: 200, data: [{ number: 5, draft: true, body, base: { ref: 'epic/334' } }], headers: {},
+      },
+    };
+    const stub = `
+      const routes = ${JSON.stringify(routes)};
+      globalThis.fetch = async (input, init) => {
+        const url = new URL(input);
+        const route = routes[\`\${init.method} \${url.pathname}\${url.search}\`]
+          ?? routes[\`\${init.method} \${url.pathname}\${decodeURIComponent(url.search)}\`];
+        if (!route) throw new Error(\`no fixture for \${init.method} \${url.pathname}\${url.search}\`);
+        return new Response(JSON.stringify(route.data), { status: route.status });
+      };`;
+    const script = path.join(temporaryRoot, 'scripts', 'agent', 'checkpoint.mjs');
+    const result = spawnSync(process.execPath, ['--import', `data:text/javascript,${encodeURIComponent(stub)}`, script, '--session', 'w87-a1', '--json'], {
+      cwd: temporaryRoot,
+      env: { ...process.env, GH_TOKEN: 'test', GITHUB_ACTIONS: 'true', GITHUB_TOKEN: 'test', GITHUB_REPOSITORY: 'o/r' },
+      encoding: 'utf8',
+    });
+    const reason = 'PR footer names session other';
+    assert.equal(result.status, 3, JSON.stringify({ stdout: result.stdout, stderr: result.stderr }));
+    assert.deepEqual(JSON.parse(result.stdout), { ok: false, reason });
+    assert.equal(result.stderr, `${reason}\n`);
+  } finally {
+    await rm(temporaryRoot, { recursive: true, force: true });
   }
 });
 
@@ -273,7 +323,7 @@ test('a missing or non-numeric State checkpoint is refused, not read as 0', asyn
 test('--auto with an input file runs the full checkpoint', async () => {
   const env = setup();
   await withInput(valid, async (file) => {
-    assert.deepEqual(await run(env, options(file, { auto: true })), { ok: true, number: 87, pr: 5, checkpoint: 3 });
+    assert.deepEqual(await run(env, options(file, { auto: true })), { ok: true, number: 87, pr: 5, checkpoint: 3, base: 'main' });
     assert.equal(env.bodies.length, 2);
     assert.equal(existsSync(file), false);
   });

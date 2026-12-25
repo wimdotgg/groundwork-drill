@@ -115,6 +115,19 @@ test('touches-overlap: a directory prefix overlaps, a sibling path and a closed 
 });
 
 
+test('touches-overlap: a top-level Touches directory with a trailing slash overlaps its files', () => {
+  const againstFile = [
+    task(1, { touches: '`scripts/`' }), task(2, { touches: '`scripts/agent/next.mjs`' }), task(3, { blockedBy: [1, 2] }),
+  ];
+  assert.deepEqual(codes(lint(againstFile)), ['touches-overlap']);
+  const sameDirectory = [task(1, { touches: '`scripts/`' }), task(2, { touches: '`scripts/`' }), task(3, { blockedBy: [1, 2] })];
+  assert.deepEqual(codes(lint(sameDirectory)), ['touches-overlap']);
+  const linked = [task(1, { touches: '`scripts/`' }), task(2, { touches: '`scripts/`', blockedBy: [1] })];
+  assert.deepEqual(lint(linked), []);
+  const exactFile = [task(1, { touches: '`docs/spec.md`' }), task(2, { touches: '`docs/spec.md`' }), task(3, { blockedBy: [1, 2] })];
+  assert.deepEqual(codes(lint(exactFile)), ['touches-overlap']);
+});
+
 test('touches-overlap: a link through a third task counts', () => {
   const viaThird = [
     task(1, { touches: '`a.mjs`' }), task(2, { touches: '`b.mjs`', blockedBy: [1] }), task(3, { touches: '`a.mjs`', blockedBy: [2] }),
@@ -127,6 +140,8 @@ test('touches-overlap: empty markers and words that are no path never overlap', 
   assert.deepEqual(lint(pair('none')), []);
   assert.deepEqual(lint(pair('_No response_')), []);
   assert.deepEqual(lint(pair('n/a')), []);
+  assert.deepEqual(lint(pair('n/a/')), []);
+  assert.deepEqual(lint(pair('///')), []);
   const shared = [task(1, { touches: '`a.mjs` (`protected`)' }), task(2, { touches: '`b.mjs` (`protected`)' }), task(3, { blockedBy: [1, 2] })];
   assert.deepEqual(lint(shared), []);
 });

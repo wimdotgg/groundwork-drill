@@ -485,6 +485,26 @@ function sameBypassActors(live, desired) {
   return left.length === right.length && coversEach(left, right);
 }
 
+function isEmptyOrOff(value) {
+  if (value === null || value === undefined || value === false || value === '') return true;
+  if (Array.isArray(value)) return value.length === 0;
+  if (isPlainObject(value)) return Object.values(value).every(isEmptyOrOff);
+  return false;
+}
+
+function undeclaredParameterRows(rulesetName, desiredRule, liveRule) {
+  const declared = desiredRule.parameters ?? {};
+  return Object.entries(liveRule.parameters ?? {})
+    .filter(([parameter, value]) => !Object.hasOwn(declared, parameter) && !isEmptyOrOff(value))
+    .map(([parameter, value]) => row(
+      'rulesets',
+      `${rulesetName}.rules.${desiredRule.type}.${parameter}`,
+      'undeclared; owner decides: declare it in the ruleset file or turn it off live',
+      value,
+      'extra',
+    ));
+}
+
 /**
  * A live-only rule type is `extra`, including `code_scanning` on a template `main` that lacks it: projects commit
  * the rule before pass 2 (spec 14.2 step 4). A live rule that exists but is weaker than desired is always `differ`.
@@ -492,13 +512,14 @@ function sameBypassActors(live, desired) {
 function compareRules(rulesetName, desiredRules, liveRules, signals) {
   const liveByType = new Map(liveRules.map((rule) => [rule.type, rule]));
   const desiredTypes = new Set(desiredRules.map((rule) => rule.type));
-  const rows = desiredRules.map((rule) => {
+  const rows = desiredRules.flatMap((rule) => {
     const key = `${rulesetName}.rules.${rule.type}`;
     const liveRule = liveByType.get(rule.type);
     const deferrable = rulesetName === MAIN_RULESET && rule.type === CODE_SCANNING_RULE;
     const mismatch = deferrable ? codeScanningMismatch(signals) : 'differ';
-    if (!liveRule) return row('rulesets', key, rule, null, mismatch === 'differ' ? 'missing' : mismatch);
-    return row('rulesets', key, rule, liveRule, covers(liveRule, rule) ? 'match' : 'differ');
+    if (!liveRule) return [row('rulesets', key, rule, null, mismatch === 'differ' ? 'missing' : mismatch)];
+    const result = covers(liveRule, rule) ? 'match' : 'differ';
+    return [row('rulesets', key, rule, liveRule, result), ...undeclaredParameterRows(rulesetName, rule, liveRule)];
   });
   const extras = liveRules.filter((rule) => !desiredTypes.has(rule.type));
   return [...rows, ...extras.map((rule) => row('rulesets', `${rulesetName}.rules.${rule.type}`, null, rule, 'extra'))];

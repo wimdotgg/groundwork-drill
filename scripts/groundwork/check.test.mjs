@@ -4,13 +4,17 @@ import { readFileSync } from 'node:fs';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { createFixtureClient } from '../lib/github.mjs';
-import { PROTECTED_LABELS_EVENT_POLICY as EVENT_POLICY } from '../lib/settings.mjs';
+import {
+  PROTECTED_LABELS_EVENT_POLICY as EVENT_POLICY, compareStates, loadDesiredState,
+} from '../lib/settings.mjs';
 import { OP, PERMISSIONS, TOKEN_SCOPE, run, runCheck, validateArgs } from './check.mjs';
 
 const OWNER = 'wimdotgg';
 const REPO = 'groundwork';
 const R = `/repos/${OWNER}/${REPO}`;
+const REAL_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const CONFIG = {
   controlRepo: 'groundwork',
   accounts: { owner: 'wianvdm', agent: 'wimdotgg-agent[bot]' },
@@ -110,6 +114,59 @@ test('validateArgs accepts no keys and rejects unknown ones', () => {
   assert.deepEqual(validateArgs(['dry']), ['args must be a JSON object']);
 });
 
+test('#366 AC3: the real settings enable squash and merge commits', () => {
+  const settings = JSON.parse(readFileSync(new URL('../../.github/groundwork/settings.json', import.meta.url), 'utf8'));
+  assert.equal(settings.repository.allow_merge_commit, true);
+  assert.equal(settings.repository.allow_squash_merge, true);
+});
+
+test('#366 AC1-AC3: the real branch rulesets declare their contracts', async () => {
+  const state = await loadDesiredState({ root: REAL_ROOT });
+  const epic = state.rulesets.find((ruleset) => ruleset.name === 'epic-branches');
+  assert.equal(epic.target, 'branch');
+  assert.deepEqual(epic.conditions.ref_name.include, ['refs/heads/epic/*']);
+  assert.deepEqual(epic.bypass_actors, []);
+  const ruleTypes = epic.rules.map((rule) => rule.type);
+  for (const type of ['deletion', 'non_fast_forward', 'pull_request', 'required_status_checks']) assert.ok(ruleTypes.includes(type));
+  for (const type of ['merge_queue', 'required_linear_history']) assert.ok(!ruleTypes.includes(type));
+  const pullRequest = epic.rules.find((rule) => rule.type === 'pull_request');
+  assert.equal(pullRequest.parameters.require_code_owner_review, false);
+  const required = epic.rules.find((rule) => rule.type === 'required_status_checks').parameters;
+  assert.equal(required.strict_required_status_checks_policy, true);
+  assert.equal(required.do_not_enforce_on_create, true);
+  assert.deepEqual(required.required_status_checks, [
+    { context: 'Check', integration_id: 15368 },
+    { context: 'PR metadata', integration_id: 15368 },
+    { context: 'pr-size', integration_id: 15368 },
+  ]);
+  const main = state.rulesets.find((ruleset) => ruleset.name === 'main');
+  assert.deepEqual(main.rules.find((rule) => rule.type === 'pull_request').parameters.allowed_merge_methods, ['squash']);
+  assert.ok(main.rules.some((rule) => rule.type === 'required_linear_history'));
+});
+
+function yamlBlock(text, name) {
+  const block = text.split(`  ${name}:\n`)[1];
+  assert.ok(block, `${name} block exists`);
+  return block.split(/\n  [\w-]+:/)[0];
+}
+
+test('#366 AC4: ci triggers and base checkouts enforce the required Check contract', () => {
+  const ci = readFileSync(path.join(REAL_ROOT, '.github', 'workflows', 'ci.yml'), 'utf8').replaceAll('\r\n', '\n');
+  const expectedPullRequest = '    types: [opened, synchronize, reopened, ready_for_review]';
+  const assertPullRequest = (text) => assert.equal(yamlBlock(text, 'pull_request'), expectedPullRequest);
+  assertPullRequest(ci);
+  const withBranches = ci.replace(expectedPullRequest, `${expectedPullRequest}\n    branches: [main]`);
+  assert.throws(() => assertPullRequest(withBranches), { name: 'AssertionError' });
+  assert.match(ci, /^  merge_group:$/m);
+  const check = yamlBlock(ci, 'check');
+  assert.match(check, /^    name: Check$/m);
+  assert.match(check, /^    needs: \[verify, security, test-integrity, scripts, settings-plan\]$/m);
+  assert.match(check, /^    if: always\(\)$/m);
+  for (const name of ['test-integrity', 'settings-plan', 'check']) {
+    assert.ok(yamlBlock(ci, name).includes('ref: ${{ github.event.pull_request.base.sha || github.sha }}'), name);
+  }
+});
+
 test('runCheck: a control repo matching its desired state passes with only match rows', async () => {
   await withTempRoot(MATCH_FILES, async (root) => {
     const result = await runCheck(opContext(createFixtureClient(liveRoutes()), root));
@@ -170,6 +227,76 @@ test('runCheck: one differing setting fails and the row lands in the summary tab
     assert.match(result.summary, /- match: \d+/);
     assert.deepEqual(logged, [`check wimdotgg/groundwork: ${checkResult.rows.length} rows, 1 mismatching`]);
   });
+});
+
+test('#366 AC5: run summary preserves the whole undeclared-parameter owner decision', async () => {
+  const files = {
+    ...MATCH_FILES,
+    'rulesets/main.json': {
+      ...MATCH_FILES['rulesets/main.json'],
+      rules: [{ type: 'pull_request', parameters: {} }],
+    },
+  };
+  await withTempRoot(files, async (root) => {
+    const liveMain = {
+      ...MATCH_FILES['rulesets/main.json'],
+      id: 1,
+      rules: [{
+        type: 'pull_request',
+        parameters: {
+          required_reviewers: [],
+          dismissal_restriction: { enabled: false, allowed_actors: [] },
+          require_extra_approval_for_unattributed_changes: true,
+        },
+      }],
+    };
+    const client = createFixtureClient(liveRoutes({ [`GET ${R}/rulesets/1`]: ok(liveMain) }));
+    const result = await run(opContext(client, root));
+    const expected = 'undeclared; owner decides: declare it in the ruleset file or turn it off live';
+    assert.equal(result.ok, false);
+    assert.ok(result.summary.includes(`| \`"${expected}"\` | \`true\` |`), result.summary);
+  });
+});
+
+function githubReadbackRules(ruleset) {
+  return ruleset.rules.map((rule) => {
+    if (rule.type !== 'pull_request') return structuredClone(rule);
+    return {
+      ...structuredClone(rule),
+      parameters: {
+        ...rule.parameters,
+        required_reviewers: [],
+        dismissal_restriction: { enabled: false, allowed_actors: [] },
+        require_extra_approval_for_unattributed_changes: true,
+      },
+    };
+  });
+}
+
+test('#366 AC5: real branch rulesets expose only read-back extras and unreadable bypass actors', async () => {
+  const desired = await loadDesiredState({ root: REAL_ROOT });
+  desired.rulesets = desired.rulesets.filter((ruleset) => ['epic-branches', 'main'].includes(ruleset.name));
+  const liveRulesets = desired.rulesets.map((ruleset) => {
+    const live = structuredClone(ruleset);
+    live.rules = githubReadbackRules(live);
+    delete live.bypass_actors;
+    return live;
+  });
+  const live = { rulesets: { readable: true, value: liveRulesets } };
+  const context = { repoKind: 'control', config: CONFIG, signals: { kitInstalled: true, codeScanningConfigured: true, pass2Ran: true } };
+  const rows = compareStates(desired, live, context).filter((row) => row.section === 'rulesets');
+  const parameter = 'rules.pull_request.require_extra_approval_for_unattributed_changes';
+  assert.deepEqual(rows.filter((row) => row.result !== 'match').map((row) => row.key).sort(), [
+    'epic-branches.bypass_actors', `epic-branches.${parameter}`, 'main.bypass_actors', `main.${parameter}`,
+  ]);
+  for (const name of ['epic-branches', 'main']) {
+    assert.equal(rows.find((row) => row.key === `${name}.bypass_actors`).result, 'unreadable');
+    const extra = rows.find((row) => row.key === `${name}.${parameter}`);
+    assert.equal(extra.result, 'extra');
+    assert.equal(extra.live, true);
+    assert.equal(rows.some((row) => row.key.endsWith('required_reviewers')), false);
+    assert.equal(rows.some((row) => row.key.endsWith('dismissal_restriction')), false);
+  }
 });
 
 test('runCheck: code scanning rows are deferred before pass 2 and the check passes', async () => {

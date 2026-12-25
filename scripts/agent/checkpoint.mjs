@@ -5,8 +5,8 @@ import { readFile, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
 import { CONFIG_DIR, ConfigError, loadConfig, repoRoot } from '../lib/config.mjs';
-import { apiPath, currentRepo, createClient, GitHubError } from '../lib/github.mjs';
-import { isValidSessionId, parseFooter } from '../lib/issue-model.mjs';
+import { apiPath, currentRepo, createClient, GitHubError, repoFromEnv } from '../lib/github.mjs';
+import { DEFAULT_BASE, isValidSessionId, parseFooter } from '../lib/issue-model.mjs';
 import {
   fillTemplate, parseSections, parseStateSection, replaceSection, templatePlaceholders,
 } from '../lib/markdown.mjs';
@@ -82,7 +82,7 @@ async function findPullRequest({ client, repo, branch }) {
   return pulls.data[0] ?? null;
 }
 
-async function push({ git, branch }) {
+async function push({ git, branch, base }) {
   const { code, stderr } = await git(['push', 'origin', branch]);
   if (code === 0) return;
   const lines = stderr.trim().split(/\r?\n/).map((line) => line.trim());
@@ -90,7 +90,9 @@ async function push({ git, branch }) {
     ?? lines.find((line) => /^remote:\s*\S/.test(line))
     ?? lines.find((line) => line.startsWith('fatal:'))
     ?? lines[0];
-  throw new CheckpointError(`push of ${branch} was rejected: ${selected || `git exit ${code}`}`);
+  const baseStep = base === DEFAULT_BASE || /^epic\/\d+$/.test(base) ? `update from the base with git merge origin/${base}` : 'the PR base is unexpected; stop and ask';
+  const nextStep = `if the remote branch moved, merge origin/${branch}; ${baseStep}; never rebase or force`;
+  throw new CheckpointError(`push of ${branch} was rejected: ${selected || `git exit ${code}`}; ${nextStep}`);
 }
 
 async function readInput(file) {
@@ -150,6 +152,7 @@ export async function runCheckpoint({ options, root, client, repo, git, now = ()
   if (pr === null && auto) return { ok: true, skipped: `no open PR for ${branch}` };
   if (pr === null) throw new CheckpointError(`no open PR for ${branch}`);
   if (auto && !pr.draft) return { ok: true, skipped: 'PR is not a draft' };
+  const base = pr.base.ref;
 
   const footer = parseFooter(pr.body ?? '');
   if (footer === null) throw new CheckpointError('PR body has no Agent footer');
@@ -160,8 +163,8 @@ export async function runCheckpoint({ options, root, client, repo, git, now = ()
   if (inputText === null && !auto) throw new CheckpointError(`input file ${options.input} not found`);
   const current = currentCheckpointNumber(pr.body);
   if (inputText === null) {
-    await push({ git, branch });
-    return { ok: true, number, pr: pr.number, checkpoint: current };
+    await push({ git, branch, base });
+    return { ok: true, number, pr: pr.number, checkpoint: current, base };
   }
 
   const checkpoint = current + 1;
@@ -172,11 +175,11 @@ export async function runCheckpoint({ options, root, client, repo, git, now = ()
   const rendered = render({
     input: parseInput(inputText), header, templates: await loadTemplates(root), limits: config.limits,
   });
-  await push({ git, branch });
+  await push({ git, branch, base });
   await postState({ client, repo, pr, body: pr.body, state: rendered.state });
   await postJournal({ client, repo, pr, comment: rendered.comment });
   await removeInput(path.resolve(root, options.input));
-  return { ok: true, number, pr: pr.number, checkpoint };
+  return { ok: true, number, pr: pr.number, checkpoint, base };
 }
 
 const gitIn = (cwd) => (args) => {
@@ -243,7 +246,7 @@ function parseOptions(argv, env) {
 function report(result, json) {
   if (json) return `${JSON.stringify(result)}\n`;
   if (result.skipped) return `checkpoint skipped: ${result.skipped}\n`;
-  return `checkpoint ${result.checkpoint} done on PR #${result.pr}\n`;
+  return `checkpoint ${result.checkpoint} done on PR #${result.pr} (base ${result.base})\n`;
 }
 
 async function main(argv, env) {
@@ -255,7 +258,8 @@ async function main(argv, env) {
   }
   const root = repoRoot(import.meta.url);
   const result = await runCheckpoint({
-    options, root, client: createClient({ env }), repo: await currentRepo(), git: gitIn(root),
+    options, root, client: createClient({ env }),
+    repo: env.GITHUB_REPOSITORY ? repoFromEnv(env) : await currentRepo(), git: gitIn(root),
   });
   process.stdout.write(report(result, options.json));
   return 0;

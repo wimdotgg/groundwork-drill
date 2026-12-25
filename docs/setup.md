@@ -189,6 +189,12 @@ The agent requests `apply-settings --repo groundwork --ref <main sha>`; you appr
 
 This run creates the `protected-labels-events` Actions policy on the control repository; bootstrap or a targeted `apply-settings` creates it on each generated public repository. It is `active`, targets only `.github/workflows/protected-labels.yml`, allows `issues` and `pull_request_target`, and has no actor allowlist. The page is **Settings -> Actions -> Policies**. Manual creation is only for immediate recovery.
 
+Import `.github/groundwork/rulesets/epic-branches.json` yourself or let `apply-settings` create it. On https://github.com/<org>/groundwork/settings/rules, open `epic-branches` and read: required checks `Check`, `PR metadata` and `pr-size` from GitHub Actions; branches must be up to date; merge methods squash and merge; no code-owner review or merge queue; deletions and force pushes blocked. Children into `epic/E` use squash, `sync/E` uses a merge commit, and `main` stays squash-only through `rulesets/main.json`. The drill read-back is #370; live apply is #389. An existing project sets `repository.allow_merge_commit` in its own settings PR because `kit-update` leaves `settings.json` alone.
+
+An `extra` row ending in `require_extra_approval_for_unattributed_changes` means GitHub read back a rule parameter the file does not declare. It is an owner decision. `check`, and the checks ending `apply-settings`, `bootstrap` and `bootstrap-pass2`, stay red until the owner declares that parameter in the file or switches it off in the live ruleset (#389).
+
+**WARNING:** Until #426 lands, `apply-settings` run from `main` deletes the live `epic-branches` ruleset on `groundwork`, because `main` does not declare it.
+
 - Verify: the run is green, https://github.com/<org>/groundwork/settings/rules lists the rulesets, and the probe prints `push probe rejected: main is protected`. A probe saying `main` is NOT protected means the rulesets did not apply: stop.
 
 ### `release-dispatch` · app
@@ -213,6 +219,8 @@ Pass 1, the probe and pass 2 run through `request.mjs`; every `admin` run waits 
 Available now for existing repos: `apply-settings --repo <name> [--ref <sha>]` (after a settings PR merges; you also approve the PR as CODEOWNER), `check --repo <name>` (read-only drift check), `script --repo <name> --script <admin-ops file> [--ref <sha>] [--args <json>]` (one reviewed script from `admin-ops/`; the delegated approval needs `ref` equal to the `main` head) and `selftest` (bootstraps a throwaway `selftest-<run id>` repository, runs `check` and four probes, archives it; deleting it stays yours).
 
 To move a project to a newer release, an agent claims a Chore issue and runs `node scripts/agent/token.mjs exec -- node scripts/kit-update.mjs <vX.Y.Z>` on its `issue/N` branch. A project older than `v0.7.0` has no script yet: copy `scripts/kit-update.mjs` from the tag by hand first. The first update is large and may need your `size-exception`. `kit-update` adds `.github/workflows/deploy.yml` when the project has none, so a project that deploys from a differently named workflow renames it to `deploy.yml` first, or it deploys twice.
+
+A project's first update to a release that ships `rulesets/epic-branches.json` runs its old `kit-update.mjs`, which skips that file. Copy `scripts/kit-update.mjs` from the tag and commit it on the issue branch first; otherwise the ruleset arrives only with the next release.
 
 ## Upstream updates
 

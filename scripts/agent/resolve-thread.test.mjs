@@ -14,14 +14,16 @@ const config = {
 };
 const OWNER = { __typename: 'User', login: 'owner1' };
 const footer = (session) => `Closes #5\n\n---\nAgent: a/b · session ${session}`;
+const landingFooter = (session) => `Epic: #5\n\n---\nAgent: a/b · session ${session}`;
 const thread = (id, overrides = {}) => ({
   id, isResolved: false, path: 'src/a.mjs', line: 4, originalLine: 4, comments: { nodes: [{ author: OWNER, body: `rename ${id}\nsecond line` }] }, ...overrides,
 });
 const pullRequest = (overrides = {}) => ({
-  state: 'OPEN', headRefName: 'issue/5', isCrossRepository: false, headRepository: { nameWithOwner: 'acme/app' }, body: footer('s1'),
+  state: 'OPEN', headRefName: 'issue/5', baseRefName: 'main', isCrossRepository: false, headRepository: { nameWithOwner: 'acme/app' }, body: footer('s1'),
   reviewThreads: { pageInfo: { hasNextPage: false }, nodes: [thread('T1'), thread('T2', { isResolved: true, path: 'src/done.mjs' })] },
   ...overrides,
 });
+const landingPull = (overrides = {}) => pullRequest({ headRefName: 'epic/5', body: landingFooter('s1'), ...overrides });
 
 /** Records every GraphQL call; a mutation answers with the resolved thread. */
 function stubClient(pull, { mutationError } = {}) {
@@ -46,6 +48,61 @@ test('AC1: a held PR gets one resolveReviewThread mutation for the thread and ex
   assert.equal(client.mutations().length, 1);
   assert.match(client.mutations()[0].query, /resolveReviewThread/);
   assert.deepEqual(client.mutations()[0].variables, { threadId: 'T1' });
+});
+
+test('AC1: a valid epic landing resolves one thread', async () => {
+  const client = stubClient(landingPull());
+  const { exitCode, result } = await resolveThread(client, { ...TARGET, threadId: 'T1' });
+  assert.equal(exitCode, 0);
+  assert.deepEqual(result, { ok: true, number: 7, threadId: 'T1' });
+  assert.equal(client.mutations().length, 1);
+  assert.match(client.calls[0].query, /baseRefName/);
+});
+
+test('AC1: --list accepts a valid epic landing without a mutation', async () => {
+  const client = stubClient(landingPull());
+  const { exitCode, result } = await listThreads(client, TARGET, { config });
+  assert.equal(exitCode, 0);
+  assert.deepEqual(result.lines, ['T1 src/a.mjs:4 rename T1']);
+  assert.equal(client.mutations().length, 0);
+});
+
+test('AC1: invalid epic landings and other heads are refused without a mutation', async () => {
+  const cases = [
+    [landingPull({ baseRefName: 'develop' }), /base develop is not main/],
+    [landingPull({ body: footer('s1') }), /exactly one Epic: #5 line/],
+    [landingPull({ body: landingFooter('s1').replace('Epic: #5', 'Epic: #6') }), /exactly one Epic: #5 line/],
+    [landingPull({ body: landingFooter('s1').replace('Epic: #5', 'Epic: #5\nEpic: #5') }), /exactly one Epic: #5 line/],
+    [landingPull({ body: landingFooter('s1').replace('Epic: #5', 'Epic: #5\nEpic: #6') }), /exactly one Epic: #5 line/],
+    [landingPull({ body: landingFooter('s1').replace('Epic: #5', '<!-- Epic: #5 -->') }), /exactly one Epic: #5 line/],
+    [landingPull({ body: landingFooter('s1').replace('Epic: #5', '```\nEpic: #5\n```') }), /exactly one Epic: #5 line/],
+    ...['plan/5', 'sync/5', 'epic/x', 'epic/0', 'x/epic/5'].map((headRefName) => [landingPull({ headRefName }), /not issue\/N or epic\/E/]),
+  ];
+  for (const [pull, reason] of cases) {
+    const client = stubClient(pull);
+    const { exitCode, result } = await resolveThread(client, { ...TARGET, threadId: 'T1' });
+    assert.equal(exitCode, 1, String(reason));
+    assert.match(result.reason, reason);
+    assert.match(result.reason, /; /);
+    assert.equal(client.mutations().length, 0, String(reason));
+  }
+});
+
+test('AC1: landing guards retain session, repository and state refusals', async () => {
+  const cases = [
+    [landingPull({ body: landingFooter('s2') }), 3, /session s2, not s1/],
+    [landingPull({ body: 'Epic: #5' }), 1, /no Agent footer/],
+    [landingPull({ isCrossRepository: true, headRepository: { nameWithOwner: 'fork/app' } }), 1, /not in acme\/app/],
+    [landingPull({ state: 'CLOSED' }), 1, /not open/],
+    [landingPull({ state: 'MERGED' }), 1, /not open/],
+  ];
+  for (const [pull, expectedExit, reason] of cases) {
+    const client = stubClient(pull);
+    const { exitCode, result } = await resolveThread(client, { ...TARGET, threadId: 'T1' });
+    assert.equal(exitCode, expectedExit, String(reason));
+    assert.match(result.reason, reason);
+    assert.equal(client.mutations().length, 0, String(reason));
+  }
 });
 
 test('AC1: an already resolved thread exits 0 without a mutation', async () => {
