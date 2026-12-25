@@ -1,7 +1,7 @@
 import { parseArgs } from 'node:util';
 import { GitHubError, apiPath, createClient, currentRepo, repoFromEnv } from '../lib/github.mjs';
 import { loadConfig, repoRoot } from '../lib/config.mjs';
-import { DEFAULT_BASE, deriveStatus, isValidSessionId, loadIssueFacts, parseFooter } from '../lib/issue-model.mjs';
+import { DEFAULT_BASE, deriveStatus, footerRefusal, isValidSessionId, loadIssueFacts, parseFooter } from '../lib/issue-model.mjs';
 import { hasMarker, parseSections, parseStateSection, removeMarker } from '../lib/markdown.mjs';
 import { isTrustedAuthor, sameLogin, untrustedBlock } from '../lib/trust.mjs';
 import './token.mjs'; // exits on an unsupported Node before the script runs
@@ -239,7 +239,8 @@ export async function resume(client, { owner, repo, number, session }, { config,
   const pull = pullPath ? (await client.request('GET', pullPath)).data : null;
   const heldBy = parseFooter(pull?.body)?.session ?? null;
   if (session !== null && pull && heldBy === null) {
-    return { exitCode: EXIT_ERROR, result: { ok: false, reason: `PR #${pull.number} has no Agent footer, so session ${session} cannot be checked`, number, session: null } };
+    const reason = `${footerRefusal(pull.body, pull.number)}; so session ${session} cannot be checked`;
+    return { exitCode: EXIT_ERROR, result: { ok: false, reason, number, session: null } };
   }
   if (session !== null && heldBy !== null && heldBy !== session) {
     return { exitCode: EXIT_OTHER_SESSION, result: { ok: false, reason: `PR #${pull.number} footer names session ${heldBy}, not ${session}`, number, session: heldBy } };
