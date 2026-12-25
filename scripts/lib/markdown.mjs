@@ -83,6 +83,12 @@ function scanDead(text) {
       index = end;
       continue;
     }
+    const short = SHORT_COMMENT.exec(text.slice(index, index + 6));
+    if (short) {
+      dead.fill(1, index, index + short[0].length);
+      index += short[0].length;
+      continue;
+    }
     const commentEnd = text.startsWith('<!--', index) ? text.indexOf('-->', index + 4) : -1;
     if (commentEnd === -1) {
       if (text.startsWith('<!--', index) && isHiddenCommentStart(text, index)) {
@@ -416,6 +422,24 @@ const markerText = (name) => `<!-- groundwork:${name} -->`;
  */
 export function hasMarker(body, name) {
   return normalizeNewlines(body).includes(markerText(name));
+}
+
+function liveMarkerLines(body, name) {
+  const escaped = markerText(name).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const marker = new RegExp(`^ {0,3}${escaped}[ \\t]*$`);
+  const marked = normalizeNewlines(body).split('\n').map((line, index) => marker.test(line) ? `\0${index}\0${line}` : line).join('\n');
+  return [...stripCommentsAndFences(marked).matchAll(/\0(\d+)\0/g)].map((match) => Number(match[1]));
+}
+
+/** True when the marker is alone on a live line; comments and fences never count. */
+export function hasMarkerLine(body, name) {
+  return liveMarkerLines(body, name).length > 0;
+}
+
+/** Drops exactly the live marker-only lines, preserving all other text. */
+export function removeMarkerLine(body, name) {
+  const dropped = new Set(liveMarkerLines(body, name));
+  return normalizeNewlines(body).split('\n').filter((_, index) => !dropped.has(index)).join('\n');
 }
 
 /**

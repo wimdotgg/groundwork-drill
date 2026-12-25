@@ -1,5 +1,5 @@
 import { GitHubError, apiPath } from './github.mjs';
-import { criterionIds, findFooterBreak, hasMarker, parseSections, unclosedComment } from './markdown.mjs';
+import { criterionIds, findFooterBreak, hasMarker, hasMarkerLine, parseSections, stripCommentsAndFences, unclosedComment } from './markdown.mjs';
 import { normalizeLabel, sameLogin, validLabels } from './trust.mjs';
 
 /** @typedef {'Epic'|'Feature'|'Bug'|'Chore'|'Spike'} IssueType */
@@ -191,20 +191,73 @@ export function isValidAgent(agent) {
   return AGENT_ID.test(String(agent ?? ''));
 }
 
+const MARKER_LINE = /^<!-- groundwork:\S+ -->$/;
+const SENTINEL = /^\0(\d+)$/;
+
+function footersIn(lines) {
+  const footers = [];
+  let underBreak = false;
+  for (const line of lines) {
+    const text = line.trim();
+    if (line === '---') {
+      underBreak = true;
+      continue;
+    }
+    if (text === '' || MARKER_LINE.test(text)) continue;
+    const match = FOOTER_LINE.exec(text);
+    if (underBreak && match && isValidAgent(match[1])) footers.push({ agent: match[1], session: match[2] });
+    underBreak = underBreak && match !== null && isValidAgent(match?.[1]);
+  }
+  return footers;
+}
+
+export function footerAnalysis(body) {
+  const text = String(body ?? '').replaceAll('\0', '').replace(/\r\n?/g, '\n');
+  const lines = text.split('\n');
+  // Sentinels locate where an unclosed comment or fence starts in one scan.
+  const marked = `${lines.map((line, index) => `\0${index}\n${line}`).join('\n')}\n\0${lines.length}`;
+  const stripped = stripCommentsAndFences(marked).split('\n');
+  const sentinels = stripped.map((line) => SENTINEL.exec(line)).filter(Boolean).map((match) => Number(match[1]));
+  const tailStart = sentinels.at(-1) === lines.length ? -1 : sentinels.at(-1);
+  const visibleLines = stripped.filter((line) => !SENTINEL.test(line));
+  const visible = footersIn(visibleLines);
+  const hidden = footersIn(tailStart === -1 ? [] : lines.slice(tailStart).map((line) => line.trim()));
+  const comment = tailStart === -1 ? null : unclosedComment(text);
+  const footer = visible.length === 1 && hidden.length === 0 && findFooterBreak(visibleLines) !== -1 ? visible[0] : null;
+  return { footer, visible: visible.length, hidden: hidden.length, tailStart, kind: comment ? 'comment' : 'fence' };
+}
+
 /**
- * The `Agent: <agent> · session <session>` line under the PR footer break (the last `---`, followed only by
- * blank lines, groundwork markers and that line). Null without a break or when the agent is not `<model>/<harness>`.
+ * The single visible session footer at the end of the body; hidden footer text never supplies a session.
  * @param {string|null|undefined} body
  * @returns {{ agent: string, session: string } | null}
  */
 export function parseFooter(body) {
-  const lines = String(body ?? '').replace(/\r\n?/g, '\n').split('\n');
-  const breakIndex = findFooterBreak(lines);
-  if (breakIndex === -1) return null;
-  const agentLine = lines.slice(breakIndex + 1).find((line) => line.trim() !== '' && !line.trim().startsWith('<!--'));
-  const match = FOOTER_LINE.exec(agentLine.trim());
-  if (match === null || !isValidAgent(match[1])) return null;
-  return { agent: match[1], session: match[2] };
+  return footerAnalysis(body).footer;
+}
+
+/**
+ * One-line diagnosis and repair for a body that parseFooter refuses.
+ * @param {string|null|undefined} body
+ * @param {number} number
+ * @returns {string|null}
+ */
+export function footerRefusal(body, number) {
+  const analysis = footerAnalysis(body);
+  if (analysis.footer) return null;
+  const latest = `keep the footer of the session named in the newest claim or takeover comment on the PR; repair with \`node scripts/agent/token.mjs exec -- gh pr edit ${number} --body-file <file>\`; then rerun the command`;
+  if (analysis.visible > 1) {
+    return `PR #${number} has ${analysis.visible} visible Agent footers; keep one, as the last lines; ${latest}`;
+  }
+  if (analysis.hidden > 0) {
+    const closer = analysis.kind === 'comment' ? '-->' : 'the closing fence';
+    const repair = `close it with ${closer} and keep one footer; ${latest}`;
+    if (analysis.visible === 1) {
+      return `PR #${number} has a second Agent footer hidden by an unclosed ${analysis.kind} starting on body line ${analysis.tailStart + 1}; ${repair}`;
+    }
+    return `PR #${number} has Agent footer text only in an unclosed ${analysis.kind} starting on body line ${analysis.tailStart + 1}; ${repair}`;
+  }
+  return `PR #${number} has no Agent footer at its end outside comments and fences; end the body with a line --- and a line Agent: <model>/<harness> · session <id>; ${latest}`;
 }
 
 /**
@@ -483,7 +536,7 @@ async function loadPullFacts(client, repoRef, number, config) {
     merged: Boolean(newest.merged_at) || newest.merged === true,
     draft: newest.draft === true,
     inMergeQueue: state === 'open' && await isInMergeQueue(client, repoRef, newest.number),
-    released: hasMarker(newest.body ?? '', 'released'),
+    released: hasMarkerLine(newest.body ?? '', 'released'),
     headRepo: newest.head?.repo?.full_name ?? '',
     labels: (newest.labels ?? []).map(labelName).filter(Boolean),
     createdAt: newest.created_at,
