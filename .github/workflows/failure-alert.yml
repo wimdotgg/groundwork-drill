@@ -1,7 +1,7 @@
 name: failure-alert
 
 on:
-  # Runs from the default branch with a write token, but no artifacts or head code are used;
+  # Runs from the default branch with a write token; no artifacts or head code are used;
   # the script reads only the event payload and calls the API.
   workflow_run: # zizmor: ignore[dangerous-triggers]
     workflows: [release-please, deploy]
