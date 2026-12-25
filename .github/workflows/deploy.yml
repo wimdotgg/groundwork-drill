@@ -1,5 +1,6 @@
 name: deploy
 
+# Epic drill: this comment intentionally leaves deployment behavior unchanged.
 on:
   release:
     types: [published]

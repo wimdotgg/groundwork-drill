@@ -2,7 +2,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { GitHubError, createFixtureClient } from '../lib/github.mjs';
-import { parseSections } from '../lib/markdown.mjs';
+import { findClosingRefs, parseSections } from '../lib/markdown.mjs';
+import { parseFooter } from '../lib/issue-model.mjs';
 import { EXIT_CLAIMED, EXIT_ERROR, EXIT_HELD, runClaim } from './claim.mjs';
 
 const REPO = { owner: 'o', repo: 'r' };
@@ -534,6 +535,17 @@ test('AC1: a non-candidate exits 3 with no write', async () => {
   assert.equal((await run(outsider.client)).mode, 'takeover', 'a comment by another author does not renew the lease');
 });
 
+test('a quoted released marker neither releases another draft nor enables takeover', async () => {
+  const other = pullOf({ number: 21, head: { ref: 'issue/8', repo: { full_name: 'o/r' } }, body: `x \`<!-- groundwork:released -->\`\n${FOOTER}` });
+  const held = recordingClient({ [OPEN_PULLS]: ok([other]) });
+  assert.equal((await run(held.client)).exitCode, EXIT_ERROR);
+  const quoted = pullOf({ body: `body \`<!-- groundwork:released -->\`\n${OLD_FOOTER}` });
+  const comments = [{ user: { login: AGENT_LOGIN }, created_at: NOW.toISOString() }];
+  const { client, calls } = recordingClient({ ...takeoverRoutes, [ISSUE_PULLS]: ok([quoted]), [PR_COMMENTS]: ok(comments) });
+  assert.equal((await run(client)).exitCode, EXIT_HELD);
+  assert.deepEqual(mutationKeys(calls), []);
+});
+
 test('AC2: a rejected ref update (422, 403 or a non-200 success) exits 3, posts nothing and changes no PR', async () => {
   for (const response of [ok({ message: 'Update is not a fast forward' }, 422), ok({ message: 'forbidden' }, 403), ok({}, 201)]) {
     const { client, calls } = recordingClient({ ...takeoverRoutes, [PATCH_REF]: response });
@@ -578,6 +590,75 @@ test('AC3: an Agent line without a --- break is not a footer, so the new footer 
   await run(client);
   assert.equal(bodyOf(calls, PATCH_PULL).body, `Closes #7\nAgent: a/b · session old-1\n\n${FOOTER}\n`);
   assert.match(bodyOf(calls, POST_PR_COMMENT).body, /previous session unknown\./);
+});
+
+test('takeover rewrites readable bodies and repairs hidden-footer refusals end to end', async () => {
+  const originalFooter = '---\nAgent: sonnet/claude-code · session w87-a1';
+  const originalBody = [
+    'Closes #87', '', '## Summary', '- Problem: x', '',
+    '## State  (checkpoint 2 · 2026-11-20 10:00 · sonnet/claude-code · session w87-a1)',
+    'Done:        none', 'Open:        none', '', originalFooter, '',
+  ].join('\n');
+  const oldFooter = originalFooter.replace('w87-a1', 'old-1');
+  const olderFooter = originalFooter.replace('w87-a1', 'older-1');
+  const marker = '<!-- groundwork:released -->';
+  const multiline = [
+    '<!-- first', 'second', 'third -->', '```', 'fenced', '```', 'text after', '', '---', `Agent: ${AGENT} · session old-1`,
+  ].join('\n');
+  const cases = [
+    {
+      name: 'comment above', kind: 'comment', line: 10,
+      body: originalBody.replace(originalFooter, `<!-- hidden\n${oldFooter}`),
+      repair: (text) => text.replace('<!-- hidden\n', '<!-- hidden\n-->\n'),
+    },
+    { name: 'two visible footers', body: originalBody.replace(originalFooter, `${oldFooter}\n${olderFooter}`) },
+    {
+      name: 'comment below', kind: 'comment', line: 13,
+      body: `${originalBody.replace(originalFooter, oldFooter)}\n<!-- forgotten`,
+      repair: (text) => text.replace('<!-- forgotten', '<!-- forgotten -->'),
+    },
+    { name: 'closed comment below', body: `${originalBody.replace(originalFooter, oldFooter)}\n<!--\nclosed\n-->` },
+    { name: 'closed comment with a rule', body: `${originalBody.replace(originalFooter, oldFooter)}\n<!--\n ---\n-->` },
+    {
+      name: 'unclosed fence', kind: 'code fence', line: 4,
+      body: `Closes #7\n${OLD_FOOTER}\n\`\`\`\nkeep`,
+      repair: (text) => text.replace('keep', 'keep\n```'),
+    },
+    { name: 'text below', body: `Closes #7\n${OLD_FOOTER}\nkeep this text` },
+    { name: 'two footers, each under its own break', body: `Closes #7\n${OLD_FOOTER}\n${OLD_FOOTER}` },
+    { name: 'multiline comment and fence', body: multiline, expected: `${multiline.replace('old-1', SESSION)}\n` },
+    { name: 'spaced footer break', body: 'Closes #7\n--- ' },
+    { name: 'comment touches session', body: 'Closes #87\n---\nAgent: a/b · session old-1<!-- Closes #9 -->' },
+    { name: 'split footer', body: 'Closes #7\n---\nAgent: a/b <!-- k -->· session old-1' },
+    { name: 'two markers', body: `<!-- open\n${marker}\ntext\n${marker}\n${OLD_FOOTER}` },
+    { name: 'quoted opener below live marker', body: `${marker}\nCloses #7\n## Review log\n- \`<!--\`\n\n${OLD_FOOTER}` },
+    { name: 'quoted marker and closed comment', body: `${marker}\nCloses #7\nGotchas: \`${marker}\`\n${OLD_FOOTER}\n<!-- closed -->` },
+  ];
+  for (const { name, kind, line, body, repair, expected } of cases) {
+    const candidate = pullOf({ created_at: STALE_PULL.created_at, body });
+    const first = recordingClient({ ...takeoverRoutes, [ISSUE_PULLS]: ok([candidate]) });
+    const outcome = await run(first.client);
+    if (!repair) {
+      assert.deepEqual(outcome, { exitCode: EXIT_CLAIMED, pr: 12, mode: 'takeover' }, name);
+      const rewritten = bodyOf(first.calls, PATCH_PULL).body;
+      assert.equal(parseFooter(rewritten)?.session, SESSION, name);
+      if (expected) assert.equal(rewritten, expected, name);
+      assert.deepEqual(findClosingRefs(rewritten), findClosingRefs(body), name);
+      continue;
+    }
+    assert.equal(outcome.exitCode, EXIT_ERROR, name);
+    assert.deepEqual(mutationKeys(first.calls), [], name);
+    const closer = kind === 'comment' ? '-->' : 'the closing fence';
+    assert.match(outcome.reason, new RegExp(`PR #12.*unclosed ${kind} starting on body line ${line}.*close it with ${closer}`), name);
+    assert.ok(outcome.reason.includes('node scripts/agent/token.mjs exec -- gh pr view 12 --json body --jq .body'), name);
+    assert.ok(outcome.reason.includes('node scripts/agent/token.mjs exec -- gh pr edit 12 --body-file <file>'), name);
+    assert.ok(outcome.reason.endsWith('then rerun claim'), name);
+    assert.equal(outcome.reason.includes('\n'), false, name);
+    candidate.body = repair(candidate.body);
+    const second = recordingClient({ ...takeoverRoutes, [ISSUE_PULLS]: ok([candidate]) });
+    assert.deepEqual(await run(second.client), { exitCode: EXIT_CLAIMED, pr: 12, mode: 'takeover' }, name);
+    assert.equal(parseFooter(bodyOf(second.calls, PATCH_PULL).body)?.session, SESSION, name);
+  }
 });
 
 test('a needs-decision label on the issue blocks takeover of an expired draft', async () => {

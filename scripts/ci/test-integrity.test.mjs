@@ -1,6 +1,7 @@
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
 import { performance } from 'node:perf_hooks';
 import { createFixtureClient } from '../lib/github.mjs';
@@ -202,25 +203,55 @@ for (const [label, patch] of [
 }
 
 test('removed declaration behind a leading comment counts', () => assertFilenameError(evaluation("-/* smoke */ test('critical', run);\n+const d = 'test(';")));
-function bestTime(patch) {
-  let best = Infinity;
-  for (let run = 0; run < 3; run += 1) {
-    const start = performance.now();
-    evaluation(patch);
-    best = Math.min(best, performance.now() - start);
-  }
-  return best;
-}
-for (const [label, input, size] of [
-  ['[/] after x = /', (length) => `+x = /${'[/]'.repeat(length)}\n test('unchanged', run);`, 1_000],
-  ['=/[', (length) => `+${'=/['.repeat(length)}\n test('unchanged', run);`, 4_000],
-  ['unclosed quote', (length) => `+const value = '${'a'.repeat(length)}`, 10_000],
-  ['unclosed template', (length) => `+const value = \`${'a'.repeat(length)}`, 10_000],
+
+test('removed declaration after an unmatched slash counts', () => assertFilenameError(evaluation(" const n = total\n-/ 2; test('critical', run);\n+/ 2;\n+const d = 'test(';")));
+
+test('declaration moved after an unmatched slash passes', () => {
+  assert.equal(evaluation(" const n = total\n-test('critical', run);\n+/ 2; test('critical', run);").conclusion, 'pass');
+});
+
+test('key after a closing tag fails', () => assertFilenameError(evaluation(`+test('x', { a: <b>1</b>, timeout: 1, ${skipKey}: true });`)));
+
+for (const [label, declaration, patch, conclusion] of [
+  ['rename', "\\btest\\(\\s*['\"]", "-test('works', run);\n+test('works well', run);", 'pass'],
+  ['Ruby rename', "^\\s*it\\s+['\"]", '-  it "works" do\n+  it "works well" do', 'pass'],
+  ['decoy', "\\btest\\(\\s*['\"]", "-test('works well', run);\n+const d = \"test('a b'\";", 'fail'],
 ]) {
-  test(`${label} masking growth stays below quadratic`, () => {
-    evaluation(input(size));
-    const short = bestTime(input(size));
-    const long = bestTime(input(size * 4));
-    assert.ok(long / short < 10, `${label}: short ${short} ms, long ${long} ms`);
+  test(`project pattern with a quote: ${label} gives ${conclusion}`, () => {
+    const file = { filename: TEST_FILE, previousFilename: null, status: 'modified', additions: 1, deletions: 1, patch, patchSource: 'github' };
+    const projectConfig = { ...config, testIntegrity: { ...config.testIntegrity, testDeclarationPatterns: [declaration] } };
+    assert.equal(evaluate({ eventName: 'pull_request', validLabels: [], files: [file] }, projectConfig).conclusion, conclusion);
   });
+}
+
+const GROWTH_LIMIT_MS = 60_000;
+const REPEATS = 200_000; // linear work: about a two-hundredth of the limit; quadratic work: at least the limit
+const EVALUATE_STDIN = `import { readFileSync } from 'node:fs';
+const { evaluate } = await import(process.argv[1]);
+const { facts, config } = JSON.parse(readFileSync(0, 'utf8'));
+console.log(evaluate(facts, config).conclusion);`;
+
+// A running regular expression blocks its own thread, so only another process can end it.
+function assertFinishes(label, patch) {
+  const file = { filename: TEST_FILE, previousFilename: null, status: 'modified', additions: 1, deletions: 1, patch, patchSource: 'github' };
+  const facts = { eventName: 'pull_request', validLabels: [], files: [file] };
+  const moduleUrl = new URL('./test-integrity.mjs', import.meta.url).href;
+  const child = spawnSync(process.execPath, ['--input-type=module', '--eval', EVALUATE_STDIN, moduleUrl], {
+    input: JSON.stringify({ facts, config }), encoding: 'utf8', timeout: GROWTH_LIMIT_MS, killSignal: 'SIGKILL',
+  });
+  assert.notEqual(child.error?.code, 'ETIMEDOUT', `${label}: not finished after ${GROWTH_LIMIT_MS} ms, so the work grows faster than the input`);
+  assert.equal(child.stdout.trim(), 'pass', `${label}: ${child.error?.message ?? child.stderr}`);
+}
+
+for (const [label, patch] of [
+  ['[/] after x = /', `+x = /${'[/]'.repeat(REPEATS)}\n test('unchanged', run);`],
+  ['=/[', `+${'=/['.repeat(REPEATS)}\n test('unchanged', run);`],
+  // Escaped quotes give a retry many places to start; plain letters give it one, and then no pattern is quadratic.
+  ['unclosed quote', `+const value = '${"\\'".repeat(REPEATS)}`],
+  ['unclosed template', `+const value = \`${'\\`'.repeat(REPEATS)}`],
+  ['escaped quotes before a last backslash', `+'${"\\'".repeat(REPEATS)}\\`],
+  ['escaped backticks before a last backslash', `+\`${'\\`'.repeat(REPEATS)}\\`],
+  ['keys after leading spaces', `+${' '.repeat(REPEATS * 4)}${`a ${skipKey}:`.repeat(REPEATS)}`],
+]) {
+  test(`${label} masking stays below quadratic`, () => assertFinishes(label, patch));
 }

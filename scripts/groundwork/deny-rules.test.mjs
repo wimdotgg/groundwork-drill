@@ -7,6 +7,7 @@ const WRAPPER = 'node scripts/agent/token.mjs exec -- ';
 const PROTECTED_PATHS = ['rulesets', 'environments', 'secrets'];
 const settings = JSON.parse(readFileSync(new URL('../../.claude/settings.json', import.meta.url), 'utf8'));
 const denyRules = settings.permissions.deny;
+const HOOK_COMMAND = 'node scripts/agent/token.mjs exec -- node scripts/agent/checkpoint.mjs --auto';
 
 // This is a control for the shipped patterns, not Claude Code's exact matcher.
 function matches(rule, command) {
@@ -33,6 +34,14 @@ function assertDenied(commands) {
     assert.equal(denied(command), true, command);
   }
 }
+
+test('Stop and PreCompact run only the automatic checkpoint and bare writes stay denied', () => {
+  for (const event of ['Stop', 'PreCompact']) {
+    const hooks = settings.hooks[event].flatMap((entry) => entry.hooks);
+    assert.deepEqual(hooks.map((hook) => hook.command), [HOOK_COMMAND]);
+  }
+  for (const rule of ['Bash(gh)', 'Bash(gh *)', 'Bash(git push*)']) assert.ok(denyRules.includes(rule), rule);
+});
 
 test('clustered API input flags are denied around protected paths', () => {
   const results = PROTECTED_PATHS.flatMap((path) => ['-if', '-iF'].map((flag) => ({
