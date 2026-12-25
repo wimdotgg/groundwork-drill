@@ -1,3 +1,4 @@
 # Main-update probe
 
 This disposable fixture observes review and check behavior after branch and base updates. Never merge it.
+Second line, so that this branch has checks of its own.
