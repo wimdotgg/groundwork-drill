@@ -1,25 +1,24 @@
 name: judge
 on:
-  workflow_run:
+  workflow_run: # zizmor: ignore[dangerous-triggers]
     workflows: [signal]
     types: [completed]
-permissions:
-  checks: write
+permissions: {}
 jobs:
   judge:
     runs-on: ubuntu-latest
-    environment: main
+    timeout-minutes: 5
+    permissions:
+      checks: write
     steps:
-      - id: app-token
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
-        with:
-          client-id: ${{ vars.KEEPER_APP_CLIENT_ID }}
-          private-key: ${{ secrets.KEEPER_APP_KEY }}
-          permission-checks: write
       - env:
-          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          GH_TOKEN: ${{ github.token }}
           HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          SIGNAL_EVENT: ${{ github.event.workflow_run.event }}
+          SIGNAL_RUN: ${{ github.event.workflow_run.id }}
         run: >-
           gh api --method POST "repos/$GITHUB_REPOSITORY/check-runs"
           -f name=Gate -f head_sha="$HEAD_SHA"
           -f status=completed -f conclusion=success
+          -f "output[title]=Stand-in Gate for $SIGNAL_EVENT"
+          -f "output[summary]=Signal run $SIGNAL_RUN, event $SIGNAL_EVENT. Always passes; probe only."
