@@ -3,10 +3,10 @@ import path from 'node:path';
 import { loadConfig, repoRoot, CONFIG_DIR } from '../lib/config.mjs';
 import { apiPath, createClient, currentRepo, repoFromEnv } from '../lib/github.mjs';
 import {
-  DEFAULT_BASE, findNearestEpic, isValidSessionId, parseFooter,
+  DEFAULT_BASE, findNearestEpic, footerRefusal, isValidSessionId, parseFooter,
 } from '../lib/issue-model.mjs';
 import {
-  addMarker, fillTemplate, findFooterBreak, hasMarker, parseSections, parseStateSection, replaceSection, templateSection,
+  addMarker, fillTemplate, findFooterBreak, hasMarker, hasMarkerLine, parseSections, parseStateSection, replaceSection, templateSection,
 } from '../lib/markdown.mjs';
 import { normalizeLabel, sameLogin } from '../lib/trust.mjs';
 import './token.mjs'; // exits on an unsupported Node before the script runs
@@ -72,9 +72,8 @@ async function releaseDecision(context, number, session) {
   if (!pull) throw new ReleaseRefusal(`no pull request for issue/${number}`);
   const holder = parseFooter(pull.body)?.session ?? null;
   if (holder !== session) {
-    throw new ReleaseRefusal(`PR #${pull.number} footer names session ${holder ?? 'none'}, not ${session}`, {
-      exitCode: EXIT_HELD_BY_OTHER, session: holder,
-    });
+    const message = holder === null ? footerRefusal(pull.body, pull.number) : `PR #${pull.number} footer names session ${holder}, not ${session}`;
+    throw new ReleaseRefusal(message, { exitCode: EXIT_HELD_BY_OTHER, session: holder });
   }
   if (pull.state !== 'open') throw new ReleaseRefusal(`PR #${pull.number} is not open`);
   const issuePath = apiPath(`${REPO_PATH}/issues/{number}`, { ...repo, number });
@@ -84,8 +83,9 @@ async function releaseDecision(context, number, session) {
   }
   const convert = pull.draft !== true;
   if (convert) await client.graphql(CONVERT_TO_DRAFT, { id: pull.node_id });
-  if (hasMarker(pull.body ?? '', RELEASED_MARKER)) return convert;
-  const body = markBeforeFooter(pull.body ?? '', RELEASED_MARKER);
+  if (hasMarkerLine(pull.body ?? '', RELEASED_MARKER)) return convert;
+  const marked = markBeforeFooter(pull.body ?? '', RELEASED_MARKER);
+  const body = hasMarkerLine(marked, RELEASED_MARKER) ? marked : `<!-- groundwork:${RELEASED_MARKER} -->\n${pull.body ?? ''}`;
   await client.request('PATCH', apiPath(`${REPO_PATH}/pulls/{number}`, { ...repo, number: pull.number }), { body: { body } });
   return true;
 }

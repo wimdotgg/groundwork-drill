@@ -1,7 +1,7 @@
 import { parseArgs } from 'node:util';
 import { GitHubError, createClient, currentRepo, repoFromEnv } from '../lib/github.mjs';
 import { loadConfig, repoRoot } from '../lib/config.mjs';
-import { DEFAULT_BASE, isValidSessionId, parseFooter } from '../lib/issue-model.mjs';
+import { DEFAULT_BASE, footerRefusal, isValidSessionId, parseFooter } from '../lib/issue-model.mjs';
 import { stripCommentsAndFences } from '../lib/markdown.mjs';
 import { isTrustedAuthor } from '../lib/trust.mjs';
 import './token.mjs'; // exits on an unsupported Node before the script runs
@@ -68,7 +68,7 @@ function holdRefusal(pull, { owner, repo, number, session }) {
   const refusedHead = headRefusal(pull, number);
   if (refusedHead) return refusedHead;
   const heldBy = parseFooter(pull.body)?.session ?? null;
-  if (heldBy === null) return refusal(EXIT_ERROR, `PR #${number} has no Agent footer, so session ${session} cannot be checked`);
+  if (heldBy === null) return refusal(EXIT_ERROR, footerRefusal(pull.body, number));
   if (heldBy !== session) return refusal(EXIT_OTHER_SESSION, `PR #${number} footer names session ${heldBy}, not ${session}`);
   return null;
 }

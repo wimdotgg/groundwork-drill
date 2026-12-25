@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   stripCommentsAndFences, parseSections, findClosingRefs, criterionIds, parseTable,
-  parseStateSection, templatePlaceholders, replaceSection, hasMarker, addMarker,
+  parseStateSection, templatePlaceholders, replaceSection, hasMarker, hasMarkerLine, removeMarkerLine, addMarker,
   removeMarker, formFieldLabels, fillTemplate, templateSection, unclosedComment, firstHiddenLine,
 } from './markdown.mjs';
 import { validateIssueBody } from './issue-model.mjs';
@@ -154,6 +154,21 @@ test('markers: has, add (idempotent), remove', () => {
   assert.equal(hasMarker('<!-- groundwork:released -->', 'claim'), false);
 });
 
+test('hasMarkerLine accepts only a standalone live marker line', () => {
+  const marker = '<!-- groundwork:released -->';
+  const cases = [
+    [marker, true], [`   ${marker} \t`, true], [`    ${marker}`, false],
+    [`\`${marker}\``, false], [`${marker} text`, false],
+    [`<!--\n${marker}\n-->`, false], [`\`\`\`\n${marker}\n\`\`\``, false],
+    [`<!-- open\n${marker}`, false], [`<!-- other -->\n${marker}`, true],
+    [`<!-- open\n${marker}\n\ntext\n${marker}`, true],
+  ];
+  for (const [body, expected] of cases) assert.equal(hasMarkerLine(body, 'released'), expected, body);
+  assert.equal(hasMarkerLine(marker, 'claim'), false);
+  const mixed = `<!-- open\n${marker}\ntext\n${marker}\n\`${marker}\``;
+  assert.equal(removeMarkerLine(mixed, 'released'), `<!-- open\n${marker}\ntext\n\`${marker}\``);
+});
+
 test('formFieldLabels reads label values by regex', () => {
   const yaml = [
     'name: Feature', 'body:', '  - type: textarea', '    attributes:', '      label: Outcome',
@@ -242,6 +257,8 @@ test('unclosed comment masking handles literal openers, short comments and CRLF'
   assert.deepEqual(findClosingRefs(closedFirst).map((ref) => ref.number), [7]);
   for (const opener of ['<!-->', '<!--->']) {
     assert.deepEqual(findClosingRefs(`${opener}\nCloses #7`).map((ref) => ref.number), [7]);
+    const followedByComment = `Closes #5\n${opener}\nCloses #999\n<!-- closed -->`;
+    assert.deepEqual(findClosingRefs(followedByComment).map((ref) => ref.number), [5, 999]);
   }
   assert.deepEqual(findClosingRefs(crlf('Closes #6\n<!-- hidden\nCloses #7')).map((ref) => ref.number), [6]);
   assert.deepEqual(findClosingRefs('Closes #6\n<!--').map((ref) => ref.number), [6]);
