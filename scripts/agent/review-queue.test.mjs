@@ -20,9 +20,14 @@ const review = (body, overrides = {}) => ({ state: 'COMMENTED', user: { login: '
 const reviewsRoute = (number, reviews) => ({ [`GET ${REPO}/pulls/${number}/reviews?per_page=100`]: found(reviews) });
 const checksRoute = (number, runs) => ({ [`GET ${REPO}/commits/sha${number}/check-runs?per_page=100`]: found({ check_runs: runs }) });
 const passing = { id: 1, name: 'Check', status: 'completed', conclusion: 'success' };
+const commitMessage = (type = 'patch') => ['---', 'updated-dependencies:', '- dependency-name: x', `  update-type: version-update:semver-${type}`, '...'].join('\n');
+const commitsRoute = (number, messages = [commitMessage()], login = 'dependabot[bot]') => ({
+  [`GET ${REPO}/pulls/${number}/commits?per_page=100`]: found(messages.map((message) => ({ author: { login }, commit: { message } }))),
+});
 
-const run = (pulls, routes = {}) => reviewQueue(
-  createFixtureClient({ [`GET ${REPO}/pulls?per_page=100&state=open`]: found(pulls), ...routes }), REPO_REF, { config },
+const run = (pulls, routes = {}, calls = []) => reviewQueue(
+  createFixtureClient({ [`GET ${REPO}/pulls?per_page=100&state=open`]: found(pulls), ...routes },
+    { onCall: (call) => calls.push(call.path) }), REPO_REF, { config },
 );
 
 test('AC1: a ready PR reviewed only by its own session is listed', async () => {
@@ -103,20 +108,22 @@ test('AC2: draft PRs are in neither list', async () => {
 
 test('AC3: Dependabot minor and patch PRs with green checks are listed apart from the review list', async () => {
   const pulls = [dependabotPull(9, 'build(deps): bump x from 1.2.3 to 1.3.0'), dependabotPull(10, 'build(deps): bump the minor-and-patch group with 3 updates')];
-  const routes = { ...checksRoute(9, [passing]), ...checksRoute(10, [passing]) };
+  const routes = { ...commitsRoute(9, [commitMessage('minor')]), ...commitsRoute(10, [commitMessage('minor')]), ...checksRoute(9, [passing]), ...checksRoute(10, [passing]) };
   const result = await run(pulls, routes);
   assert.deepEqual(result.review, []);
   assert.deepEqual(result.dependabot.map((entry) => entry.number), [9, 10]);
 });
 
 test('AC3: a major bump is not listed', async () => {
-  const { dependabot } = await run([dependabotPull(9, 'build(deps): bump x from 1.9.0 to 2.0.0')], checksRoute(9, [passing]));
+  const { dependabot } = await run([dependabotPull(9, 'build(deps): bump x from 1.9.0 to 2.0.0')],
+    { ...commitsRoute(9, [commitMessage('major')]), ...checksRoute(9, [passing]) });
   assert.deepEqual(dependabot, []);
 });
 
 test('AC3: failing, pending, missing or superseded check runs keep a Dependabot PR out', async () => {
   const pulls = [1, 2, 3, 4].map((number) => dependabotPull(number, 'build(deps): bump x from 1.0.0 to 1.0.1'));
   const routes = {
+    ...Object.assign(...[1, 2, 3, 4].map((number) => commitsRoute(number))),
     ...checksRoute(1, [{ ...passing, conclusion: 'failure' }]),
     ...checksRoute(2, [{ ...passing, status: 'in_progress', conclusion: null }]),
     ...checksRoute(3, []),
@@ -127,7 +134,8 @@ test('AC3: failing, pending, missing or superseded check runs keep a Dependabot 
 
 test('AC3: a rerun that passes replaces an older failure', async () => {
   const runs = [{ ...passing, id: 1, conclusion: 'failure' }, { ...passing, id: 2 }];
-  const { dependabot } = await run([dependabotPull(9, 'build(deps): bump x from 1.0.0 to 1.0.1')], checksRoute(9, runs));
+  const { dependabot } = await run([dependabotPull(9, 'build(deps): bump x from 1.0.0 to 1.0.1')],
+    { ...commitsRoute(9), ...checksRoute(9, runs) });
   assert.deepEqual(dependabot.map((entry) => entry.number), [9]);
 });
 
@@ -137,13 +145,26 @@ test('AC3: a Dependabot PR already queued for auto-merge is not listed', async (
 });
 
 test('isMinorOrPatchBump reads version bumps and group titles', () => {
-  assert.equal(isMinorOrPatchBump('bump actions/checkout from v4.1.0 to v4.2.2'), true);
-  assert.equal(isMinorOrPatchBump('bump actions/checkout from 3 to 4'), false);
-  assert.equal(isMinorOrPatchBump('bump the minor-and-patch group across 1 directory with 2 updates'), true);
-  assert.equal(isMinorOrPatchBump('bump the major group with 2 updates'), false);
-  assert.equal(isMinorOrPatchBump('bump actions/checkout from 3d3c42e to 3fa1b0c'), false);
-  assert.equal(isMinorOrPatchBump('bump actions/checkout from 3d3c42e1f0a9 to 3fa1b0c7d2e4'), false);
-  assert.equal(isMinorOrPatchBump('update something'), false);
+  const missingType = commitMessage('patch').replace('\n  update-type: version-update:semver-patch', '');
+  assert.equal(isMinorOrPatchBump('bump actions/checkout from v4.1.0 to v4.2.2', '', [commitMessage('minor')]), true);
+  assert.equal(isMinorOrPatchBump('bump actions/checkout from 3 to 4', '', [commitMessage('major')]), false);
+  assert.equal(isMinorOrPatchBump('bump the minor-and-patch group across 1 directory with 2 updates', '', [commitMessage('minor')]), true);
+  assert.equal(isMinorOrPatchBump('bump the major group with 2 updates', '', [commitMessage('major')]), false);
+  assert.equal(isMinorOrPatchBump('bump actions/checkout from 3d3c42e to 3fa1b0c', '', [missingType]), false);
+  assert.equal(isMinorOrPatchBump('bump actions/checkout from 3d3c42e1f0a9 to 3fa1b0c7d2e4', '', [missingType]), false);
+  assert.equal(isMinorOrPatchBump('update something', '', ['no trailer']), false);
+});
+
+test('AC4: shared trailer evidence controls the queue and armed PRs cause no commits read', async () => {
+  const pulls = [dependabotPull(1, 'bump x from 1.0.0 to 1.0.1'), dependabotPull(2, 'bump the minor-and-patch group'),
+    dependabotPull(3, 'bump x from 1.0.0 to 1.0.1'), dependabotPull(4, 'bump x from 1.0.0 to 1.0.1'),
+    dependabotPull(5, 'bump x from 1.0.0 to 1.0.1', { auto_merge: { merge_method: 'squash' } })];
+  const routes = { ...commitsRoute(1), ...checksRoute(1, [passing]), ...commitsRoute(2, [commitMessage('major')]), ...commitsRoute(3, ['no trailer']), ...commitsRoute(4, [commitMessage()], 'human[bot]') };
+  const calls = [], result = await run(pulls, routes, calls);
+  assert.deepEqual(result.dependabot.map((entry) => entry.number), [1]);
+  assert.deepEqual(calls.slice(1), [`${REPO}/pulls/1/commits?per_page=100`, `${REPO}/commits/sha1/check-runs?per_page=100`,
+    `${REPO}/pulls/2/commits?per_page=100`, `${REPO}/pulls/3/commits?per_page=100`, `${REPO}/pulls/4/commits?per_page=100`]);
+  assert.ok(!calls.some((call) => call.includes('/pulls/5/')));
 });
 
 test('formatOutput: text lines, JSON and the empty case', () => {

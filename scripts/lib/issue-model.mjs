@@ -1,5 +1,5 @@
 import { GitHubError, apiPath } from './github.mjs';
-import { criterionIds, findFooterBreak, hasMarker, parseSections } from './markdown.mjs';
+import { criterionIds, findFooterBreak, hasMarker, parseSections, unclosedComment } from './markdown.mjs';
 import { normalizeLabel, sameLogin, validLabels } from './trust.mjs';
 
 /** @typedef {'Epic'|'Feature'|'Bug'|'Chore'|'Spike'} IssueType */
@@ -100,11 +100,14 @@ function checkSyntaxServes(type, byName) {
 function validateIssue({ type, body }, servesCheck) {
   if (!type) return { ok: false, errors: ['Issue type is missing'] };
   if (!ISSUE_TYPES.includes(type)) return { ok: false, errors: [`Unknown issue type ${type}`] };
-  const { sections, byName, duplicates } = parseSections(normalizeIssueBody(type, body));
+  const normalized = normalizeIssueBody(type, body), hidden = unclosedComment(normalized);
+  const { sections, byName, duplicates } = parseSections(normalized);
   const present = new Set(sections.map((section) => section.name));
   const errors = [];
   for (const heading of REQUIRED_HEADINGS[type]) {
-    if (!present.has(heading)) errors.push(`Missing section ## ${heading}`);
+    const suffix = hidden?.sections.includes(heading)
+      ? `: the unclosed comment on line ${hidden.line} hides it; close the comment with --> before that heading.` : '';
+    if (!present.has(heading)) errors.push(`Missing section ## ${heading}${suffix}`);
     if (duplicates.includes(heading)) errors.push(`Section ## ${heading} appears more than once`);
   }
   if (errors.length > 0) return { ok: false, errors };
@@ -467,7 +470,8 @@ async function loadPullFacts(client, repoRef, number, config) {
   const pulls = await client.paginate(apiPath(`${REPO_PATH}/pulls`, repoRef), {
     query: { head: `${repoRef.owner}:issue/${number}`, state: 'all' },
   });
-  const candidates = pulls.filter((pull) => pull.head?.ref === `issue/${number}`).sort(newestFirst);
+  const candidates = pulls.filter((pull) => pull.head?.ref === `issue/${number}`
+    && sameLogin(pull.head?.repo?.full_name, `${repoRef.owner}/${repoRef.repo}`)).sort(newestFirst);
   const newest = candidates.find((pull) => pull.state === 'open') ?? candidates[0];
   if (!newest) return null;
   const commentsPath = apiPath(`${REPO_PATH}/issues/{number}/comments`, { ...repoRef, number: newest.number });

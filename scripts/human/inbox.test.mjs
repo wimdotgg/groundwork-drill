@@ -1,7 +1,7 @@
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createFixtureClient } from '../lib/github.mjs';
+import { createFixtureClient, GitHubError } from '../lib/github.mjs';
 import { loadConfig, repoRoot } from '../lib/config.mjs';
 import { collectInbox, formatOutput, isProtectedPath, parseArgs, parseProtectedPatterns } from './inbox.mjs';
 
@@ -25,6 +25,7 @@ const pull = (number, extra = {}) => ({
   draft: false,
   user: { login: OWNER },
   head: { sha: `head${number}`, ref: `topic-${number}`, repo: { full_name: 'wimdotgg/groundwork' } },
+  base: { ref: 'main', repo: { default_branch: 'main' } },
   ...extra,
 });
 const alertTitle = (number) => `\`\`\`untrusted github-actions[bot]\n#${number} issue ${number}\n\`\`\``;
@@ -91,6 +92,56 @@ test('lists ready pull requests on protected paths and skips drafts, unprotected
   assert.deepEqual(sectionOf(sections, 'protected-pulls').items.map((item) => item.title), ['#30 pull 30']);
 });
 
+test('lists only default-branch protected PRs, including an epic landing', async () => {
+  const childBase = { ref: 'epic/50', repo: { default_branch: 'main' } };
+  const head = (ref) => ({ sha: `head-${ref}`, ref, repo: { full_name: 'wimdotgg/groundwork' } });
+  const pulls = [
+    pull(51, { head: head('issue/51'), base: childBase }),
+    pull(52, { head: head('plan/50'), base: childBase }),
+    pull(53, { head: head('issue/51') }),
+    pull(54, { head: head('epic/50') }),
+  ];
+  const routes = { [`GET ${BASE}/pulls?per_page=100&state=open`]: { status: 200, data: pulls } };
+  for (const number of [51, 52, 53, 54]) {
+    routes[`GET ${BASE}/pulls/${number}/files?per_page=100`] = { status: 200, data: [{ filename: 'AGENTS.md' }] };
+    routes[`GET ${BASE}/pulls/${number}/reviews?per_page=100`] = { status: 200, data: [] };
+  }
+  const sections = await collect(inboxClient(routes));
+  assert.deepEqual(sectionOf(sections, 'protected-pulls').items.map((item) => item.title), ['#53 pull 53', '#54 pull 54']);
+});
+
+test('missing default-branch base metadata stops the inbox with a repair step', async () => {
+  const cases = [
+    [{ ref: '', repo: { default_branch: 'main' } }, 'base.ref'],
+    [{ ref: 'main', repo: {} }, 'base.repo.default_branch'],
+  ];
+  for (const [base, field] of cases) {
+    const client = inboxClient({
+      [`GET ${BASE}/pulls?per_page=100&state=open`]: { status: 200, data: [pull(55, { base })] },
+      [`GET ${BASE}/pulls/55/files?per_page=100`]: { status: 200, data: [{ filename: 'AGENTS.md' }] },
+      [`GET ${BASE}/pulls/55/reviews?per_page=100`]: { status: 200, data: [] },
+    });
+    await assert.rejects(collect(client), (error) => {
+      assert.ok(error instanceof GitHubError);
+      assert.ok(error.message.includes(`PR #55 ${field} is missing`));
+      assert.match(error.message, /refresh the PR data and rerun inbox/);
+      return true;
+    });
+  }
+});
+
+test('an unaccepted epic stays proposed with a merged plan PR and a draft landing PR', async () => {
+  const sections = await collect(inboxClient({
+    [`GET ${BASE}/issues?per_page=100&state=open`]: { status: 200, data: [issue(50, { type: { name: 'Epic' } })] },
+    [`GET ${BASE}/issues/50/timeline?per_page=100`]: { status: 200, data: [] },
+    [`GET ${BASE}/pulls?per_page=100&state=open`]: { status: 200, data: [
+      pull(56, { draft: true, head: { sha: 'landing', ref: 'epic/50', repo: { full_name: 'wimdotgg/groundwork' } } }),
+    ] },
+  }));
+  assert.deepEqual(sectionOf(sections, 'proposed-epics').items.map((item) => item.title), ['#50 issue 50']);
+  assert.deepEqual(sectionOf(sections, 'protected-pulls').items, []);
+});
+
 test('lists the release PR by its autorelease label', async () => {
   const sections = await collect(inboxClient({
     [`GET ${BASE}/pulls?per_page=100&state=open`]: { status: 200, data: [
@@ -125,10 +176,11 @@ test('lists open issues authored by github-actions[bot] as alerts', async () => 
   assert.deepEqual(sectionOf(sections, 'alert-issues').items.map((item) => item.title), [alertTitle(50)]);
 });
 
-test('lists a claim whose PR closed unmerged with the branch to delete', async () => {
+function orphanClient(openPulls = [], options = {}) {
   const own = `${BASE}/issues/60`;
-  const sections = await collect(inboxClient({
+  const routes = {
     [`GET ${BASE}/issues?per_page=100&state=open`]: { status: 200, data: [issue(60)] },
+    [`GET ${BASE}/pulls?per_page=100&state=open`]: { status: 200, data: openPulls },
     [`GET ${BASE}/git/matching-refs/heads/issue/?per_page=100`]: { status: 200, data: [
       { ref: 'refs/heads/issue/60' }, { ref: 'refs/heads/issue/61' },
     ] },
@@ -143,10 +195,44 @@ test('lists a claim whose PR closed unmerged with the branch to delete', async (
       number: 960, state: 'closed', draft: true, head: { ref: 'issue/60', repo: { full_name: 'wimdotgg/groundwork' } }, created_at: LONG_AGO, body: '',
     }] },
     [`GET ${BASE}/issues/960/comments?per_page=100`]: { status: 200, data: [] },
-  }));
-  assert.deepEqual(sectionOf(sections, 'orphaned-claims').items, [
-    { title: '#60 issue 60', url: `${HTML}/issues/60`, detail: 'delete branch issue/60' },
-  ]);
+  };
+  for (const openPull of openPulls) {
+    routes[`GET ${BASE}/pulls/${openPull.number}/files?per_page=100`] = { status: 200, data: [] };
+  }
+  return inboxClient(routes, options);
+}
+
+const orphanItem = { title: '#60 issue 60', url: `${HTML}/issues/60`, detail: 'delete branch issue/60' };
+const orphanPull = (fullName) => pull(961, {
+  head: { sha: 'fork', ref: 'issue/60', repo: fullName === null ? null : { full_name: fullName } },
+});
+
+test('lists a claim whose PR closed unmerged with the branch to delete', async () => {
+  const sections = await collect(orphanClient());
+  assert.deepEqual(sectionOf(sections, 'orphaned-claims').items, [orphanItem]);
+});
+
+test('fork PR does not hide same-repository orphan', async () => {
+  const sections = await collect(orphanClient([orphanPull('someone/groundwork')]));
+  assert.deepEqual(sectionOf(sections, 'orphaned-claims').items, [orphanItem]);
+});
+
+test('a same-repository open PR hides an orphan regardless of repository name case', async () => {
+  for (const fullName of ['wimdotgg/groundwork', 'WIMDOTGG/GROUNDWORK']) {
+    const sections = await collect(orphanClient([orphanPull(fullName)]));
+    assert.deepEqual(sectionOf(sections, 'orphaned-claims').items, []);
+  }
+});
+
+test('deleted and other forks cannot suppress an orphan and every request is GET', async () => {
+  const methods = [];
+  const client = orphanClient([orphanPull(null), orphanPull('someone/groundwork')], {
+    onCall: (record) => methods.push(record.method),
+  });
+  const sections = await collect(client);
+  assert.deepEqual(sectionOf(sections, 'orphaned-claims').items, [orphanItem]);
+  assert.ok(methods.length > 0);
+  assert.deepEqual([...new Set(methods)], ['GET']);
 });
 
 test('marks a section the token cannot read as unreadable and keeps the others', async () => {

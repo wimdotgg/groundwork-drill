@@ -563,7 +563,7 @@ function liveRoutes(desired) {
     [`GET ${R}/actions/permissions/workflow`]: ok(settings.actions.workflow),
     [`GET ${R}/actions/permissions/fork-pr-contributor-approval`]: ok(settings.actions.fork_pr_contributor_approval),
     [`GET ${R}/actions/policies?has_parents=false&per_page=100`]: ok({ policies: [{ id: 7, name: EVENT_POLICY.name, source_type: 'Repository' }] }),
-    [`GET ${R}/actions/policies/7`]: ok({ id: 7, ...settings.actions.eventPolicies[0], source_type: 'Repository' }),
+    [`GET ${R}/actions/policies/7`]: ok({ id: 7, ...structuredClone(EVENT_POLICY), source_type: 'Repository' }),
     [`GET ${R}/actions/variables?per_page=100`]: ok({ variables: [
       { name: 'GROUNDWORK_READY', value: 'true' }, { name: 'DEPLOY_ENABLED', value: 'true' },
     ] }),
@@ -641,6 +641,16 @@ test('readLiveState output feeds compareStates unchanged and matches the real de
   assert.equal(find(driftedRows, 'security', 'vulnerability_alerts').result, 'differ');
   assert.equal(find(driftedRows, 'labels', 'accepted').result, 'missing');
   assert.equal(find(driftedRows, 'labels', 'stray').result, 'extra');
+});
+
+test('readLiveState: desired state without eventPolicies yields only match rows', async () => {
+  const desired = await resolvedDesiredState();
+  delete desired.settings.actions.eventPolicies;
+  const live = await readLive({}, { eventPolicies: true });
+  assert.equal(live.actions.value.eventPolicies.length, 1);
+  const rows = compareStates(desired, live, { repoKind: 'control', config: CONFIG, signals: SIGNALS });
+  assert.equal(rows.some((row) => row.key.startsWith('eventPolicies.')), false);
+  assert.deepEqual(rows.filter((row) => row.result !== 'match'), []);
 });
 
 function githubReadbackRules(ruleset) {
@@ -768,6 +778,7 @@ for (const [name, route] of Object.entries(SECTION_FAILURE_ROUTES)) {
 
 test('readLiveState: denied policy lists and details leave Actions readable but policy rows unreadable', async () => {
   const desired = await resolvedDesiredState();
+  desired.settings.actions.eventPolicies = [EVENT_POLICY];
   const list = `GET ${R}/actions/policies?has_parents=false&per_page=100`;
   const detail = `GET ${R}/actions/policies/7`;
   for (const status of [403, 404]) {

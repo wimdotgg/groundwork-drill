@@ -166,7 +166,7 @@ test('loadHotspots reads the running repository whatever hotspots it lists', asy
 });
 
 test('loadHotspots reads a valid file and rejects a malformed one', async () => {
-  const hotspots = [{ name: 'core', paths: ['src/core/**'] }];
+  const hotspots = [{ name: 'core', paths: ['src/core'] }];
   await withTempRoot({ 'hotspots.json': { schemaVersion: 1, hotspots } }, async (root) => {
     assert.deepEqual(await loadHotspots({ root }), hotspots);
   });
@@ -175,6 +175,81 @@ test('loadHotspots reads a valid file and rejects a malformed one', async () => 
   });
   await withTempRoot({ 'hotspots.json': { schemaVersion: 1, hotspots: [{ name: 'x' }] } }, async (root) => {
     await assert.rejects(loadHotspots({ root }), ConfigError);
+  });
+});
+
+test('loadHotspots rejects glob and empty paths', async () => {
+  const patterns = [
+    { entry: 'src/core/**', character: '*', suggestion: 'write "src/core" or list exact paths' },
+    { entry: 'src/core/?', character: '?', suggestion: 'write "src/core" or list exact paths' },
+    { entry: 'src/core/{a,b}', character: '{', suggestion: 'write "src/core" or list exact paths' },
+    { entry: 'src/core/}', character: '}', suggestion: 'write "src/core" or list exact paths' },
+    { entry: 'src*', character: '*', suggestion: 'list exact paths or directory prefixes' },
+    { entry: 'package*.json', character: '*', suggestion: 'list exact paths or directory prefixes' },
+    { entry: 'scripts{,/lib}', character: '{', suggestion: 'list exact paths or directory prefixes' },
+    { entry: '../src/**', character: '*', suggestion: 'list exact paths or directory prefixes' },
+    { entry: './src/**', character: '*', suggestion: 'write "src" or list exact paths' },
+    { entry: '././src/**', character: '*', suggestion: 'write "src" or list exact paths' },
+    { entry: '/src/**', character: '*', suggestion: 'write "src" or list exact paths' },
+    { entry: '//src/**', character: '*', suggestion: 'write "src" or list exact paths' },
+    { entry: 'src//core/**', character: '*', suggestion: 'write "src/core" or list exact paths' },
+    { entry: 'src/core-*/x', character: '*', suggestion: 'write "src" or list exact paths' },
+    { entry: '**/*.ts', character: '*', suggestion: 'list exact paths or directory prefixes' },
+    { entry: './**', character: '*', suggestion: 'list exact paths or directory prefixes' },
+    { entry: '/**', character: '*', suggestion: 'list exact paths or directory prefixes' },
+    { entry: '!src/**', character: '*', suggestion: 'list exact paths or directory prefixes' },
+  ];
+  for (const { entry, character, suggestion } of patterns) {
+    const hotspots = [{ name: 'core', paths: [entry] }];
+    await withTempRoot({ 'hotspots.json': { schemaVersion: 1, hotspots } }, async (root) => {
+      await assert.rejects(loadHotspots({ root }), (error) => {
+        assert.ok(error instanceof ConfigError);
+        assert.ok(error.file.endsWith('hotspots.json'));
+        assert.match(error.message, /hotspots\.json/);
+        assert.match(error.message, /hotspot "core"/);
+        assert.match(error.message, /paths\[0\]/);
+        assert.ok(error.message.includes(entry));
+        assert.equal(
+          error.message,
+          `hotspots.json: hotspot "core" hotspots[0].paths[0] "${entry}" contains "${character}"; `
+            + `hotspot paths match literally, not as globs; ${suggestion}`,
+        );
+        return true;
+      });
+    });
+  }
+  const hotspots = [{ name: 'core', paths: ['src', 'docs/**'] }];
+  await withTempRoot({ 'hotspots.json': { schemaVersion: 1, hotspots } }, async (root) => {
+    await assert.rejects(loadHotspots({ root }), (error) => {
+      assert.ok(error instanceof ConfigError);
+      assert.equal(
+        error.message,
+        'hotspots.json: hotspot "core" hotspots[0].paths[1] "docs/**" contains "*"; '
+          + 'hotspot paths match literally, not as globs; write "docs" or list exact paths',
+      );
+      return true;
+    });
+  });
+  for (const entry of ['', '   ']) {
+    const hotspots = [{ name: 'core', paths: [entry] }];
+    await withTempRoot({ 'hotspots.json': { schemaVersion: 1, hotspots } }, async (root) => {
+      await assert.rejects(loadHotspots({ root }), (error) => {
+        assert.ok(error instanceof ConfigError);
+        assert.ok(error.file.endsWith('hotspots.json'));
+        assert.match(error.message, /hotspot "core"/);
+        assert.match(error.message, /paths\[0\]/);
+        assert.match(error.message, /empty or whitespace-only/);
+        assert.match(error.message, /exact path or directory prefix/);
+        return true;
+      });
+    });
+  }
+});
+
+test('loadHotspots accepts exact paths, directory prefixes and literal brackets', async () => {
+  const hotspots = [{ name: 'valid', paths: ['src/core', 'src/core/', 'app/[id]/page.tsx'] }];
+  await withTempRoot({ 'hotspots.json': { schemaVersion: 1, hotspots } }, async (root) => {
+    assert.deepEqual(await loadHotspots({ root }), hotspots);
   });
 });
 

@@ -388,9 +388,12 @@ const touching = (text) => OK_BODY.replace(TOUCHES, text);
 const prFiles = (number, filenames) => ({
   [`GET ${BASE}/pulls/${number}/files?per_page=100`]: { status: 200, data: filenames.map((filename) => ({ filename })) },
 });
-const openPrs = (numbers, extra = {}) => createFixtureClient({
-  [`GET ${BASE}/pulls?per_page=100&state=open`]: { status: 200, data: numbers.map((number) => ({ number })) },
+const openPrs = (pulls, extra = {}) => createFixtureClient({
+  [`GET ${BASE}/pulls?per_page=100&state=open`]: { status: 200, data: pulls.map((pull) => typeof pull === 'number' ? { number: pull } : pull) },
   ...extra,
+});
+const landingPr = (number, epic, fullName = repoRef.owner + '/' + repoRef.repo) => ({
+  number, head: { ref: `epic/${epic}`, repo: { full_name: fullName } }, base: { ref: 'main' },
 });
 
 test('AC1: a candidate naming a held hotspot by name or path is skipped with the hotspot and PR', async () => {
@@ -430,6 +433,31 @@ test('AC3: a takeover candidate is not blocked by its own PR', async () => {
   const chosen = chooseNext(result.ranked, result.skipped, [{ hotspot: HOTSPOT, pr: 911 }]);
   assert.equal(chosen.next.number, 11);
   assert.deepEqual(chosen.skipped.map(({ number, code }) => [number, code]), [[12, 'hotspot']]);
+});
+
+test('AC1: a same-repository landing exempts only children of its epic, including takeovers', async () => {
+  const held = await findHeldHotspots({ client: openPrs([landingPr(50, 10, 'WIMDOTGG/GROUNDWORK')], prFiles(50, ['docs/spec.md'])), repoRef }, [HOTSPOT]);
+  assert.deepEqual(held, [{ hotspot: HOTSPOT, pr: 50, landing: 'epic/10' }]);
+  const epic = (children) => ({ ...accepted(10, children), ref: { status: 200, data: { object: { sha: 'epic-sha' } } } });
+  const fresh = await run({ epics: [epic([task(11, { body: touching('docs/spec.md') })])] });
+  assert.equal(chooseNext(fresh.ranked, fresh.skipped, held).next.number, 11);
+  const takeover = await run({ epics: [epic([task(12, { ref: true, pr: { createdAt: minutesAgo(300) }, body: touching('docs/spec.md') })])] });
+  assert.equal(chooseNext(takeover.ranked, takeover.skipped, held).next.number, 12);
+  const other = await run({ epics: [accepted(20, [task(21, { body: touching('docs/spec.md') })])] });
+  const chosen = chooseNext(other.ranked, other.skipped, held);
+  assert.equal(chosen.next, null);
+  assert.deepEqual(chosen.skipped, [{ number: 21, code: 'hotspot', reason: 'hotspot spec is held by PR #50' }]);
+});
+
+test('AC1: another PR or a fork landing still holds the hotspot when a landing is listed first', async () => {
+  const result = await run({ epics: [{ ...accepted(10, [task(11, { body: touching('docs/spec.md') })]), ref: { status: 200, data: { object: { sha: 'epic-sha' } } } }] });
+  for (const [pulls, expectedPr] of [[[landingPr(50, 10), 52], 52], [[landingPr(50, 10), landingPr(51, 10, 'fork/groundwork')], 51]]) {
+    const files = { ...prFiles(50, ['docs/spec.md']), ...prFiles(51, ['docs/spec.md']), ...prFiles(52, ['docs/spec.md']) };
+    const held = await findHeldHotspots({ client: openPrs(pulls, files), repoRef }, [HOTSPOT]);
+    const chosen = chooseNext(result.ranked, result.skipped, held);
+    assert.equal(chosen.next, null);
+    assert.equal(chosen.skipped[0].reason, `hotspot spec is held by PR #${expectedPr}`);
+  }
 });
 
 async function readinessOf(spec) {

@@ -100,6 +100,111 @@ function hasThresholdChange(removed, added) {
 }
 
 const isCommentLine = (line) => COMMENT_LINE_PATTERN.test(line);
+const KEY_HELP = 'Any added skip or todo key on a test path fails whatever its value; leave the key out. A data key or type field with that name must be renamed; only the owner can grant an exception.';
+
+function parsePatch(patch) {
+  const hunks = [[]];
+  for (const line of patch.split('\n')) {
+    if (line.startsWith('@@') && hunks.at(-1).length > 0) hunks.push([]);
+    if (line.startsWith('@@')) continue;
+    if (/^[ +\-]/.test(line)) hunks.at(-1).push({ marker: line[0], content: line.slice(1) });
+  }
+  return hunks;
+}
+
+const viewFor = (hunk, marker) => hunk.filter((entry) => entry.marker === ' ' || entry.marker === marker);
+
+const QUOTED = String.raw`'(?:\\[\s\S]|[^'\\\n])*(?:'|(?=\n|$))|"(?:\\[\s\S]|[^"\\\n])*(?:"|(?=\n|$))`;
+const TEMPLATE = '`(?:\\\\[\\s\\S]|[^`\\\\])*(?:`|$)';
+// Regex classes are capped at 200 characters: without a cap, many unclosed ones on a line take quadratic time.
+const TOKEN_PATTERNS = {
+  javascript: new RegExp(String.raw`//[^\n]*|/\*[\s\S]*?(?:\*/|$)|${QUOTED}|${TEMPLATE}|/(?<!\*\/)(?<!(?:\+\+|--)\s*\/)(?<=(?:[([{=,:;!&|?+\-*%^~<>]|\breturn|^|\n)\s*/)(?:\\[^\n]|\[(?:\\[^\n]|[^\]\\\n]){0,200}\]|[^/\\\n\[])*(?:/|[^\n]*)`, 'g'),
+  python: new RegExp(String.raw`'''[\s\S]*?(?:'''|$)|"""[\s\S]*?(?:"""|$)|#[^\n]*|${QUOTED}`, 'g'),
+};
+const KEY_PATTERN = /(?:\b(?:skip|todo)\b|(['"])(?:skip|todo)\1|\[\s*(['"])(?:skip|todo)\2\s*\])\s*:/g;
+function maskText(text, language, scan = { starts: {} }) {
+  return text.replace(TOKEN_PATTERNS[language], (token, index) => {
+    const delimiter = language === 'javascript' ? (token[0] === '`' ? '`' : null) : /^(?:'''|""")/.exec(token)?.[0] ?? null;
+    if (delimiter) scan.starts[delimiter] ??= index;
+    scan.lastDelimiter = delimiter;
+    scan.lastClosed = delimiter && token.length >= delimiter.length * 2 && token.endsWith(delimiter);
+    return /^(['"])\w+\1$/.test(token) ? token : token.replace(/[^\n]/g, ' ');
+  });
+}
+
+function asReading(view, masked) {
+  const lines = masked.split('\n');
+  return view.map((entry, index) => ({ ...entry, masked: lines[index] }));
+}
+
+function readingFor(view, language, startMode) {
+  const text = view.map((entry) => entry.content).join('\n');
+  const scan = { starts: {} };
+  const code = maskText(text, language, scan);
+  if (startMode === 'code') return asReading(view, code);
+  const evidence = startMode === 'block' ? code.includes('*/') : scan.lastDelimiter && !scan.lastClosed;
+  if (!evidence) return asReading(view, code);
+  const end = startMode === 'block' ? code.indexOf('*/') + 2 : scan.starts[scan.lastDelimiter] + scan.lastDelimiter.length;
+  const blanked = text.slice(0, end).replace(/[^\n]/g, ' ') + text.slice(end);
+  return asReading(view, maskText(blanked, language));
+}
+
+const declarationFlags = (reading, marker, rules) => reading.filter((entry) => entry.marker === marker).map((entry) => rules.isDeclaration(entry.masked) && (marker === '-' || !isCommentLine(entry.content)));
+
+function countDeclarations(oldReading, newReading, rules) {
+  const removed = declarationFlags(oldReading, '-', rules).filter(Boolean).length;
+  const added = declarationFlags(newReading, '+', rules).filter(Boolean).length;
+  const oldContext = declarationFlags(oldReading, ' ', rules);
+  const newContext = declarationFlags(newReading, ' ', rules);
+  const contextLost = oldContext.filter((flag, index) => flag && !newContext[index]).length;
+  const contextGained = newContext.filter((flag, index) => flag && !oldContext[index]).length;
+  return { lost: removed + contextLost, gained: added + contextGained };
+}
+
+function hunkCounts(hunk, language, rules) {
+  // A hunk can begin inside a construct whose opener is above the visible diff.
+  const oldView = viewFor(hunk, '-');
+  const newView = viewFor(hunk, '+');
+  let best = { lost: 0, gained: 0, difference: -Infinity };
+  for (const startMode of ['code', 'block', 'template']) {
+    const counts = countDeclarations(readingFor(oldView, language, startMode), readingFor(newView, language, startMode), rules);
+    const difference = counts.lost - counts.gained;
+    if (difference > best.difference) best = { ...counts, difference };
+  }
+  return best;
+}
+
+const lexicalCounts = (hunks, language, rules) => hunks.map((hunk) => hunkCounts(hunk, language, rules))
+  .reduce((sum, counts) => ({ lost: sum.lost + counts.lost, gained: sum.gained + counts.gained }), { lost: 0, gained: 0 });
+
+function previousSignificant(text, index) {
+  let cursor = index - 1;
+  while (cursor >= 0 && /\s/.test(text[cursor])) cursor -= 1;
+  return text[cursor];
+}
+
+function addedKeyEntries(view, language, startMode) {
+  const masked = readingFor(view, language, startMode).map((entry) => entry.masked).join('\n');
+  const entries = new Set();
+  const lineStarts = [0];
+  for (let index = 0; index < masked.length; index += 1) {
+    if (masked[index] === '\n') lineStarts.push(index + 1);
+  }
+  let line = 0;
+  for (const match of masked.matchAll(KEY_PATTERN)) {
+    while (lineStarts[line + 1] <= match.index) line += 1;
+    const previous = previousSignificant(masked, match.index);
+    const lineStart = lineStarts[line];
+    if (previous === '?' || !['{', ','].includes(previous) && !/^\s*$/.test(masked.slice(lineStart, match.index))) continue;
+    const colonLine = line + (match[0].match(/\n/g) ?? []).length;
+    const entry = view[line].marker === '+' ? view[line] : view[colonLine];
+    if (entry.marker === '+') entries.add(entry);
+  }
+  return entries;
+}
+
+const keyEntries = (hunks, language) => new Set(hunks.flatMap((hunk) => ['code', 'template']
+  .flatMap((startMode) => [...addedKeyEntries(viewFor(hunk, '+'), language, startMode)])));
 
 function renameProblem(file, rules) {
   if (file.status !== RENAMED_STATUS || !file.previousFilename) return null;
@@ -113,16 +218,28 @@ function deletionProblem(file, rules) {
   return kind ? `${file.filename}: ${kind.label} file deleted` : null;
 }
 
+const rawCounts = (removed, added, rules) => ({ lost: removed.filter(rules.isDeclaration).length, gained: added.filter((line) => !isCommentLine(line) && rules.isDeclaration(line)).length });
+
 function patchProblems(file, patch, rules) {
   const added = patchLines(patch, '+');
   const removed = patchLines(patch, '-');
   const problems = [];
-  if (rules.isTestPath(file.filename)) {
-    const lost = removed.filter(rules.isDeclaration).length;
-    const gained = added.filter((line) => !isCommentLine(line) && rules.isDeclaration(line)).length;
-    if (lost > gained) problems.push(`${file.filename}: test declarations dropped (${lost} removed, ${gained} added)`);
+  const hunks = parsePatch(patch);
+  const testPath = rules.isTestPath(file.filename);
+  const language = file.filename.endsWith('.py') ? 'python' : 'javascript';
+  if (testPath) {
+    const raw = rawCounts(removed, added, rules);
+    const lexical = lexicalCounts(hunks, language, rules);
+    const counts = raw.lost > raw.gained ? raw : lexical;
+    if (counts.lost > counts.gained) problems.push(`${file.filename}: test declarations dropped (${counts.lost} removed, ${counts.gained} added)`);
   }
-  for (const line of added.filter(rules.isSuppression)) problems.push(`${file.filename}: suppression added: ${line.trim()}`);
+  const keys = testPath ? keyEntries(hunks, language) : new Set();
+  for (const hunk of hunks) {
+    for (const entry of hunk.filter((line) => line.marker === '+')) {
+      if (keys.has(entry)) problems.push(`${file.filename}: suppression added: ${entry.content.trim()}. ${KEY_HELP}`);
+      else if (rules.isSuppression(entry.content)) problems.push(`${file.filename}: suppression added: ${entry.content.trim()}`);
+    }
+  }
   if (rules.isThresholdPath(file.filename) && hasThresholdChange(removed, added)) {
     problems.push(`${file.filename}: threshold value changed or removed`);
   }

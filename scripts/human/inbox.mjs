@@ -95,6 +95,14 @@ async function touchesProtectedPath(pull, { client, repoRef }, patterns) {
   return files.some(({ filename }) => isProtectedPath(filename, patterns));
 }
 
+function targetsDefaultBranch(pull) {
+  if (!pull.base?.ref) throw new GitHubError(`PR #${pull.number} base.ref is missing; refresh the PR data and rerun inbox`);
+  if (!pull.base.repo?.default_branch) {
+    throw new GitHubError(`PR #${pull.number} base.repo.default_branch is missing; refresh the PR data and rerun inbox`);
+  }
+  return pull.base.ref === pull.base.repo.default_branch;
+}
+
 // GitHub reads CODEOWNERS from the base branch; this reads the working copy.
 async function protectedPulls(context) {
   const { openPulls, repoRef, root, config } = context;
@@ -102,6 +110,7 @@ async function protectedPulls(context) {
   const items = [];
   for (const pull of await openPulls()) {
     if (pull.draft || isReleasePull(pull) || !sameRepository(pull.head?.repo?.full_name, repoRef)) continue;
+    if (!targetsDefaultBranch(pull)) continue;
     if (!await touchesProtectedPath(pull, context, patterns)) continue;
     if (!await isApprovedOnHead(pull, context)) items.push(itemFor(pull, { kind: 'pull-request', config }));
   }
@@ -132,7 +141,9 @@ async function alertIssues({ openIssues, config }) {
 async function orphanedClaims({ openIssues, openPulls, client, repoRef, config }) {
   const refs = await client.paginate(apiPath(`${REPO_PATH}/git/matching-refs/heads/issue/`, repoRef));
   const issuesByNumber = new Map((await openIssues()).map((issue) => [issue.number, issue]));
-  const withOpenPull = new Set((await openPulls()).map((pull) => pull.head?.ref));
+  const withOpenPull = new Set((await openPulls())
+    .filter((pull) => sameRepository(pull.head?.repo?.full_name, repoRef))
+    .map((pull) => pull.head?.ref));
   const claimed = refs.map(({ ref }) => ISSUE_BRANCH.exec(ref)?.[1]).filter(Boolean).map(Number)
     .filter((number) => issuesByNumber.has(number) && !withOpenPull.has(`issue/${number}`));
   const items = [];

@@ -24,6 +24,7 @@ const ACCOUNT_KEYS = ['owner', 'agent'];
 const TRUSTED_AUTHOR_KEYS = ['actor', 'scope'];
 const SCOPES = ['any', 'issues', 'pull-requests'];
 const DEPLOY_MODES = ['scripts', 'none'];
+const HOTSPOT_PATTERN = /[*?{}]/;
 
 /** @typedef {'owner'|'agent'|string} ActorRef   'owner', 'agent', 'app:<apps key>', or a literal login */
 /** @typedef {{ actor: ActorRef, scope: 'any'|'issues'|'pull-requests' }} TrustedAuthor */
@@ -214,6 +215,29 @@ export async function loadConfig({ root }) {
   return normalize(raw);
 }
 
+function hotspotSuggestion(entry, patternIndex) {
+  const literal = entry.slice(0, patternIndex);
+  const slash = Math.max(0, literal.lastIndexOf('/'));
+  const directory = path.posix.normalize(literal.slice(0, slash)).replace(/^\//, '');
+  if (directory === '' || directory === '.' || directory.startsWith('..') || directory.startsWith('!')) {
+    return 'list exact paths or directory prefixes';
+  }
+  return `write "${directory}" or list exact paths`;
+}
+
+function checkHotspotPaths(file, hotspot, hotspotIndex) {
+  for (const [pathIndex, entry] of hotspot.paths.entries()) {
+    const where = `hotspot "${hotspot.name}" hotspots[${hotspotIndex}].paths[${pathIndex}]`;
+    if (entry.trim() === '') {
+      fail(file, `${where} is empty or whitespace-only; write an exact path or directory prefix`);
+    }
+    const pattern = HOTSPOT_PATTERN.exec(entry);
+    if (pattern) {
+      fail(file, `${where} "${entry}" contains "${pattern[0]}"; hotspot paths match literally, not as globs; ${hotspotSuggestion(entry, pattern.index)}`);
+    }
+  }
+}
+
 /**
  * @param {{ root: string }} options
  * @returns {Promise<Hotspot[]>}
@@ -228,6 +252,7 @@ export async function loadHotspots({ root }) {
   raw.hotspots.forEach((hotspot, index) => {
     const valid = isPlainObject(hotspot) && isNonEmptyString(hotspot.name) && isStringArray(hotspot.paths);
     if (!valid) fail(file, `hotspots[${index}] must be { name: string, paths: string[] }`);
+    checkHotspotPaths(file, hotspot, index);
   });
   return raw.hotspots;
 }

@@ -11,6 +11,7 @@ const EXIT_OTHER_SESSION = 3;
 const MAX_REVIEW_THREADS = 100;
 const ISSUE_BRANCH = /^issue\/\d+$/;
 const EPIC_BRANCH = /^epic\/([1-9]\d*)$/;
+const PLAN_OR_SYNC_BRANCH = /^(?:plan|sync)\/([1-9]\d*)$/;
 const EPIC_LINE = /^Epic: #[1-9]\d*$/;
 const USAGE = 'usage: resolve-thread.mjs <PR number> (<thread id> | --list) [--session <id>] [--json]';
 const PULL_QUERY = 'query($owner: String!, $repo: String!, $number: Int!) { repository(owner: $owner, name: $repo) '
@@ -41,8 +42,14 @@ function commentSummary(comment, config) {
 /** Issue PRs need no Epic marker; a landing must name its own Epic exactly once in visible Markdown. */
 function headRefusal(pull, number) {
   if (ISSUE_BRANCH.test(pull.headRefName)) return null;
+  const planOrSync = PLAN_OR_SYNC_BRANCH.exec(pull.headRefName);
+  if (planOrSync) {
+    const base = `epic/${planOrSync[1]}`;
+    if (pull.baseRefName === base) return null;
+    return refusal(EXIT_ERROR, `PR #${number} base ${pull.baseRefName} is not ${base}; retarget with gh pr edit ${number} --base ${base}`);
+  }
   const epic = EPIC_BRANCH.exec(pull.headRefName);
-  if (!epic) return refusal(EXIT_ERROR, `PR #${number} head ${pull.headRefName} is not issue/N or epic/E; use an issue or epic landing PR this session holds`);
+  if (!epic) return refusal(EXIT_ERROR, `PR #${number} head ${pull.headRefName} is not issue/N or epic/E, plan/E or sync/E; use a supported PR this session holds`);
   if (pull.baseRefName !== DEFAULT_BASE) {
     return refusal(EXIT_ERROR, `PR #${number} base ${pull.baseRefName} is not ${DEFAULT_BASE}; use the ${pull.headRefName} landing PR to ${DEFAULT_BASE}`);
   }
