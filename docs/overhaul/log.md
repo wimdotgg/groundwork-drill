@@ -168,3 +168,33 @@ Stage 2 has eleven tasks: ten open (#360 to #367, #369, #370), while #368 is clo
 - **Limits:** A1 server-side freshness refusal alone, release-please's reading of squash messages and explicit squash text through a merge queue remain unproven; cloud output came from the owner's paste.
 - **Cleanup:** PR #28 is `CLOSED`, unmerged; issues #20, #23 and #24 to #26 were completed, #19, #21 and #22 marked not planned; Epic #2, PR #1, repositories, ruleset and branches remain.
 - **Next:** #361 may start once #360 is done.
+
+## 2026-12-25T08:24:08Z: stage 3 gate
+
+Every stage 3 task was re-checked against current `epic/334`. Stage 3 starts while #370 is open, decided on 2026-12-25 by the coordinating session under the owner's delegation: the repairs address older defects and need no drill result. #379 is blocked by #370 and now holds the stage 2 conditions as AC6: #370 and #338 closed as completed, #370 in `epic/334`, and the seven stage 2 answers. Nothing after stage 3 starts before the drill has passed. #370 is blocked by #467, so PR #466 merges after the repairs that edit `docs/spec.md`.
+
+**Bases:** `origin/epic/334` `6e9d371de98ea286507226872c87def117c7db1d`; `origin/main` `ea4553817f56eee70614b9ffd25901169e0cba28`. PR #333 is open and unchanged: head `78a32fb75bd10c58f2e8b443d3c03a13011be023`, last updated `2026-12-21T12:36:57Z`.
+
+| Task | Touches | Estimate | Blockers | Note |
+|---|---|---:|---|---|
+| #372 | `scripts/ci/pr-metadata.mjs`, `scripts/ci/pr-metadata.test.mjs`, `scripts/ci/fixtures/pr-metadata.json`, `scripts/agent/review-queue.mjs`, `scripts/agent/review-queue.test.mjs` | about 280 lines, 5 files | #371 | B27 |
+| #373 | `scripts/ci/test-integrity.mjs`, `scripts/ci/test-integrity.test.mjs`, `scripts/ci/fixtures/test-integrity.json` | about 280 lines, 3 files | #371 | References unchanged |
+| #374 | `scripts/lib/markdown.mjs`, `scripts/lib/markdown.test.mjs`, `scripts/lib/config.mjs`, `scripts/lib/config.test.mjs` | about 180 lines, 4 files | #371 | References unchanged |
+| #375 | `scripts/human/inbox.mjs`, `scripts/human/inbox.test.mjs` | about 100 lines, 2 files | #371 | References unchanged |
+| #376 | `.claude/settings.json`, `scripts/groundwork/deny-rules.test.mjs`, `README.md`, `docs/setup.md`, `docs/adopt.md`, `docs/spec.md` | about 120 lines, 6 files | #371 | B26; adds `scripts/groundwork/deny-rules.test.mjs` |
+| #377 | `scripts/agent/token.mjs`, `scripts/agent/token.test.mjs`, `scripts/agent/checkpoint.mjs`, `scripts/agent/checkpoint.test.mjs`, `.claude/settings.json`, `docs/setup.md` | about 180 lines, 6 files | #372, #373, #374, #375, #376, #464, #467 | B26; B33 ordering stays |
+| #464 | `scripts/lib/settings.test.mjs`, `scripts/owner/setup.test.mjs` | `size:S` | #371 | References unchanged |
+| #467 | `scripts/agent/next.mjs`, `scripts/agent/next.test.mjs`, `scripts/agent/resolve-thread.mjs`, `scripts/agent/resolve-thread.test.mjs`, `scripts/ci/pr-metadata.mjs`, `scripts/ci/pr-metadata.test.mjs`, `scripts/ci/fixtures/pr-metadata.json`, `docs/spec.md` | about 250 lines, 8 files | #372, #376 | No line references |
+| #379 | `docs/spec.md`, `docs/adopt.md`, `docs/overhaul/log.md` | about 100 lines, 3 files | #370, #377, #464, #467 | AC6 holds the stage 2 conditions |
+
+**Touches:** every listed path exists except the new `scripts/groundwork/deny-rules.test.mjs` in #376. No Touches overlap exists between any two of #372, #373, #374, #375, #376 and #464. Linked overlaps: #372/#467, #376/#467, #376/#377, #376/#379 and #467/#379.
+
+**Line references since `ea45538`:** #372 has `pr-metadata.mjs:168 -> 179`, `299 -> 427` and `324 -> 452`; `review-queue.mjs:46` is unchanged. #376 has `settings.json:171 -> 186`, `181 -> 196`, `docs/setup.md:206 -> 214` and `docs/spec.md:1217 -> 1291`. #377 has `settings.json` as #376 and `checkpoint.mjs:141 -> 148`; its `token.mjs` references are unchanged. #379 has `pr-metadata.mjs:299 -> 427` and `docs/spec.md:1217 -> 1291`. #373, #374, #375 and #464 are unchanged; #467 has no line references. Line numbers in `docs/spec.md` may shift in this PR.
+
+**Bridges:** B21 stays in #371 AC1 and every claim, resume and ready; B26 in #376 AC3 and #377 AC4; B27 in #372 AC5. B33, named in #377 AC5, was dropped with the stage branches on 2026-12-23; its ordering rule stays as that criterion.
+
+**Corrections:** stale `epic/339` and #378 references in #372 to #377 now name `epic/334` and #379 or #426; #372 gives PR #333 recovery to #389; the entry gate line of #339 no longer waits for the stage 2 close. #370's dependency line now names #467 and #379. The coordinating session changed #373 AC3 (any added key fails), #374 AC4 (the four characters, brackets literal) and #377 AC5 (waits for #464 and #467, hands to #379).
+
+**plan-lint 334 --post:** on 2026-12-25 at about 08:23Z, exit 0, no failures, 97 tasks, lane width 6. `next` then offered #371 on base `epic/334`.
+
+**Owner steps:** none on any stage 3 child. #373 asks for `integrity-exception` only if a fixture line cannot be escaped. PR #333 recovery needs the owner in #389.

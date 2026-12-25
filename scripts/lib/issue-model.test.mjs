@@ -121,6 +121,20 @@ test('validateIssueBody reports missing and duplicated headings', () => {
   assert.deepEqual(duplicated.errors, ['Section ## Timebox appears more than once']);
 });
 
+test('validateIssueBody explains every required heading hidden by an unclosed comment', () => {
+  for (const type of ISSUE_TYPES) {
+    for (const heading of REQUIRED_HEADINGS[type]) {
+      const body = `${bodyFor(type, { omit: [heading] })}<!-- hidden\n## ${heading}\nhidden`;
+      const line = body.split('\n').findIndex((candidate) => candidate === '<!-- hidden') + 1;
+      const expected = `Missing section ## ${heading}: the unclosed comment on line ${line} hides it; close the comment with --> before that heading.`;
+      const result = validateIssueBody({ type, body });
+      assert.ok(result.errors.includes(expected), `${type} ${heading}: ${result.errors.join(' | ')}`);
+    }
+  }
+  const body = `${bodyFor('Spike', { omit: ['Question'] })}<!-- hidden\n## Notes\nhidden`;
+  assert.deepEqual(validateIssueBody({ type: 'Spike', body }).errors, ['Missing section ## Question']);
+});
+
 test('validateIssueBody checks criterion IDs', () => {
   const noEpicId = validateIssueBody({ type: 'Epic', body: bodyFor('Epic', { overrides: { 'Success criteria': '- [ ] AC1 x' } }) });
   assert.equal(noEpicId.ok, false);
@@ -608,7 +622,7 @@ test('loadIssueFacts: draft PR with agent comments and the released marker', asy
       { number: 6, state: 'closed', draft: false, merged_at: null, created_at: '2026-01-01T01:00:00Z', head: { ref: 'issue/5', repo: { full_name: 'acme/app' } }, body: '' },
       {
         number: 7, state: 'open', draft: true, merged_at: null, created_at: '2026-01-01T02:00:00Z',
-        head: { ref: 'issue/5', repo: { full_name: 'fork/app' } }, body: 'state\n<!-- groundwork:released -->',
+        head: { ref: 'issue/5', repo: { full_name: 'acme/app' } }, body: 'state\n<!-- groundwork:released -->',
         labels: [{ name: 'needs-decision' }],
       },
     ]),
@@ -621,7 +635,7 @@ test('loadIssueFacts: draft PR with agent comments and the released marker', asy
   });
   assert.deepEqual(facts.pr, {
     number: 7, state: 'open', merged: false, draft: true, inMergeQueue: false, released: true,
-    headRepo: 'fork/app', createdAt: '2026-01-01T02:00:00Z', lastAgentCommentAt: '2026-01-01T05:00:00Z', labels: ['needs-decision'],
+    headRepo: 'acme/app', createdAt: '2026-01-01T02:00:00Z', lastAgentCommentAt: '2026-01-01T05:00:00Z', labels: ['needs-decision'],
   });
   assert.equal(facts.claimCommitAt, null);
 });
@@ -632,14 +646,14 @@ test('loadIssueFacts: merged PR is closed and merged, and skips the merge-queue 
     [`GET ${REPO}/git/ref/heads/issue/5`]: found({ object: { sha: 'abc123' } }),
     [`GET ${REPO}/git/commits/abc123`]: found({ message: 'feat: work', committer: { date: '2026-01-01T10:00:00Z' } }),
     [`GET ${REPO}/pulls?head=acme:issue/5&per_page=100&state=all`]: found([
-      { number: 7, state: 'closed', draft: false, merged_at: '2026-01-02T00:00:00Z', created_at: '2026-01-01T02:00:00Z', head: { ref: 'issue/5', repo: null }, body: null },
+      { number: 7, state: 'closed', draft: false, merged_at: '2026-01-02T00:00:00Z', created_at: '2026-01-01T02:00:00Z', head: { ref: 'issue/5', repo: { full_name: 'acme/app' } }, body: null },
     ]),
     [`GET ${REPO}/issues/7/comments?per_page=100`]: found([]),
   }), { onCall: (record) => calls.push(record.path) });
   const facts = await loadIssueFacts(client, { owner: 'acme', repo: 'app', number: 5 }, { config: loadConfig });
   assert.deepEqual(facts.pr, {
     number: 7, state: 'closed', merged: true, draft: false, inMergeQueue: false, released: false,
-    headRepo: '', createdAt: '2026-01-01T02:00:00Z', lastAgentCommentAt: null, labels: [],
+    headRepo: 'acme/app', createdAt: '2026-01-01T02:00:00Z', lastAgentCommentAt: null, labels: [],
   });
   assert.ok(!calls.includes('/graphql'));
 });
@@ -662,6 +676,33 @@ const pullData = (overrides = {}) => ({
   head: { ref: 'issue/5', repo: { full_name: 'acme/app' } }, body: '', ...overrides,
 });
 const PULLS_KEY = `GET ${REPO}/pulls?head=acme:issue/5&per_page=100&state=all`;
+
+test('loadIssueFacts: a fork PR cannot hide an expired branch claim', async () => {
+  const facts = await load({
+    [PULLS_KEY]: found([pullData({ head: { ref: 'issue/5', repo: { full_name: 'fork/app' } } })]),
+    [`GET ${REPO}/git/ref/heads/issue/5`]: found({ object: { sha: 'abc123' } }),
+    [`GET ${REPO}/git/commits/abc123`]: found({ message: 'chore(claim): #5 [session s-1]', committer: { date: minutesAgo(45) } }),
+  });
+  assert.equal(facts.pr, null);
+  assert.equal(deriveStatus(facts, { config, now: NOW }).status, 'orphaned');
+});
+
+test('loadIssueFacts: fork and null head repositories lose to a closed repository PR', async () => {
+  const facts = await load({
+    [PULLS_KEY]: found([pullData({ number: 8, head: { ref: 'issue/5', repo: { full_name: 'fork/app' } } }),
+      pullData({ number: 9, head: { ref: 'issue/5', repo: null } }), pullData({ number: 6, state: 'closed' })]),
+    [`GET ${REPO}/issues/6/comments?per_page=100`]: found([]),
+  });
+  assert.equal(facts.pr.number, 6);
+});
+
+test('loadIssueFacts: head repository matching ignores letter case', async () => {
+  const facts = await load({
+    [PULLS_KEY]: found([pullData({ state: 'closed', head: { ref: 'issue/5', repo: { full_name: 'ACME/APP' } } })]),
+    [`GET ${REPO}/issues/7/comments?per_page=100`]: found([]),
+  });
+  assert.equal(facts.pr.headRepo, 'ACME/APP');
+});
 
 test('loadIssueFacts: a parent in another repository throws GitHubError', async () => {
   await assert.rejects(

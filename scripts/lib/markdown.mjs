@@ -9,6 +9,8 @@ const STATE_GROUP = /\(([^()]*)\)\s*$/;
 const HEADER_SEPARATOR = '·';
 const PLACEHOLDER = /<[^<>\s!/][^<>\n]*>/g;
 const INLINE_CODE = /(`+)(?:[^`]|(?!\1)`+)*?\1(?!`)/g;
+const LINE_START_INDENT = /^ {0,3}$/;
+const SHORT_COMMENT = /^<!---?>/;
 const CLOSING_REF = new RegExp(
   '(?<![\\w-])(close[sd]?|fix(?:es|ed)?|resolve[sd]?)\\b:?[ \\t]+(?:'
   + 'https?://github\\.com/([\\w.-]+)/([\\w.-]+)/(?:issues|pull)/(\\d+)'
@@ -50,14 +52,27 @@ function fenceEnd(text, start, opener) {
 }
 
 /**
- * One in-order scan: whichever of a fence (at a line start) or a comment opens first wins,
- * and the other construct inside it is inert. An unclosed comment is live text; an unclosed
- * fence runs to the end. Input must already be LF.
+ * Whether an unclosed comment opener starts a hidden tail. CommonMark's short comment forms
+ * are complete without a closing delimiter, so they stay live.
  * @param {string} text
- * @returns {Uint8Array} 1 for characters inside a comment or fence
+ * @param {number} index
+ * @returns {boolean}
  */
-function deadMask(text) {
+function isHiddenCommentStart(text, index) {
+  const lineStart = text.lastIndexOf('\n', index - 1) + 1;
+  return LINE_START_INDENT.test(text.slice(lineStart, index)) && !SHORT_COMMENT.test(text.slice(index, index + 6));
+}
+
+/**
+ * One in-order scan: whichever of a fence (at a line start) or a comment opens first wins,
+ * and the other construct inside it is inert. An unclosed comment indented by zero to three
+ * spaces hides the rest of the text; an unclosed fence runs to the end. Input must be LF.
+ * @param {string} text
+ * @returns {{ dead: Uint8Array, hiddenTail: number }} dead marks comments and fences; hiddenTail is a line start or -1
+ */
+function scanDead(text) {
   const dead = new Uint8Array(text.length);
+  let hiddenTail = -1;
   let index = 0;
   while (index < text.length) {
     const atLineStart = index === 0 || text[index - 1] === '\n';
@@ -70,13 +85,22 @@ function deadMask(text) {
     }
     const commentEnd = text.startsWith('<!--', index) ? text.indexOf('-->', index + 4) : -1;
     if (commentEnd === -1) {
+      if (text.startsWith('<!--', index) && isHiddenCommentStart(text, index)) {
+        dead.fill(1, index);
+        hiddenTail = text.lastIndexOf('\n', index - 1) + 1;
+        break;
+      }
       index += 1;
       continue;
     }
     dead.fill(1, index, commentEnd + 3);
     index = commentEnd + 3;
   }
-  return dead;
+  return { dead, hiddenTail };
+}
+
+function deadMask(text) {
+  return scanDead(text).dead;
 }
 
 /**
@@ -284,30 +308,65 @@ export function fillTemplate(template, values) {
 }
 
 function liveLines(text) {
-  const dead = deadMask(text);
+  const { dead, hiddenTail } = scanDead(text);
   const lines = [];
+  let tailStart = -1;
   let start = 0;
   for (const value of text.split('\n')) {
+    if (start === hiddenTail) tailStart = lines.length;
     lines.push({ text: value, live: !dead[start] });
     start += value.length + 1;
   }
-  return lines;
+  return { lines, tailStart: tailStart === -1 ? lines.length : tailStart };
+}
+
+/** Required-section diagnostics: hidden-tail headings are not live. @param {string} body @returns {{ line: number, sections: string[] }|null} */
+export function unclosedComment(body) {
+  const { lines, tailStart } = liveLines(normalizeNewlines(body));
+  if (tailStart === lines.length) return null;
+  const sections = lines.slice(tailStart).flatMap(({ text }) => SECTION_HEADING.exec(text)?.[1].replace(TRAILING_GROUP, '').trim() ?? []);
+  return { line: tailStart + 1, sections };
+}
+
+/** Maps live section boundaries to source offsets so stripped newlines cannot shift them. */
+function sectionSourceMap(body, name) {
+  const text = normalizeNewlines(body), { dead } = scanDead(text);
+  const offsets = Array.from({ length: text.length }, (_, index) => index).filter((index) => !dead[index]);
+  const lines = offsets.map((index) => text[index]).join('').split('\n'), footerBreak = findFooterBreak(lines);
+  const headingName = (line) => SECTION_HEADING.exec(line)?.[1].replace(TRAILING_GROUP, '').trim();
+  const start = lines.findIndex((line) => headingName(line) === name);
+  if (start === -1) return null;
+  const next = lines.findIndex((line, index) => index > start && (index === footerBreak || SECTION_HEADING.test(line))), end = next === -1 ? lines.length : next;
+  const sourceOffset = (line) => offsets[lines.slice(0, line).join('\n').length + (line > 0 ? 1 : 0)] ?? text.length;
+  return { text, dead, from: sourceOffset(start), to: sourceOffset(end) };
+}
+
+/** Release-note diagnostics quote source, not stripped content. @param {string} body @param {string} name @returns {string|null} */
+export function firstHiddenLine(body, name) {
+  const mapped = sectionSourceMap(body, name);
+  if (mapped === null) return null;
+  for (let index = mapped.from; index < mapped.to; index++) {
+    if (!mapped.dead[index]) continue;
+    const lineStart = mapped.text.lastIndexOf('\n', index - 1) + 1;
+    return mapped.text.slice(lineStart, lineEndAt(mapped.text, lineStart));
+  }
+  return null;
 }
 
 /**
  * Replaces the content of the first level-2 section `name`, keeping its heading line,
- * or appends `## name` plus the content when the section is absent. When `content`
- * itself starts with a `## ` heading, that heading replaces the old one (used to rewrite
- * the `## State  (checkpoint ...)` line). A section ends at the next level-2 heading or at
- * a line that is exactly `---` (a PR footer survives). Headings are found by the same
- * scan as `stripCommentsAndFences`. The result uses LF and ends with exactly one newline.
+ * or inserts `## name` plus the content before a hidden tail, appending it when there is
+ * no hidden tail. When `content` itself starts with a `## ` heading, that heading replaces
+ * the old one (used to rewrite the `## State  (checkpoint ...)` line). A section ends at
+ * the next level-2 heading or at a line that is exactly `---` (a PR footer survives). Headings are
+ * found by the same scan as `stripCommentsAndFences`. The result uses LF and ends with exactly one newline.
  * @param {string} body
  * @param {string} name
  * @param {string} content
  * @returns {string}
  */
 export function replaceSection(body, name, content) {
-  const lines = liveLines(normalizeNewlines(body));
+  const { lines, tailStart } = liveLines(normalizeNewlines(body));
   const newContent = normalizeNewlines(content).replace(/\s+$/, '');
   const replacesHeading = /^##[ \t]/.test(newContent);
   const start = lines.findIndex((line) => {
@@ -316,12 +375,14 @@ export function replaceSection(body, name, content) {
   });
   const section = replacesHeading ? newContent : `## ${name}\n${newContent}`;
   if (start === -1) {
-    const head = lines.map((line) => line.text).join('\n').trimEnd();
-    return `${head === '' ? '' : `${head}\n\n`}${section}\n`;
+    const head = lines.slice(0, tailStart).map((line) => line.text).join('\n').trimEnd();
+    const tail = lines.slice(tailStart).map((line) => line.text).join('\n').replace(/\n+$/, '');
+    const inserted = `${head === '' ? '' : `${head}\n\n`}${section}\n`;
+    return tail === '' ? inserted : `${inserted}\n${tail}\n`;
   }
   const next = lines.findIndex((line, index) => index > start && line.live
     && (SECTION_HEADING.test(line.text) || line.text === SECTION_BREAK));
-  const end = next === -1 ? lines.length : next;
+  const end = next === -1 ? tailStart : next;
   const before = lines.slice(0, start).map((line) => line.text);
   const after = lines.slice(end).map((line) => line.text);
   const kept = replacesHeading ? newContent : `${lines[start].text}\n${newContent}`;
@@ -337,12 +398,12 @@ export function replaceSection(body, name, content) {
  * @returns {string|null}
  */
 export function templateSection(templateText, name) {
-  const lines = liveLines(normalizeNewlines(templateText));
+  const { lines, tailStart } = liveLines(normalizeNewlines(templateText));
   const headingName = (line) => SECTION_HEADING.exec(line.text)?.[1].replace(TRAILING_GROUP, '').trim();
   const start = lines.findIndex((line) => line.live && headingName(line) === name);
   if (start === -1) return null;
   const next = lines.findIndex((line, index) => index > start && line.live && SECTION_HEADING.test(line.text));
-  const end = next === -1 ? lines.length : next;
+  const end = next === -1 ? tailStart : next;
   return lines.slice(start + 1, end).map((line) => line.text).join('\n').trim();
 }
 

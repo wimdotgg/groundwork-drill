@@ -6,6 +6,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
+import { PROTECTED_LABELS_EVENT_POLICY } from '../lib/settings.mjs';
 import {
   STEPS, askHidden, askLine, clean, ghEnvironment, gitArguments, hardenExecutableLookup, main, openCommand, parseScopes, stepsToRun, validateState, wasInterrupted,
 } from './setup.mjs';
@@ -286,7 +287,8 @@ test('AC3 AC5 resumes at the first unfinished step; --step runs one step and ref
 test('#358 apply-settings stop prints the declared policy and docs repeat it for both repository kinds', async () => {
   const settingsPath = path.resolve('.github/groundwork/settings.json');
   const settings = JSON.parse(readFileSync(settingsPath, 'utf8'));
-  const policy = settings.actions.eventPolicies[0];
+  settings.actions.eventPolicies = [PROTECTED_LABELS_EVENT_POLICY];
+  const policy = PROTECTED_LABELS_EVENT_POLICY;
   const before = STEPS.slice(0, STEPS.findIndex((step) => step.id === 'apply-settings'));
   const steps = Object.fromEntries(before.map((step) => [step.id, done()]));
   const io = fakeIo({ state: stateWith({ steps }) });
@@ -308,6 +310,20 @@ test('#358 apply-settings stop prints the declared policy and docs repeat it for
   assert.match(output, /manual creation is only for immediate recovery/);
   assert.match(output, /no actor allowlist/);
   assert.doesNotMatch(output, /PRIVATE KEY/);
+});
+
+test('#358 apply-settings stop prints no Actions policy without an eventPolicies setting', async () => {
+  const settingsPath = path.resolve('.github/groundwork/settings.json');
+  const settings = JSON.parse(readFileSync(settingsPath, 'utf8'));
+  delete settings.actions.eventPolicies;
+  const before = STEPS.slice(0, STEPS.findIndex((step) => step.id === 'apply-settings'));
+  const steps = Object.fromEntries(before.map((step) => [step.id, done()]));
+  const io = fakeIo({ state: stateWith({ steps }) });
+  const readText = io.readText;
+  io.readText = (file) => file === settingsPath ? JSON.stringify(settings) : readText(file);
+  assert.equal(await main(io, []), 0);
+  assert.match(io.output.join('\n'), /Stop: apply-settings is the agent's/);
+  assert.doesNotMatch(io.output.join('\n'), /Actions policy|Settings -> Actions -> Policies/);
 });
 
 test('AC4 hidden entry never writes the value to any output; Ctrl+D rejects', async () => {

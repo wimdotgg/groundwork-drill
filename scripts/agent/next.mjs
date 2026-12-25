@@ -12,9 +12,9 @@ import './token.mjs'; // exits on an unsupported Node before the script runs
 /** @typedef {{ kind: 'takeover'|'fresh', number: number, pr: number|null, epic: number|null, base: string|null,
  *   title: string, reason: string }} Pick */
 /** @typedef {{ number: number, code: string, reason: string }} Skip */
-/** @typedef {{ pick: Pick, key: number[], touches: string }} Ranked   touches: the `## Touches` text, for hotspot exclusion */
+/** @typedef {{ pick: Pick, key: number[], touches: string, base: string }} Ranked   touches: the `## Touches` text, for hotspot exclusion */
 /** @typedef {import('../lib/config.mjs').Hotspot} Hotspot */
-/** @typedef {{ hotspot: Hotspot, pr: number }} HeldHotspot */
+/** @typedef {{ hotspot: Hotspot, pr: number, landing?: string }} HeldHotspot */
 /** @typedef {{ number: number, epic: number|null, base: string, position: number, skipEntry?: Skip }} Candidate */
 
 const REPO_PATH = '/repos/{owner}/{repo}';
@@ -194,7 +194,7 @@ export function classify({ facts, epic, position, epicRank, base }, context) {
   };
   const key = rankKey({ facts, epic, position, epicRank }, hotfix, takeover);
   const touches = parseSections(normalizeIssueBody(facts.type, facts.body)).byName.Touches ?? '';
-  return { ranked: { pick, key, touches } };
+  return { ranked: { pick, key, touches, base } };
 }
 
 function compareKeys(a, b) {
@@ -208,6 +208,9 @@ export const isUnder = (file, hotspotPath) => {
 };
 export const namesHotspot = (touches, hotspot) => [hotspot.name, ...hotspot.paths].some((term) => touches.includes(term));
 
+const epicLanding = (pr, repoName) => pr.base?.ref === DEFAULT_BASE && pr.head?.repo?.full_name?.toLowerCase() === repoName
+  && /^epic\/[1-9]\d*$/.test(pr.head?.ref) ? pr.head.ref : null;
+
 /**
  * One PR list plus one files listing per open PR, only when hotspots exist.
  * @param {{ client: import('../lib/github.mjs').GitHubClient, repoRef: { owner: string, repo: string } }} context
@@ -218,17 +221,19 @@ export async function findHeldHotspots({ client, repoRef }, hotspots) {
   if (hotspots.length === 0) return [];
   const prs = await client.paginate(apiPath(`${REPO_PATH}/pulls`, repoRef), { query: { state: 'open' } });
   const held = [];
+  const repoName = `${repoRef.owner}/${repoRef.repo}`.toLowerCase();
   for (const pr of prs) {
+    const landing = epicLanding(pr, repoName);
     const files = await client.paginate(apiPath(`${REPO_PATH}/pulls/{number}/files`, { ...repoRef, number: pr.number }));
     for (const hotspot of hotspots) {
-      if (files.some(({ filename }) => hotspot.paths.some((path) => isUnder(filename, path)))) held.push({ hotspot, pr: pr.number });
+      if (files.some(({ filename }) => hotspot.paths.some((path) => isUnder(filename, path)))) held.push({ hotspot, pr: pr.number, ...(landing ? { landing } : {}) });
     }
   }
   return held;
 }
 
-function hotspotSkip({ pick, touches }, held) {
-  const holding = held.find(({ hotspot, pr }) => pr !== pick.pr && namesHotspot(touches, hotspot));
+function hotspotSkip({ pick, touches, base }, held) {
+  const holding = held.find(({ hotspot, pr, landing }) => pr !== pick.pr && (!landing || landing !== base) && namesHotspot(touches, hotspot));
   if (!holding) return null;
   return { number: pick.number, code: 'hotspot', reason: `hotspot ${holding.hotspot.name} is held by PR #${holding.pr}` };
 }

@@ -3,6 +3,7 @@ import { GitHubError, apiPath, createClient, currentRepo, repoFromEnv } from '..
 import { loadConfig, repoRoot } from '../lib/config.mjs';
 import { parseFooter } from '../lib/issue-model.mjs';
 import { sameLogin } from '../lib/trust.mjs';
+import { dependabotCommitsAreTrusted, dependabotUpdateType, loadCommitFacts } from '../ci/pr-metadata.mjs';
 import './token.mjs'; // exits on an unsupported Node before the script runs
 
 /** @typedef {{ number: number, title: string, session: string|null }} ReviewEntry   session: the PR footer's, null without a footer */
@@ -14,10 +15,6 @@ const DEPENDABOT_LOGIN = 'dependabot[bot]';
 const PASSING_CONCLUSIONS = ['success', 'skipped', 'neutral'];
 const IGNORED_REVIEW_STATES = ['PENDING', 'DISMISSED'];
 const REVIEWER_LINE = /^Reviewer: \S+ · session ([A-Za-z0-9._-]+)$/;
-// A version is digits with an optional dotted tail, so a SHA digest ("3d3c42e") is not one.
-const VERSION_BUMP = /\bfrom v?(\d+)(?:\.[\w.+-]*)?\s+to v?(\d+)(?:\.[\w.+-]*)?(?:\s|$)/i;
-// The group in `.github/dependabot.yml` that holds minor and patch updates only.
-const MINOR_AND_PATCH_GROUP = /\bthe minor-and-patch group\b/i;
 
 function edgeLines(text) {
   const lines = String(text ?? '').replace(/\r\n?/g, '\n').split('\n').map((line) => line.trim()).filter(Boolean);
@@ -35,15 +32,9 @@ function reviewerSession(review, { config, headSha }) {
   return line ? REVIEWER_LINE.exec(line)[1] : null;
 }
 
-/**
- * Minor and patch bumps only: a major, or a title this cannot read, is left for a Chore issue (10.2).
- * @param {string} title
- * @returns {boolean}
- */
-export function isMinorOrPatchBump(title) {
-  const bump = VERSION_BUMP.exec(title);
-  if (bump) return bump[1] === bump[2];
-  return MINOR_AND_PATCH_GROUP.test(title);
+/** Minor and patch trailers only; unclear or conflicting evidence stays out of the queue. */
+export function isMinorOrPatchBump(title, body, commitMessages) {
+  return dependabotUpdateType(title, body, commitMessages) !== 'major';
 }
 
 function latestPerName(runs) {
@@ -78,8 +69,11 @@ async function awaitsReview(client, repoRef, { pull, config }) {
   return reviewedElsewhere ? null : { number: pull.number, title: pull.title, session };
 }
 
-async function readyDependabotPull(client, repoRef, pull) {
-  if (pull.auto_merge || !isMinorOrPatchBump(pull.title)) return null;
+async function readyDependabotPull(client, repoRef, { pull, config }) {
+  if (pull.auto_merge) return null;
+  const { commitAuthors, commitMessages } = await loadCommitFacts(client, { ...repoRef, number: pull.number });
+  if (!dependabotCommitsAreTrusted(commitAuthors, config)) return null;
+  if (!isMinorOrPatchBump(pull.title, pull.body, commitMessages)) return null;
   if (!await checksAreGreen(client, repoRef, pull.head.sha)) return null;
   return { number: pull.number, title: pull.title };
 }
@@ -99,7 +93,7 @@ export async function reviewQueue(client, repoRef, { config }) {
   // One request at a time: concurrent calls per PR are what trips GitHub's secondary rate limits.
   for (const pull of candidates) {
     if (sameLogin(pull.user?.login, DEPENDABOT_LOGIN)) {
-      const entry = await readyDependabotPull(client, repoRef, pull);
+      const entry = await readyDependabotPull(client, repoRef, { pull, config });
       if (entry) queue.dependabot.push(entry);
       continue;
     }

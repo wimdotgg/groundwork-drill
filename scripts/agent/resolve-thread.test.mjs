@@ -76,7 +76,8 @@ test('AC1: invalid epic landings and other heads are refused without a mutation'
     [landingPull({ body: landingFooter('s1').replace('Epic: #5', 'Epic: #5\nEpic: #6') }), /exactly one Epic: #5 line/],
     [landingPull({ body: landingFooter('s1').replace('Epic: #5', '<!-- Epic: #5 -->') }), /exactly one Epic: #5 line/],
     [landingPull({ body: landingFooter('s1').replace('Epic: #5', '```\nEpic: #5\n```') }), /exactly one Epic: #5 line/],
-    ...['plan/5', 'sync/5', 'epic/x', 'epic/0', 'x/epic/5'].map((headRefName) => [landingPull({ headRefName }), /not issue\/N or epic\/E/]),
+    ...['plan/5', 'sync/5'].map((headRefName) => [landingPull({ headRefName }), /base main is not epic\/5; retarget with gh pr edit 7 --base epic\/5/]),
+    ...['epic/x', 'epic/0', 'x/epic/5'].map((headRefName) => [landingPull({ headRefName }), /not issue\/N or epic\/E/]),
   ];
   for (const [pull, reason] of cases) {
     const client = stubClient(pull);
@@ -119,6 +120,37 @@ test('AC2: another session\'s PR exits 3 and sends no mutation', async () => {
   assert.equal(exitCode, 3);
   assert.match(result.reason, /session s2, not s1/);
   assert.equal(client.mutations().length, 0);
+});
+
+test('AC2: plan/E and sync/E list and resolve on epic/E without an Epic line', async () => {
+  for (const headRefName of ['plan/50', 'sync/50']) {
+    const pull = pullRequest({ headRefName, baseRefName: 'epic/50' });
+    const resolving = stubClient(pull);
+    assert.equal((await resolveThread(resolving, { ...TARGET, threadId: 'T1' })).exitCode, 0);
+    assert.equal(resolving.mutations().length, 1);
+    const listing = stubClient(pull);
+    const listed = await listThreads(listing, TARGET, { config });
+    assert.equal(listed.exitCode, 0);
+    assert.deepEqual(listed.result.lines, ['T1 src/a.mjs:4 rename T1']);
+    assert.equal(listing.mutations().length, 0);
+  }
+});
+
+test('AC2: plan and sync check their base before the existing footer rule', async () => {
+  for (const headRefName of ['plan/50', 'sync/50']) {
+    const wrongBase = stubClient(pullRequest({ headRefName, baseRefName: 'main' }));
+    const refused = await resolveThread(wrongBase, { ...TARGET, threadId: 'T1' });
+    assert.equal(refused.exitCode, 1);
+    assert.equal(refused.result.reason, 'PR #7 base main is not epic/50; retarget with gh pr edit 7 --base epic/50');
+    assert.equal(wrongBase.mutations().length, 0);
+    for (const [body, expectedExit, reason] of [[footer('s2'), 3, /session s2, not s1/], ['Closes #5', 1, /no Agent footer/]]) {
+      const client = stubClient(pullRequest({ headRefName, baseRefName: 'epic/50', body }));
+      const result = await listThreads(client, TARGET, { config });
+      assert.equal(result.exitCode, expectedExit);
+      assert.match(result.result.reason, reason);
+      assert.equal(client.mutations().length, 0);
+    }
+  }
 });
 
 test('resolve-thread wrong-session failures write matching JSON and stderr in --json mode', () => {

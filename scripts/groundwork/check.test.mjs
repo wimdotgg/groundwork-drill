@@ -120,6 +120,12 @@ test('#366 AC3: the real settings enable squash and merge commits', () => {
   assert.equal(settings.repository.allow_squash_merge, true);
 });
 
+test('#464: the real settings declare the protected-labels event policy', () => {
+  const settings = JSON.parse(readFileSync(new URL('../../.github/groundwork/settings.json', import.meta.url), 'utf8'));
+  assert.deepEqual(settings.actions?.eventPolicies, [EVENT_POLICY],
+    '.github/groundwork/settings.json: restore the protected-labels-events policy under actions.eventPolicies');
+});
+
 test('#366 AC1-AC3: the real branch rulesets declare their contracts', async () => {
   const state = await loadDesiredState({ root: REAL_ROOT });
   const epic = state.rulesets.find((ruleset) => ruleset.name === 'epic-branches');

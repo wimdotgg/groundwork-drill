@@ -40,7 +40,7 @@ sync21.facts.pair.sync.conflicted.push('f20');
 sync21.facts.pair.sync.changed.push({ path: 'f20', lines: 0 });
 sync21.facts.pr.body += '\n- `f20`';
 const BASES = { child: { facts: child, expected: structuredClone(PASS) }, branchless: { facts: branchless, expected: structuredClone(PASS) },
-  hotfix: { facts: cases.find((entry) => entry.description === 'standalone: p0 hotfix with size:S and base dev -> pass').facts, expected: structuredClone(PASS) },
+  hotfix: { facts: cases.find((entry) => entry.description === 'standalone: p0 hotfix with size:S and base dev -> fail').facts, expected: structuredClone(PASS) },
   standalone: { facts: cases.find((entry) => entry.description === 'standalone: valid size:S task targeting main -> pass').facts, expected: structuredClone(PASS) },
   plan: pair('plan'), sync: pair('sync'), landing: pair('landing'), sync20, sync21 };
 
@@ -50,8 +50,16 @@ function merge(base, overrides) {
   }
   return base;
 }
-function withDefaults(facts) {
+function fixtureCommitMessage(type) {
+  if (type === 'missing') return 'Dependabot update without a trailer';
+  const entry = { 'dependency-name': 'x', 'dependency-version': '1.3.0' };
+  if (type !== null) entry['update-type'] = `version-update:semver-${type}`;
+  return trailerMessage([entry]);
+}
+
+function withDefaults(facts, commitTypes) {
   if (facts.pr && facts.pr.baseRef === undefined) facts.pr.baseRef = 'main';
+  facts.commitMessages = commitTypes?.map(fixtureCommitMessage) ?? facts.commitMessages ?? [];
   if (!facts.issue) return facts;
   const ancestors = facts.issue.ancestors.map((ancestor) => (
     ancestor.type === 'Epic' && !Object.hasOwn(ancestor, 'criterionIds') ? { ...ancestor, criterionIds: ['E1'] } : ancestor
@@ -60,8 +68,8 @@ function withDefaults(facts) {
   return { ...facts, expectedBase, issue: { ...facts.issue, ancestors } };
 }
 
-async function factsFor(testCase) {
-  if (testCase.facts) return withDefaults(testCase.facts);
+async function factsFor(testCase, calls) {
+  if (testCase.facts) return withDefaults(testCase.facts, testCase.commitTypes);
   const routes = structuredClone(testCase.routes);
   for (const response of Object.values(routes ?? {})) {
     if (response.data?.type?.name === 'Epic' && !response.data.body) response.data.body = '## Success criteria\n- [ ] E1 done\n';
@@ -76,7 +84,13 @@ async function factsFor(testCase) {
       routes[`GET /repos/wimdotgg/groundwork/git/ref/heads/epic/${number}`] ??= { status: 404, data: {}, headers: {} };
     }
   }
-  const client = routes ? createFixtureClient(routes) : undefined;
+  for (const response of Object.values(routes ?? {})) {
+    if (!Array.isArray(response.data) || !testCase.commitTypes) continue;
+    response.data.forEach((commit, index) => {
+      if (commit.commit) commit.commit.message = fixtureCommitMessage(testCase.commitTypes[index]);
+    });
+  }
+  const client = routes ? createFixtureClient(routes, { onCall: (call) => calls?.push(call.path) }) : undefined;
   const { eventName, payload, env } = testCase;
   return collect({ eventName, payload, env, repo: REPO, client, config, root });
 }
@@ -131,8 +145,45 @@ test('landing title ranks feat over fix and other child types', () => {
     const result = evaluate(input.facts, config); assert.equal(result.conclusion, conclusion);
     if (correction) assert.ok([...result.errors, ...result.warnings].join('\n').includes(correction));
   }
-  const breaking = pair('landing'); breaking.facts.pair.children = [{ number: 12, title: 'feat!: child' }];
-  assert.match(evaluate(breaking.facts, config).warnings[0], /#12.*docs!: update Epic/);
+  const breaking = pair('landing'); breaking.facts.pr.title = 'feat: update Epic'; breaking.facts.pair.children = [{ number: 12, title: 'feat!: child' }];
+  assert.match(evaluate(breaking.facts, config).warnings[0], /#12.*feat!: update Epic/);
+});
+
+test('landing title combines rank and breaking corrections without duplicate advice', () => {
+  const both = pair('landing');
+  both.facts.pr.title = 'chore: x'; both.facts.pair.children = [{ number: 11, title: 'feat: high' }, { number: 12, title: 'fix!: b' }];
+  const result = evaluate(both.facts, config), advice = [...result.errors, ...result.warnings].filter((message) => message.includes('correct'));
+  assert.equal(advice.length, 1); assert.ok(advice[0].includes('`feat!: x`')); assert.ok(result.errors.includes(advice[0]));
+  assert.match(advice[0], /breaking child PR #12/);
+  const breaking = pair('landing');
+  breaking.facts.pr.title = 'chore: x'; breaking.facts.pair.children = [{ number: 12, title: 'chore!: b' }, { number: 13, title: 'docs!: c' }];
+  const warning = evaluate(breaking.facts, config);
+  assert.equal(warning.conclusion, 'pass'); assert.equal(warning.warnings.length, 1);
+  assert.match(warning.warnings[0], /#12.*#13.*chore!: x/);
+  const rank = pair('landing');
+  rank.facts.pr.title = 'chore: x'; rank.facts.pair.children = [{ number: 12, title: 'feat: b' }];
+  const ranked = evaluate(rank.facts, config);
+  assert.ok(ranked.errors.some((error) => error.includes('`feat: x`'))); assert.deepEqual(ranked.warnings, []);
+});
+
+test('every parentless issue base refuses non-main once with retarget advice', () => {
+  for (const baseRef of ['dev', 'plan/50', 'sync/50', 'issue/9', 'epic/3']) {
+    const input = structuredClone(BASES.hotfix.facts); input.pr.baseRef = baseRef;
+    const errors = evaluate(input, config).errors.filter((error) => error.includes('gh pr edit 7 --base main'));
+    assert.equal(errors.length, 1, baseRef); assert.match(errors[0], /base must be main|has no Epic ancestor/);
+  }
+  const main = structuredClone(BASES.hotfix.facts); main.pr.baseRef = 'main';
+  assert.equal(evaluate(main, config).conclusion, 'pass');
+});
+
+test('Dependabot base checks apply only to standalone issues', () => {
+  const base = withDefaults(structuredClone(cases.find((entry) => entry.description === 'dependabot issue type: Closes a Chore issue -> pass').facts));
+  Object.assign(base, { expectedBase: 'epic/3' }); base.pr.baseRef = 'main';
+  assert.equal(evaluate(base, config).conclusion, 'pass');
+  Object.assign(base.issue, { ancestors: [], labels: ['size:S'], validLabels: ['size:S'], subIssueCount: 0 });
+  base.expectedBase = null; base.pr.baseRef = 'dev';
+  const errors = evaluate(base, config).errors.filter((error) => error.includes('gh pr edit 7 --base main'));
+  assert.equal(errors.length, 1);
 });
 
 test('landing title collection reads every page and failed page reads throw', async () => {
@@ -176,25 +227,121 @@ const UPDATE_TYPE_CASES = [
   ['single patch pair', 'Bump a from 1.2.3 to 1.2.4', '', 'patch'],
   ['single minor pair', 'Bump a from 1.2.3 to 1.3.0', '', 'minor'],
   ['single major pair', 'Bump a from 1.2.3 to 2.0.0', '', 'major'],
-  ['largest pair wins across title and body', 'Bump a from 1.0.0 to 1.0.1', 'Updates `b` from 3.1.0 to 4.0.0.', 'major'],
-  ['v prefix, code spans and a trailing period', 'Bump a', 'Bumps a from `v1.2.3` to `v1.4.0`.', 'minor'],
+  ['largest pair wins across title and body', 'Bump a from 1.0.0 to 1.0.1', '| Package | From | To |\n| b | 3.1.0 | 4.0.0 |', 'major'],
+  ['v prefix, code spans and a trailing period', 'Bumps a from `v1.2.3` to `v1.4.0`.', '', 'minor'],
   ['two-part versions', 'Bump a from 2.1 to 3.0', '', 'major'],
   ['prerelease suffix', 'Bump a from 1.2.3-beta.1 to 1.2.3', '', 'patch'],
-  ['pairs that are not versions are ignored', 'Bump a from 1.0.0 to 1.1.0', 'migrate from express to fastify', 'minor'],
+  ['pairs that are not versions are ignored', 'Bump a from 1.0.0 to 1.1.0 and migrate from express to fastify', '', 'minor'],
   ['no version pair is unknown and fails closed', 'Bump a', 'no pairs here', 'major'],
-  ['link syntax around versions', 'Bump a', 'Updates [a](https://x.test) from [1.0.0](https://y.test) to [1.2.0](https://z.test)', 'minor'],
+  ['link syntax around versions', 'Updates [a](https://x.test) from [1.0.0](https://y.test) to [1.2.0](https://z.test)', '', 'minor'],
   ['From/To table rows', 'Bump the group', '| Package | From | To |\n| --- | --- | --- |\n| [a](https://x.test) | `1.0.0` | `1.0.1` |\n| b | `2.0.0` | `3.0.0` |', 'major'],
   ['table rows without a From/To header are not read', 'Bump a from 1.0.0 to 1.0.1', '| a | 1.0.0 | 9.0.0 |', 'patch'],
   ['a digit-led pair that does not parse is major', 'Bump a from 1.0.0 to 1.0.1', 'from 2fa to 3ds', 'major'],
-  ['HTML tags around versions', 'Bump a', 'from <code>1.0.0</code> to <code>1.1.0</code>', 'minor'],
+  ['HTML tags around versions', 'from <code>1.0.0</code> to <code>1.1.0</code>', '', 'minor'],
 ];
 
 for (const [description, title, body, expected] of UPDATE_TYPE_CASES) {
   test(`dependabotUpdateType: ${description}`, () => {
-    assert.equal(dependabotUpdateType(title, body), expected);
+    const entry = { 'dependency-name': 'x', ...(description.startsWith('a digit-led') ? {} : { 'update-type': `version-update:semver-${expected}` }) };
+    const messages = description.startsWith('no version pair') ? ['no trailer'] : [trailerMessage([entry])];
+    assert.equal(dependabotUpdateType(title, body, messages), expected);
+    if (description.startsWith('no version pair')) return;
+    const pairSeverity = description.startsWith('a digit-led') ? 'patch' : expected;
+    for (const severity of ['patch', 'minor', 'major']) assert.equal(dependabotUpdateType(title, body, [trailerMessage([{ 'dependency-name': 'x', 'update-type': `version-update:semver-${severity}` }])]), severity === pairSeverity ? severity : 'major');
   });
 }
+
+function trailerMessage(entries) {
+  const lines = entries.flatMap((entry) => Object.entries(entry).map(([key, value], index) => `${index === 0 ? '- ' : '  '}${key}: ${value}`));
+  return ['---', 'updated-dependencies:', ...lines, '...', '', 'Signed-off-by: dependabot[bot] <support@github.com>'].join('\n');
+}
+
+test('#333-shaped quoted majors do not override minor trailers', () => {
+  const title = 'build: bump the minor-and-patch group across 1 directory with 5 updates';
+  const body = [
+    '| Package | From | To |', '| --- | --- | --- |',
+    '| actions/setup-node | 7.1.0 | 7.2.0 |', '| actions/checkout | 3.3.0 | 3.4.0 |',
+    '| example/patch | 5.0.0 | 5.0.2 |', '| example/minor | 0.8.1 | 0.9.2 |', '| example/other-patch | 5.0.0 | 5.0.1 |',
+    '<details>', '<summary>Release notes</summary>', '<p>bump actions/setup-node from 6 to 7</p>', '</details>',
+  ].join('\n');
+  const entries = [
+    { 'dependency-name': 'actions/setup-node', 'dependency-version': '7.2.0', 'dependency-type': 'direct:production', 'update-type': 'version-update:semver-minor', 'dependency-group': 'minor-and-patch' },
+    { 'dependency-name': 'actions/checkout', 'dependency-version': '3.4.0', 'dependency-type': 'direct:production', 'update-type': 'version-update:semver-minor', 'dependency-group': 'minor-and-patch' },
+    { 'dependency-name': 'example/patch', 'dependency-version': '5.0.2', 'dependency-type': 'direct:production', 'update-type': 'version-update:semver-patch', 'dependency-group': 'minor-and-patch' },
+    { 'dependency-name': 'example/minor', 'dependency-version': '0.9.2', 'dependency-type': 'direct:production', 'update-type': 'version-update:semver-minor', 'dependency-group': 'minor-and-patch' },
+    { 'dependency-name': 'example/other-patch', 'dependency-version': '5.0.1', 'dependency-type': 'direct:production', 'update-type': 'version-update:semver-patch', 'dependency-group': 'minor-and-patch' },
+  ];
+  assert.equal(dependabotUpdateType(title, body, [`${title}\n\n${body}\n\n${trailerMessage(entries)}`]), 'minor');
+});
+
+test('SHA-only update without update-type fails closed', () => {
+  const title = 'build: bump actions/checkout from 3d3c42e to a1b0c9d', body = '<details><summary>Release notes</summary><p>bump actions/checkout from 1.2.0 to 1.3.0</p></details>';
+  const entries = [{ 'dependency-name': 'actions/checkout', 'dependency-version': 'a1b0c9d', 'dependency-type': 'direct:production' }]; assert.equal(dependabotUpdateType(title, body, [trailerMessage(entries)]), 'major');
+});
+
 const execute = promisify(execFile);
+
+const validTrailer = (type = 'minor', name = 'x') => trailerMessage([{ 'dependency-name': name, 'update-type': `version-update:semver-${type}` }]);
+const trailerCases = [
+  ['#322 group without a table', 'bump the minor-and-patch group', '', [validTrailer()], 'minor'],
+  ['mixed entry without update-type', 'bump x', '', [trailerMessage([{ 'dependency-name': 'x', 'update-type': 'version-update:semver-minor' }, { 'dependency-name': 'y' }])], 'major'],
+  ['absent trailer', 'bump x', '', ['no trailer'], 'major'],
+  ['missing trailer terminator', 'bump x', '', [validTrailer().replace('\n...', '')], 'major'],
+  ['unknown severity', 'bump x', '', [validTrailer().replace('semver-minor', 'semver-unknown')], 'major'],
+  ['duplicate update-type', 'bump x', '', [validTrailer().replace('  update-type: version-update:semver-minor', '  update-type: version-update:semver-minor\n  update-type: version-update:semver-minor')], 'major'],
+  ['two trailers', 'bump x', '', [`${validTrailer()}\n${validTrailer()}`], 'major'],
+  ['empty commit set', 'bump x', '', [], 'major'],
+  ['second commit without trailer', 'bump x', '', [validTrailer('patch'), 'no trailer'], 'major'],
+  ['near-miss major header beside a valid minor trailer', 'bump x', '', [`${validTrailer('minor')}\n---\nupdated-dependencies: \n- dependency-name: y\n  update-type: version-update:semver-major\n...`], 'major'],
+  ['major entry after the trailer terminator', 'bump x', '', [`${validTrailer('minor')}\n- dependency-name: y\n  update-type: version-update:semver-major`], 'major'], ['update-type first after the trailer terminator', 'bump x', '', [`${validTrailer('minor')}\n- update-type: version-update:semver-major\n  dependency-name: y`], 'major'],
+  ['title higher than trailer', 'bump x from 1.0.0 to 2.0.0', '', [validTrailer()], 'major'],
+  ['title lower than trailer', 'bump x from 1.0.0 to 1.0.1', '', [validTrailer()], 'major'],
+  ['table disagreement', 'bump x', '| Package | From | To |\n| x | 1.0.0 | 2.0.0 |', [validTrailer()], 'major'],
+  ['table in details ignored', 'bump x', '<details>\n| Package | From | To |\n| x | 1.0.0 | 2.0.0 |', [validTrailer()], 'minor'],
+  ['group name alone', 'bump the minor-and-patch group', '', ['no trailer'], 'major'],
+  ['quoted scoped name and CRLF', 'bump @types/node', '', [validTrailer('patch', '"@types/node"').replaceAll('\n', '\r\n')], 'patch'],
+];
+for (const [description, title, body, messages, expected] of trailerCases)
+  test(`commit trailers: ${description}`, () => assert.equal(dependabotUpdateType(title, body, messages), expected));
+
+test('collect reads commit messages with exactly one commits call', async () => {
+  const testCase = structuredClone(cases.find((entry) => entry.description.startsWith('end-to-end: Dependabot minor update with dependencies applied by Dependabot')));
+  const calls = [], facts = await factsFor(testCase, calls);
+  assert.match(facts.commitMessages[0], /updated-dependencies:/); assert.equal(calls.filter((call) => call.includes('/pulls/7/commits')).length, 1);
+});
+
+test('#322 and #333 pass evaluate with minor trailer evidence; 250 commits are refused', () => {
+  const base = cases.find((entry) => entry.description === 'dependabot exemption: grouped minor and patch updates -> pass').facts;
+  const group = withDefaults(structuredClone(base), ['minor']);
+  assert.match(evaluate(group, config).details, /Exempt: minor/);
+  const types = ['minor', 'minor', 'patch', 'minor', 'patch'], names = ['actions/setup-node', 'actions/checkout', 'c', 'd', 'e'];
+  const entries = types.map((type, index) => ({ 'dependency-name': names[index], 'update-type': `version-update:semver-${type}` }));
+  const rows = types.map((type, index) => `| ${names[index]} | 1.0.0 | ${type === 'minor' ? '1.1.0' : '1.0.1'} |`);
+  Object.assign(group.pr, { title: 'build: bump the minor-and-patch group across 1 directory with 5 updates',
+    body: `| Package | From | To |\n${rows.join('\n')}\n<details>bump actions/setup-node from 6 to 7</details>` });
+  group.commitMessages = [trailerMessage(entries)];
+  assert.match(evaluate(group, config).details, /Exempt: minor/);
+  group.commitAuthors = Array(250).fill('dependabot[bot]'); group.commitMessages = Array(250).fill(validTrailer());
+  const refused = evaluate(group, config); assert.equal(refused.conclusion, 'fail');
+  assert.match(refused.errors.join('\n'), /250 commits.*split the PR.*Closes #N/);
+});
+test('foreign commits are named, real majors avoid exemption refusal, and valid Chore issues decide', () => {
+  const foreign = cases.find((entry) => entry.description === 'dependabot commits: a human commit among them -> exemption refused, fail'), major = cases.find((entry) => entry.description.startsWith('dependabot rename: a major update is judged'));
+  assert.match(evaluate(withDefaults(structuredClone(foreign.facts), foreign.commitTypes), config).errors.join('\n'), /commit 2.*`wimdotgg-agent\[bot\]`/); assert.doesNotMatch(evaluate(withDefaults(structuredClone(major.facts), major.commitTypes), config).errors.join('\n'), /exemption refused/);
+  const base = structuredClone(cases.find((entry) => entry.description === 'dependabot issue type: Closes a Chore issue -> pass').facts); Object.assign(base.pr, { title: 'build(deps): bump x from 1.2.3 to 1.3.0', body: 'Closes #8' });
+  for (const scenario of [{ commitAuthors: ['dependabot[bot]', 'human'], commitMessages: [validTrailer(), validTrailer()] }, { renamedBy: ['human'] }, { commitAuthors: Array(250).fill('dependabot[bot]'), commitMessages: Array(250).fill(validTrailer()) }]) {
+    const facts = Object.assign(withDefaults(structuredClone(base)), { commitAuthors: ['dependabot[bot]'], commitMessages: [validTrailer()], renamedBy: [] }, scenario);
+    const result = evaluate(facts, config); assert.equal(result.conclusion, 'pass'); assert.doesNotMatch(result.details, /Exempt/);
+  }
+});
+
+test('major and unclear refusals name the cause and the Chore-issue next step', () => {
+  const base = cases.find((entry) => entry.description === 'dependabot exemption: minor update -> pass without an issue').facts;
+  for (const [messages, cause] of [[[validTrailer('major')], /dependency `x` has a major update-type/], [['no trailer'], /unclear/]]) {
+    const facts = withDefaults(structuredClone(base)); facts.commitMessages = messages; facts.pr.title = 'bump x';
+    const errors = evaluate(facts, config).errors.join('\n'); assert.match(errors, cause); assert.match(errors, /edit the PR body to add `Closes #N` for a Chore issue/);
+  }
+});
 
 test('landingSquashMessage returns only deliberate Release notes and survives a real Git commit', async (t) => {
   for (const [body, notes] of [['', ''], ['Epic: #3\n## Release notes\n- Added the lane.', '- Added the lane.'],
@@ -223,7 +370,8 @@ test('landing Release notes reject release-please controls and planning residue'
     '  an indented continuation line', '- Evidence', '- Evidence: log', '- Next: ship it', '- `Evidence`: log', '- AC1 done',
     '- E2 done', '- 1. Evidence', '- 1) Evidence', '- BREAKING CHANGE: x', '- Release-As: 9.9.9',
     '- Missing guard: fixed in 1a2b3c4', '- R1: answered: known limit', '- [ ] `npm test`: pass', '- [x] AC1 done',
-    '- [x] Evidence: log', '- Problem: x', '- Change: x', '- Epic plan: x', '- Risk: high', '- Rollback: revert'];
+    '- [x] Evidence: log', '- Problem: x', '- Change: x', '- Epic plan: x', '- Risk: high', '- Rollback: revert',
+    '- ```js\n- const x\n- ```', '- ```text hidden words'];
   for (const body of lines) {
     const input = pair('landing');
     input.facts.pr.body = `Epic: #3\n${body.startsWith('##') || body.startsWith('<!--') ? body : `## Release notes\n${body}`}`;
@@ -242,9 +390,46 @@ test('landing Release notes reject release-please controls and planning residue'
 
 test('landing Release notes allow safe bullets and links', () => {
   for (const notes of ['- State machine added\n- Added: lanes\n- See [the plan](https://example.test/plan) with `inline code`.',
-    '- See [the plan](https://example.test/plan).', '- [The plan](https://example.test/plan) changed', '- Note!: x', '- feat: x', '- setup(foo, bar()) now works.']) {
+    '- See [the plan](https://example.test/plan).', '- [The plan](https://example.test/plan) changed', '- Note!: x', '- feat: x', '- setup(foo, bar()) now works.', '- ```x``` text']) {
     const input = pair('landing'); input.facts.pr.body = `Epic: #3\n## Release notes\n${notes}`;
     assert.equal(evaluate(input.facts, config).conclusion, 'pass', notes);
+  }
+});
+
+test('landing Release notes refuse every hidden comment or fence line', () => {
+  const cases = [
+    ['<!-- Release-As: 2.0.0 -->', '<!-- Release-As: 2.0.0 -->'],
+    ['<!-- Closes #3 -->', '<!-- Closes #3 -->'],
+    ['```', '```\n- hidden\n```'],
+    ['- Added `code`. <!-- hidden -->', '- Added `code`. <!-- hidden -->'],
+    ['<!-- hidden', '<!-- hidden'],
+  ];
+  for (const [line, text] of cases) {
+    const input = pair('landing');
+    input.facts.pr.body = `Epic: #3\n## Release notes\n- Added the lane board.\n${text}`;
+    const errors = evaluate(input.facts, config).errors, quoted = line.replaceAll('`', "'");
+    assert.ok(errors.some((error) => error.includes(`Landing Release notes line \`${quoted}\` contains a comment or fence`)
+      && error.includes('rewrite it like `- Added the lane board.`')), line);
+  }
+});
+
+test('landing Release notes keep source offsets after multi-line hidden blocks', () => {
+  const prefix = 'Epic: #3\n<!-- outside\ncomment -->\n```\noutside\n```\n## Release notes\n- Added the lane board.\n';
+  for (const [suffix, line] of [['', null], ['<!-- hidden\nnote -->', '<!-- hidden'], ['<!-- hidden -->\n## State\nDone: x', '<!-- hidden -->']]) {
+    const input = pair('landing'); input.facts.pr.body = `${prefix}${suffix}`;
+    const result = evaluate(input.facts, config);
+    if (line === null) assert.equal(result.conclusion, 'pass');
+    else assert.ok(result.errors.some((error) => error.includes(`Landing Release notes line \`${line}\` contains a comment or fence`)), suffix);
+  }
+});
+
+test('landing Release notes ignore outside comments and footer groundwork markers', () => {
+  for (const body of [
+    'Epic: #3\n<!-- Closes #4 -->\n## Release notes\n- Added the lane board.',
+    'Epic: #3\n## Release notes\n- Added the lane board.\n\n---\nAgent: a/b · session s1\n<!-- groundwork:released -->',
+  ]) {
+    const input = pair('landing'); input.facts.pr.body = body;
+    assert.equal(evaluate(input.facts, config).conclusion, 'pass', body);
   }
 });
 
@@ -254,6 +439,21 @@ test('landing squash rejects closing keywords after backticks are removed', () =
     ['docs: update Epic', '~~Closes~~ #3']]) {
     const input = pair('landing'); Object.assign(input.facts.pr, { title, body: `Epic: #3\n## Release notes\n${note}` });
     assert.match(evaluate(input.facts, config).errors.join('\n'), /closing keyword.*remove.*main.*close/);
+  }
+});
+
+test('PR missing Evidence and State explain an unclosed comment; draft State stays a warning', () => {
+  for (const section of ['Evidence', 'State']) {
+    const input = structuredClone(BASES.standalone.facts);
+    input.pr.body = input.pr.body.replace(`## ${section}`, `<!-- hidden\n## ${section}`);
+    const line = input.pr.body.slice(0, input.pr.body.indexOf('<!-- hidden')).split('\n').length;
+    const expected = `## ${section} section is missing: the unclosed comment on line ${line} hides it; close the comment with --> before that heading.`;
+    const result = evaluate(input, config);
+    assert.ok(result.errors.includes(expected), `${section}: ${result.errors.join(' | ')}`);
+    if (section === 'Evidence') continue;
+    input.pr.draft = true;
+    const draft = evaluate(input, config);
+    assert.ok(draft.warnings.includes(expected)); assert.ok(!draft.errors.includes(expected));
   }
 });
 
