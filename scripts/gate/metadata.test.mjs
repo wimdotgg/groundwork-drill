@@ -8,11 +8,15 @@ import { loadIssueFacts } from '../lib/issue-model.mjs';
 import { LEGACY_POLICY, evaluate, evaluateWithPolicy } from '../ci/pr-metadata.mjs';
 import { BASES, factsFor, merge, quotedMajorCase, shaOnlyCase, trailerCases, withDefaults } from '../ci/pr-metadata.test.mjs';
 import { ERROR_ROWS, errorToFailure, evaluateMetadata, matchErrorRow } from './metadata.mjs';
+import { assertVoice } from './assert-voice.mjs';
 import { RERUN_STEP } from './guidance.mjs';
+import { recordedExceptions } from './requirements.mjs';
 
 const configRoot = fileURLToPath(new URL('../lib/fixtures/config-root/', import.meta.url));
 const cases = JSON.parse(await readFile(new URL('../ci/fixtures/pr-metadata.json', import.meta.url), 'utf8'));
 const config = await loadConfig({ root: configRoot });
+// Gate closes the texts of the old check with a full stop.
+const sentences = (errors) => errors.map((error) => (/[.!?]$/.test(error) ? error : `${error}.`));
 
 function epicNumbers(facts) {
   const numbers = new Set(facts.issue?.ancestors.filter((ancestor) => ancestor.type === 'Epic').map((ancestor) => ancestor.number));
@@ -60,7 +64,7 @@ test('AC1, AC6: all fixtures and BASES pairs match legacy and every error has a 
     assert.equal(gate.conclusion, legacy.conclusion, entry.description);
     const expectedErrors = entry.description === 'standalone: sub-issues -> fail'
       ? [...legacy.errors, 'Issue #5 has 1 sub-issues; grouping issues cannot be closed by a PR'] : legacy.errors;
-    assert.deepEqual(gate.failures.map((failure) => failure.what), expectedErrors, entry.description);
+    assert.deepEqual(gate.failures.map((failure) => failure.what), sentences(expectedErrors), entry.description);
     assert.deepEqual(gate.warnings, legacy.warnings, entry.description);
     assert.equal(gate.details, legacy.details, entry.description);
     assert.deepEqual(gate.actions, legacy.actions, entry.description);
@@ -72,7 +76,7 @@ test('AC1: errorToFailure fails closed without a PR URL and keeps unmatched erro
   const facts = withGate(structuredClone(BASES.standalone.facts));
   const failure = errorToFailure('Unmatched synthetic check failure', facts);
   assert.equal(failure.kind, 'metadata-error');
-  assert.equal(failure.what, 'Unmatched synthetic check failure');
+  assert.equal(failure.what, 'Unmatched synthetic check failure.');
   const fork = { ...facts, pr: { ...facts.pr, headRepo: 'fork/groundwork' } };
   assert.match(errorToFailure('`no-issue` must be re-applied after new commits or a reopen', fork).next, /that closes an issue with `Closes #N`/);
   assert.equal(errorToFailure('Issue #5 is not open', facts).item, facts.gate.issueUrl);
@@ -105,7 +109,7 @@ test('AC5: both evaluators judge every trailer case alike', () => {
     const legacy = evaluate(facts, config);
     const gate = evaluateMetadata(withGate(facts), config);
     assert.deepEqual([legacy.conclusion, gate.conclusion], [conclusion, conclusion], description);
-    assert.deepEqual(gate.failures.map((failure) => failure.what), legacy.errors, description);
+    assert.deepEqual(gate.failures.map((failure) => failure.what), sentences(legacy.errors), description);
     assert.equal(gate.details, legacy.details, description);
   }
 });
@@ -144,13 +148,13 @@ test('AC4: NEXT gives the acceptance repair for an Epic child and a parentless t
 // [error, kind, distinctive part of NEXT]
 const ERROR_CASES = [
   ['Repository ref could not be read', 'unreadable-fact', RERUN_STEP],
-  ['The event carries no pull request', 'missing-pr', 'pull_request event'],
+  ['The event carries no PR', 'missing-pr', '`pull_request` event'],
   ['no-issue does not apply to PRs from another repository', 'no-issue', 'from a branch in this repository that closes an issue'],
   ['`no-issue` must be re-applied after new commits or a reopen', 'no-issue', 'owner to re-apply'],
   ['no-issue predates the head commit; the owner must re-apply it after the latest push', 'no-issue', 'owner to re-apply'],
   ['Dependabot exemption refused: no commits were read', 'dependabot-exemption', 'open Chore issue'],
   ['Dependabot update refused: major', 'dependabot-exemption', 'open Chore issue'],
-  ['Dependabot exemption refused: every commit on the PR must be authored by dependabot[bot]', 'dependabot-commit', 'owner comments `@dependabot rebase`'],
+  ['Dependabot exemption refused: every commit on the PR must be authored by dependabot[bot]', 'dependabot-commit', 'Ask the owner to comment `@dependabot rebase`'],
   ['No closing reference: the body needs exactly one `Closes #N`', 'closing-ref', 'exactly one `Closes #N`'],
   ['2 closing references found: exactly one is allowed', 'closing-ref', 'exactly one `Closes #N`'],
   ['Closing reference #5 points to `a/b`, not this repository', 'closing-ref', 'exactly one `Closes #N`'],
@@ -186,7 +190,7 @@ const ERROR_CASES = [
   ['Sync conflict resolutions have 401 lines over limit 400', 'sync-limit', 'below the limit'],
   ['Sync has 21 conflicted files over limit 20', 'sync-limit', 'below the limit'],
   ['Landing merged child PRs were not read; rerun the check', 'landing-unread', RERUN_STEP],
-  ['Landing requires docs/plans/3.md as a file at the head SHA', 'landing-plan', 'Merge the plan/3 PR into epic/3'],
+  ['Landing requires docs/plans/3.md as a file at the head SHA', 'landing-plan', 'approve the current head of the open plan/3 PR into epic/3, or of a new one that changes docs/plans/3.md, then merge it'],
   ['Landing title `x` ranks below highest child PR #1', 'landing-title', 'title or body as WHAT says'],
   ['Child PR #1 title `x` is not a Conventional Commit', 'child-title', 'child PR title'],
   ['Landing Release notes line `x` is refused', 'landing-message', 'title or body as WHAT says'],
@@ -197,17 +201,17 @@ const ERROR_CASES = [
   ['Pair body contains a closing keyword', 'pair-closing', 'Epic: #E'],
   ['Pair body needs exactly one line `Epic: #3`', 'pair-body', 'exactly one visible line'],
   ['Plan PR must add or modify only docs/plans/3.md', 'plan-files', 'only changed file'],
-  ['Epic #3 was not found; create it', 'epic-missing', 'Fix the head branch so that it names an existing Epic'],
+  ['Epic #3 was not found; create it', 'epic-missing', 'Close this PR, then open a new one from a branch that names an existing Epic'],
   ['Epic #3 is not open; reopen it before merging this pair', 'epic-closed', 'reopen Epic #3'],
   ['Issue #3 must have type Epic; correct its type', 'epic-type', 'gh issue edit 3 --type Epic'],
   ['Epic #3 was authored by `x`', 'epic-author', 'recreate the Epic'],
   ['Epic #3 needs its own valid accepted label, applied by the owner', 'epic-acceptance', 'accepted label to Epic #3'],
   ['Epic #3 body is invalid: `x`', 'epic-body', 'Edit Epic #3'],
   ['Epic #3 is not open', 'epic-closed', 'reopen Epic #3'],
-  ['Epic #3 has no owner-approved plan', 'epic-plan', 'approve and merge plan/3'],
-  ['Epic #3 has open plan PR #12', 'epic-plan', "Finish plan PR #12: get the owner's approval and merge it into epic/3. Re-run"],
+  ['Epic #3 has no owner-approved plan', 'epic-plan', 'approve the current head of the open plan/3 PR into epic/3'],
+  ['Epic #3 has open plan PR #12', 'epic-plan', 'Ask the owner to approve the current head of plan PR #12, then merge it into epic/3. Re-run'],
   ['Base epic/3 has no open epic/3 or plan/3 PR', 'open-epic-prs', 'draft landing or plan PR'],
-  ['Landing PR #7 is missing recorded owner exceptions: size', 'owner-exceptions', 'the line `size-exception: LINES/FILES` and a line `integrity-exception: PATH` for every refused file; the size and integrity refusals of the same Gate result give the exact values'],
+  ['Landing PR #7 is missing recorded owner exceptions: size', 'owner-exceptions', 'the line `size-exception: LINES/FILES` and a line `integrity-exception: PATH` for every refused file. An edited review does not count.'],
   ['Issue #5 has 2 sub-issues; grouping issues cannot be closed by a PR', 'grouping-issue', 'one leaf sub-issue'],
   ['Issue #5 is in the adoption baseline', 'issue-baselined', 'pick-up --issue'],
   ['Epic #3 is in the adoption baseline', 'epic-baselined', 'pick-up --issue'],
@@ -222,6 +226,8 @@ test('AC4: every error form reaches its own kind and repair', () => {
     const failure = errorToFailure(error, facts);
     assert.equal(failure.kind, kind, error);
     assert.ok(failure.next.includes(next), `${error}: ${failure.next}`);
+    // Gate never honours no-issue, so nobody sees those texts of the old check there.
+    if (kind !== 'no-issue') assertVoice(failure);
   }
   assert.equal(new Set(ERROR_CASES.map(([error]) => matchErrorRow(error))).size, ERROR_ROWS.length);
 });
@@ -321,7 +327,7 @@ test('AC1: an open plan PR holds back children and the landing, never a sync', (
 
 test('AC1: a child of a closed Epic is told about the Epic', () => {
   const [failure] = evaluateMetadata(childFacts({ gate: { epicState: 'closed' } }), listed).failures;
-  assert.equal(failure.what, 'Epic #3 is not open');
+  assert.equal(failure.what, 'Epic #3 is not open.');
   assert.equal(failure.why, 'A closed Epic cannot accept work on its child issues.');
   assert.equal(failure.next, `Ask the owner to reopen Epic #3. ${RERUN_STEP}`);
   assert.equal(failure.item, 'https://github.com/wimdotgg/groundwork/issues/5');
@@ -341,8 +347,32 @@ test('AC2: lands epic/E needs a listed Epic and both owner exceptions', () => {
   for (const [granted, missing] of [['integrity', 'size'], ['size', 'integrity']]) {
     const result = evaluateMetadata(landingChild({ ownerExceptions: [granted] }), listed);
     assert.deepEqual(kinds(result), ['owner-exceptions'], missing);
-    assert.ok(result.failures[0].what.endsWith(`: ${missing}`), result.failures[0].what);
+    assert.ok(result.failures[0].what.endsWith(`: ${missing}.`), result.failures[0].what);
   }
+});
+
+test('#575 AC1: the lines that a landing within both limits is told to ask for lift that refusal', () => {
+  const judge = (ownerExceptions) => evaluateMetadata(landingChild({ ownerExceptions }), listed);
+  const { next } = judge([]).failures[0];
+  assert.match(next, /Where there is none, write the changed lines and files of the PR, and `none` as PATH\.$/);
+  const body = [...next.matchAll(/line `([^`]+)`/g)].map(([, line]) => line.replace('LINES/FILES', '12/1').replace('PATH', 'none')).join('\n');
+  const headSha = 'a'.repeat(40);
+  const review = { author: 'wianvdm', state: 'APPROVED', commitId: headSha, givenFor: [headSha], submittedAt: '2026-01-02T00:00:00Z', body };
+  const names = (isUnedited) => recordedExceptions({ reviews: [{ ...review, isUnedited }], headSha, number: 7, owner: 'wianvdm', cleanBaseUpdateFrom: [], baseChangedAt: null }).names;
+  assert.deepEqual([judge(names(true)).conclusion, judge(names(false)).conclusion], ['pass', 'fail']);
+});
+
+test('#575 AC1: a replacement PR is opened only after the old one is closed', () => {
+  const facts = withGate(structuredClone(BASES.standalone.facts));
+  for (const error of ['Branch `x` must be `issue/5`', 'Head repository `a/b` must be this repository', 'Epic #3 was not found', 'Epic #3 was authored by `x`', 'Issue #5 was authored by `x`']) {
+    assert.match(errorToFailure(error, facts).next, /[Cc]lose this PR(?:, then| and) open a new one/, error);
+  }
+});
+
+test('#575 AC1: a merged plan gives a landing a new head, and its child only a new judgement', () => {
+  const next = (facts) => evaluateMetadata(facts, unlisted).failures.find(({ kind }) => kind === 'epic-plan').next;
+  assert.match(next(pairWithPlan('landing', { approved: false })), /the new head needs/);
+  assert.doesNotMatch(next(planned({ epicPlan: plan({ approved: false }) })), /the new head needs/);
 });
 
 test('AC2: only base main and head issue/L give a landing, also for a blocked or closed L', () => {

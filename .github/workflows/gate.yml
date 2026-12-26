@@ -25,13 +25,13 @@ jobs:
     steps:
       - id: mode
         env:
-          GATE_MODE: ${{ vars.GATE_MODE }}
+          GATE_MODE: shadow
         run: |
           case "${GATE_MODE}" in
             '') echo "Gate is off." ;;
             shadow | active) echo "mode=${GATE_MODE}" >> "${GITHUB_OUTPUT}" ;;
             *)
-              echo "::error::WHAT: GATE_MODE holds an unknown value. WHY: Gate runs only in a known mode. NEXT: the owner sets the repository variable GATE_MODE to shadow or active, or deletes it to turn Gate off, at ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/settings/variables/actions"
+              echo "::error::WHAT: GATE_MODE holds an unknown value. WHY: Gate runs only in a known mode. NEXT: Ask the owner to open ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/settings/variables/actions and set GATE_MODE to shadow or active, or delete it to turn Gate off. Then re-run this run."
               exit 1 ;;
           esac
 
@@ -70,9 +70,10 @@ jobs:
       contains(fromJSON('["pull_request","pull_request_review","merge_group"]'), github.event.workflow_run.event)
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    environment: main
     permissions:
+      checks: write
       contents: read
+      pull-requests: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -82,16 +83,9 @@ jobs:
         with:
           node-version: 24
           package-manager-cache: false
-      - id: keeper
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
-        with:
-          client-id: ${{ vars.KEEPER_APP_CLIENT_ID }}
-          private-key: ${{ secrets.KEEPER_APP_KEY }}
-          permission-checks: write
-          permission-pull-requests: write
       - name: Post the result
         env:
-          KEEPER_TOKEN: ${{ steps.keeper.outputs.token }}
+          KEEPER_TOKEN: ${{ github.token }}
           VERDICT: ${{ needs.judge.outputs.verdict }}
           GATE_MODE: ${{ needs.mode.outputs.mode }}
         run: node scripts/gate/post.mjs

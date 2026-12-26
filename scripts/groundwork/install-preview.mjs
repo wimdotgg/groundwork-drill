@@ -24,6 +24,7 @@ const NEEDED_BY_PLAN = /^ {2}WHAT (collisions|issues|labels|workflow files) WHY 
 // The contents API, through which the baseline is read, returns no larger file.
 const MAX_BASELINE_BYTES = 1_000_000;
 const MAX_BODY_CHARACTERS = 65_536;
+export const INSTALL_TITLE = 'chore(adopt): install groundwork ';
 
 export const refuse = (what, next) => { throw new Error(`${what}; ${next}`); };
 const isObject = (value) => typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -105,6 +106,10 @@ async function openClone(clone, target) {
   const remotes = (await checkout.git('remote', '-v')).split('\n').filter((line) => line.startsWith('origin\t')).map((line) => line.split(/[\t ]/)[1]);
   if (remotes.length === 0 || !remotes.every((url) => isTarget.test(url))) refuse(`origin is not ${target} on github.com`, 'pass its clone');
   return checkout;
+}
+
+export function requireTarget(target) {
+  if (!TARGET.test(target)) refuse('the target is not OWNER/REPO', 'pass its name on GitHub');
 }
 
 async function readTarget(client, target) {
@@ -273,7 +278,7 @@ function writeDecisions({ file, decisions, collisions }) {
  * @returns {Promise<{ text: string, plan?: object, baseline?: string, title?: string, body?: string, labels?: string[], pin?: object }>}
  */
 export async function previewInstall({ target, clone, issue: setupIssue, labels }, { client, root, now = new Date() }) {
-  if (!TARGET.test(target)) refuse('the target is not OWNER/REPO', 'pass its name on GitHub');
+  requireTarget(target);
   const file = path.join(root, '.artifacts/adoption', `${normalizeLogin(target).replace('/', '-')}.json`);
   const recorded = readDecisions(file);
   const [kit, checkout] = await inOrder([readKit(root), openClone(clone, target)]);
@@ -313,7 +318,7 @@ export async function previewInstall({ target, clone, issue: setupIssue, labels 
   if (foreign.length > 0 && decisions.files[CODEOWNERS_PATH] === 'merge') {
     refuse(`${CODEOWNERS_PATH} after the merge: ${foreign.join('\n')}`, 'change that line in the project, or decide keep or add-beside for this file');
   }
-  const title = `chore(adopt): install groundwork ${kit.tag}`;
+  const title = `${INSTALL_TITLE}${kit.tag}`;
   const body = prBody({ plan, kit, theirs, entries, report, issues, foreign, setupIssue, target });
   if (body.length > MAX_BODY_CHARACTERS) refuse(`the pull request text is over ${MAX_BODY_CHARACTERS} characters`, 'shorten what Look lists');
   const pin = { target: live.repo.full_name, branch: live.repo.default_branch, head, tag: kit.tag, tagSha: kit.tagSha,

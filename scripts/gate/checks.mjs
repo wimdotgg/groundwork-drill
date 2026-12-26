@@ -1,6 +1,6 @@
 import { gateResult } from './evaluate.mjs';
 import { isList, isNullOr, isSha, isText, isTime, requirePrUrl } from './facts.mjs';
-import { RERUN_STEP, createFailure, quote } from './guidance.mjs';
+import { RERUN_STEP, configStep, createFailure, quote, thenPushed } from './guidance.mjs';
 
 // Probe-dependent (A9): not observed yet whether a check run may survive a base change, so none does.
 const BASE_CHANGE_KEEPS_EVIDENCE = false;
@@ -14,14 +14,28 @@ function unread(name, what, prUrl) {
   return refuse(name, { kind: `${name}-unread`, what: `${what} could not be read`, why: 'Gate never passes on missing evidence.', next: RERUN_STEP }, prUrl);
 }
 
-const isRun = (run) => ['name', 'event', 'status'].every((key) => isText(run?.[key])) && isSha(run.headSha) && isNullOr(run.conclusion, isText);
+const CANCELLED = 'cancelled';
+const RUN_NUMBERS = ['workflowId', 'runNumber', 'runId'];
 
-// Only a run that is not completed may lack a start time: it is still queued, so it counts as the newest.
+const isPositive = (value) => Number.isSafeInteger(value) && value > 0;
+const isRun = (run) => ['name', 'event', 'status'].every((key) => isText(run?.[key])) && isSha(run.headSha)
+  && ['conclusion', 'runConclusion'].every((key) => isNullOr(run[key], isText)) && RUN_NUMBERS.every((key) => isPositive(run[key]));
+
+// Only a run that is not completed may lack a start time: it is still queued, so no base change came after it.
 const startTime = (run) => (isTime(run.startedAt) ? Date.parse(run.startedAt) : Infinity);
 const undated = (run) => run.status === 'completed' && startTime(run) === Infinity;
-const passed = (run) => run.status === 'completed' && run.conclusion === 'success';
+const wasCancelled = (run) => [run.conclusion, run.runConclusion].includes(CANCELLED);
+const passed = (run) => run.status === 'completed' && run.conclusion === 'success' && !wasCancelled(run);
 
 function unpassedCheck(name, run) {
+  if (wasCancelled(run)) {
+    return {
+      kind: 'check-cancelled',
+      what: `The run that counts for required check ${quote(name)} was cancelled`,
+      why: 'Only a completed successful run passes, and an older one does not stand in for it.',
+      next: `Run \`node scripts/agent/token.mjs exec -- gh run rerun ${run.runId}\`.`,
+    };
+  }
   const link = run.url ? quote(run.url) : `the ${quote(name)} run in the Checks tab of this PR`;
   if (run.status !== 'completed') {
     return { kind: 'check-pending', what: `Required check ${quote(name)} is not completed`, why: 'Only a completed successful run passes.', next: `Wait for this run to complete: ${link}` };
@@ -31,8 +45,14 @@ function unpassedCheck(name, run) {
     kind: 'check-failed',
     what: `Required check ${quote(name)} ended ${quote(run.conclusion)}`,
     why: 'Only the conclusion success passes; neutral and skipped do not.',
-    next: `Open ${link}, fix the failing step and push.`,
+    next: thenPushed(`Open ${link}, fix the failing step and push.`),
   };
+}
+
+// GitHub raises the number of a workflow's runs by one each time. Creation times tie: two runs can start in one second.
+function newestOfEachWorkflow(runs) {
+  const newest = new Map(runs.toSorted((a, b) => a.runNumber - b.runNumber).map(({ workflowId, runNumber }) => [workflowId, runNumber]));
+  return runs.filter((run) => run.runNumber === newest.get(run.workflowId));
 }
 
 function checkProblem(name, { runs, headSha, staleUpTo }) {
@@ -42,7 +62,7 @@ function checkProblem(name, { runs, headSha, staleUpTo }) {
       kind: 'check-missing',
       what: `Required check ${quote(name)} has no run on the current head`,
       why: `Only a pull_request run on head ${quote(headSha)} counts; a merge_group or push run does not.`,
-      next: `Make the workflow with the ${quote(name)} job run on pull_request, then push the PR branch.`,
+      next: thenPushed(`Close and reopen the PR so that its checks run. If none starts, make the workflow with the ${quote(name)} job run on \`pull_request\` and push.`),
     };
   }
   if (eligible.some(undated)) {
@@ -57,9 +77,8 @@ function checkProblem(name, { runs, headSha, staleUpTo }) {
       next: 'Close and reopen the PR so the project checks run again on the new base.',
     };
   }
-  const newest = Math.max(...fresh.map(startTime));
-  // Runs that started together cannot be ordered, so each of them has to pass.
-  const unpassed = fresh.find((run) => startTime(run) === newest && !passed(run));
+  // Nothing orders the runs of two workflows, so the newest of each has to pass.
+  const unpassed = newestOfEachWorkflow(fresh).find((run) => !passed(run));
   return unpassed ? unpassedCheck(name, unpassed) : null;
 }
 
@@ -71,7 +90,7 @@ export function evaluateChecks({ headSha, prUrl, runs, config, baseChangedAt }, 
       kind: 'checks-unconfigured',
       what: 'No project check is configured',
       why: 'An empty checks.required list would let any change pass.',
-      next: 'Name the project checks in checks.required of .github/groundwork/config.json through a PR.',
+      next: configStep('names the project checks in `checks.required` of `.github/groundwork/config.json`'),
     }, prUrl);
   }
   // A null base change says the base never changed.

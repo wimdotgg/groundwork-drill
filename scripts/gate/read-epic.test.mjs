@@ -18,11 +18,13 @@ const planFile = ok({ sha: 'blob', encoding: 'base64', content: '' });
 
 const ISSUE = 'GET /repos/o/r/issues/3';
 const PLANS = 'GET /repos/o/r/pulls?head=o:plan/3&per_page=100&state=all';
+const ACTIVITY = 'GET /repos/o/r/activity?per_page=100&ref=refs/heads/plan/3';
 const reviewsOf = (number) => `GET /repos/o/r/pulls/${number}/reviews?per_page=100`;
 const fileAt = (ref) => `GET /repos/o/r/contents/docs%2Fplans%2F3.md?ref=${ref}`;
 const listOf = (number) => `GET /repos/o/r/issues/${number}/sub_issues?per_page=100`;
 const read = (routes = {}, options = {}) => readEpicFacts(createFixtureClient({
-  [ISSUE]: ok(issue(3)), [PLANS]: ok([merged]), [reviewsOf(7)]: ok([approval]), [fileAt(HEAD)]: planFile, [fileAt('epic/3')]: planFile, ...routes,
+  // Pushed over a minute before the approval: any closer counts as arriving after it (approval-view).
+  [ISSUE]: ok(issue(3)), [PLANS]: ok([merged]), [ACTIVITY]: ok([{ activity_type: 'push', after: HEAD, timestamp: '2026-12-01T08:00:00Z' }]), [reviewsOf(7)]: ok([approval]), [fileAt(HEAD)]: planFile, [fileAt('epic/3')]: planFile, ...routes,
 }), repo, { epic: 3, config, openPulls: [], ...options });
 const unreadFacts = ({ unread }) => unread.map(({ fact }) => fact);
 
@@ -30,7 +32,7 @@ test('an Epic is read in full, a fork head never counts, and a listed Epic needs
   const openPulls = [pull(8), pull(9, { head: head('epic/3'), base: { ref: 'main' } }), pull(10, { head: head('plan/3', 'x/r') }),
     pull(11, { head: head('epic/3', null) }), pull(12, { head: head('\u2800', 'x/r') })];
   assert.deepEqual(await read({}, { openPulls }), { epicState: 'open', epicBody: 'Body',
-    epicPlan: { epic: 3, approved: true, openPlanPr: null }, openEpicPrs: [8, 9], unread: [] });
+    epicPlan: { epic: 3, approved: true, openPlanPr: null, sequence: [] }, openEpicPrs: [8, 9], unread: [] });
   assert.equal((await read({ [ISSUE]: ok(issue(3, { state: 'closed', body: null })) })).epicBody, '');
   const listed = await read({ [PLANS]: undefined }, { config: { ...config, legacyEpics: [3] } });
   assert.deepEqual([listed.epicPlan, listed.unread], [null, []]);
@@ -38,9 +40,25 @@ test('an Epic is read in full, a fork head never counts, and a listed Epic needs
 
 test('the plan facts come from the shared plan reader, also when the list of open PRs is unread', async () => {
   const unapproved = await read({ [reviewsOf(7)]: ok([]) });
-  assert.deepEqual([unapproved.epicPlan, unapproved.unread], [{ epic: 3, approved: false, openPlanPr: null }, []]);
+  assert.deepEqual([unapproved.epicPlan, unapproved.unread], [{ epic: 3, approved: false, openPlanPr: null, sequence: [] }, []]);
   const open = await read({ [PLANS]: ok([pull(9)]), [reviewsOf(9)]: ok([]) }, { openPulls: undefined });
-  assert.deepEqual([open.epicPlan, unreadFacts(open)], [{ epic: 3, approved: false, openPlanPr: 9 }, ['openEpicPrs']]);
+  assert.deepEqual([open.epicPlan, unreadFacts(open)], [{ epic: 3, approved: false, openPlanPr: 9, sequence: [] }, ['openEpicPrs']]);
+});
+
+test('#571 AC1: only epic/3 into main and plan/3 into epic/3 count as the open PR of the Epic', async () => {
+  const [landing, plan] = [pull(8, { head: head('epic/3'), base: { ref: 'main' } }), pull(9)];
+  const openOf = async (...openPulls) => (await read({}, { openPulls })).openEpicPrs;
+  assert.deepEqual(await openOf(landing, plan), [8, 9]);
+  for (const base of ['unrelated', 'epic/3', 'epic/4']) assert.deepEqual(await openOf({ ...landing, base: { ref: base } }), [], base);
+  for (const base of ['main', 'epic/4']) assert.deepEqual(await openOf({ ...plan, base: { ref: base } }), [], base);
+  for (const base of [undefined, null, {}, { ref: '' }]) {
+    assert.deepEqual(unreadFacts(await read({}, { openPulls: [landing, { ...plan, base }] })), ['openEpicPrs']);
+  }
+});
+
+test('#571 AC2: the task numbers of the approved plan are read', async () => {
+  const file = ok({ sha: 'blob', encoding: 'base64', content: Buffer.from('- #5 a\n- #6 b\n').toString('base64') });
+  assert.deepEqual((await read({ [fileAt(HEAD)]: file, [fileAt('epic/3')]: file })).epicPlan.sequence, [5, 6]);
 });
 
 test('one failed read leaves its own facts null and names them, and the rest is still read', async () => {

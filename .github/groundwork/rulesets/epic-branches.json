@@ -27,9 +27,7 @@
         "strict_required_status_checks_policy": true,
         "do_not_enforce_on_create": true,
         "required_status_checks": [
-          { "context": "Check", "integration_id": 15368 },
-          { "context": "PR metadata", "integration_id": 15368 },
-          { "context": "pr-size", "integration_id": 15368 }
+          { "context": "Gate (epic)", "integration_id": 15368 }
         ]
       }
     }

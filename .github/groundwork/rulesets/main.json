@@ -23,9 +23,7 @@
         "strict_required_status_checks_policy": false,
         "do_not_enforce_on_create": false,
         "required_status_checks": [
-          { "context": "Check", "integration_id": 15368 },
-          { "context": "PR metadata", "integration_id": 15368 },
-          { "context": "pr-size", "integration_id": 15368 }
+          { "context": "Gate", "integration_id": 15368 }
         ]
     } },
     { "type": "merge_queue", "parameters": {

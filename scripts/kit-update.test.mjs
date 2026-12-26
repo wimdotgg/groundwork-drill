@@ -9,7 +9,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { createFixtureClient } from './lib/github.mjs';
-import { GROUNDWORK_ONLY_KEYS, repoRoot, withoutGroundworkOnlyKeys } from './lib/config.mjs';
+import { GROUNDWORK_ONLY_KEYS, loadConfig, repoRoot, withoutGroundworkOnlyKeys } from './lib/config.mjs';
 import { KIT_PATHS, UNMODIFIED_ONLY_PATHS, auditPlan, commitPlan, isKitPath, main, mergeConfig, rewritePins, run } from './kit-update.mjs';
 
 const execFileAsync = promisify(execFile);
@@ -142,8 +142,8 @@ const NEW_TREE = {
   'CLAUDE.md': 'claude new\n',
   '.claude/settings.json': 'settings new\n',
   '.github/groundwork/config.json': configWith((config) => {
-    config.limits.reviewRounds += 10;
-    config.limits.ciReruns += 1;
+    config.limits.stateLines += 10;
+    config.limits.journalLines += 1;
     config.limits.newLimit = 7;
   }),
 };
@@ -158,7 +158,7 @@ const PROJECT_FILES = {
   'CLAUDE.md': 'claude edited by the project\n',
   '.claude/settings.json': 'settings old\n',
   '.github/groundwork/config.json': configWith((config) => {
-    config.limits.reviewRounds += 2;
+    config.limits.stateLines += 2;
   }),
 };
 
@@ -189,14 +189,36 @@ test('AC1 run updates kit files, keeps project files and merges config.json by k
     assert.equal(await readProject(project, 'AGENTS.md'), 'agents new\n');
     assert.equal(await readProject(project, 'CLAUDE.md'), 'claude edited by the project\n');
     assert.equal(await readProject(project, '.github/groundwork/kit-version.txt'), `${NEW_TAG}\n`);
-    assert.equal(config.limits.reviewRounds, realConfig.limits.reviewRounds + 2);
-    assert.equal(config.limits.ciReruns, realConfig.limits.ciReruns + 1);
+    assert.equal(config.limits.stateLines, realConfig.limits.stateLines + 2);
+    assert.equal(config.limits.journalLines, realConfig.limits.journalLines + 1);
     assert.equal(config.limits.newLimit, 7);
     assert.deepEqual(project.published, [
       ['git', 'commit', '-m', `chore(kit): update to ${NEW_TAG}`],
       ['git', 'push', 'origin', 'issue/5'],
     ]);
     assert.equal(await project.git(['diff', '--name-only']), '', 'every change is staged');
+  });
+});
+
+const LEGACY_LIMITS = { activeWorkers: 4, reviewRounds: 3, sameFailureAttempts: 3, ciReruns: 1 };
+const legacyConfigText = (changed) => configWith((config) => Object.assign(config.limits, LEGACY_LIMITS, changed));
+const retiredConfigText = configWith((config) => {
+  for (const key of Object.keys(LEGACY_LIMITS)) delete config.limits[key];
+});
+
+test('#423 AC2: an update drops untouched legacy limits and keeps a changed one, which still loads', async () => {
+  const files = { '.github/groundwork/config.json': legacyConfigText({ reviewRounds: 5 }) };
+  const client = releasesClient(
+    { '.github/groundwork/config.json': legacyConfigText({}) },
+    { '.github/groundwork/config.json': retiredConfigText },
+  );
+  await withProject(files, {}, async (project) => {
+    await execute(project, client);
+    const { limits } = JSON.parse(await readProject(project, '.github/groundwork/config.json'));
+    const legacy = Object.entries(limits).filter(([key]) => Object.hasOwn(LEGACY_LIMITS, key));
+    assert.deepEqual(legacy, [['reviewRounds', 5]]);
+    const loaded = await loadConfig({ root: project.root });
+    assert.deepEqual(Object.keys(loaded.limits).filter((key) => Object.hasOwn(LEGACY_LIMITS, key)), []);
   });
 });
 

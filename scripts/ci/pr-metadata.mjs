@@ -95,10 +95,10 @@ const TRAILER_UPDATE_TYPE = /^version-update:semver-(major|minor|patch)$/;
 const EVIDENCE_HEADER = /^evidence/i;
 const HTML_ENTITY = /&#?\w+;/g;
 const HIDDEN_CHARACTERS = /[​-‍⁠﻿]/g;
-const MEANINGFUL_CHARACTER = /[\p{L}\p{N}]/u;
+export const MEANINGFUL_CHARACTER = /[\p{L}\p{N}]/u;
 // Cells that look filled but carry no evidence; compared case-insensitively after trimming punctuation.
 const FILLER_EVIDENCE = ['tbd', 'todo', 'n/a', 'none', 'pending'];
-const PLACEHOLDER_TOKEN = /<[^<>\n]+>/g;
+export const PLACEHOLDER_TOKEN = /<[^<>\n]+>/g;
 const STATE_SECTION = 'State';
 const STATE_FIELD_LINE = /^[\s>*_~`+-]*([A-Za-z][A-Za-z ]*?)[\s*_~`]*:[\s*_~`]*(.*)$/;
 const RELEASE_TYPE_RANK = { feat: 2, fix: 1 };
@@ -596,7 +596,7 @@ export const LEGACY_POLICY = {
   epicBaseErrors(facts) {
     const { issue, expectedBase, pr } = facts;
     if (!expectedBase || pr.baseRef === expectedBase) return [];
-    return [`Issue #${issue.number} belongs to an Epic; base must be ${inlineCode(expectedBase)}, not ${inlineCode(pr.baseRef)}. Retarget with gh pr edit ${pr.number} --base ${expectedBase}`];
+    return [`Issue #${issue.number} belongs to an Epic; base must be ${inlineCode(expectedBase)}, not ${inlineCode(pr.baseRef)}`];
   },
   openEpicPrErrors() {
     return [];
@@ -626,10 +626,7 @@ function taskBaseErrors(facts, config, policy) {
   if (!issue) return [];
   if (issue.ancestors.length === 0) {
     if (pr.baseRef === 'main') return [];
-    if (pr.baseRef?.startsWith('epic/')) {
-      return [`Issue #${issue.number} has no Epic ancestor; retarget from ${inlineCode(pr.baseRef)} with gh pr edit ${pr.number} --base main`];
-    }
-    return [`Issue #${issue.number} has no Epic ancestor; the PR base must be main; retarget with gh pr edit ${pr.number} --base main`];
+    return [`Issue #${issue.number} has no Epic ancestor; the PR base must be main, not ${inlineCode(pr.baseRef)}`];
   }
   return policy.epicBaseErrors(facts, config);
 }
@@ -719,7 +716,7 @@ function evidenceErrors(facts, evidence) {
 
 // `Key: value` lines of a State section, keyed by lower-cased name. List markers and emphasis around the key are
 // ignored, and a line without a key continues the previous field. Repeated keys are joined so a second copy cannot hide the first.
-function stateFields(sectionContent) {
+export function stateFields(sectionContent) {
   const fields = new Map();
   let current = null;
   for (const line of sectionContent.split('\n')) {
@@ -851,7 +848,7 @@ function pairErrors(facts, config, policy) {
   const { pair, pr } = facts;
   const epic = pair.issue;
   const expectedBase = pair.kind === 'landing' ? 'main' : `epic/${pair.epic}`, errors = [...headRepoErrors(facts), ...titleErrors(pr.title, null)];
-  if (pr.baseRef !== expectedBase) errors.push(`Pair base must be ${inlineCode(expectedBase)}; retarget with gh pr edit ${pr.number} --base ${expectedBase}`);
+  if (pr.baseRef !== expectedBase) errors.push(`Pair base must be ${inlineCode(expectedBase)}, not ${inlineCode(pr.baseRef)}`);
   if (findClosingRefs(pr.body).length > 0) errors.push('Pair body contains a closing keyword; remove it and use `Epic: #E` where required');
   if (!epic) return [...errors, `Epic #${pair.epic} was not found; create it or fix the head branch`];
   if (epic.state !== 'open') errors.push(`Epic #${epic.number} is not open; reopen it before merging this pair`);
@@ -907,7 +904,7 @@ function pairDetails(facts) {
 export function evaluateWithPolicy(input, config, policy) {
   if (!policy) throw new TypeError('evaluateWithPolicy requires a policy');
   if (input.eventName === MERGE_GROUP_EVENT) return result('skip');
-  if (!input.pr) return result('fail', { errors: ['The event carries no pull request'] });
+  if (!input.pr) return result('fail', { errors: ['The event carries no PR'] });
   const validLabels = input.pr.validLabels.filter((label) => policy.honoursNoIssue || normalizeLabel(label) !== NO_ISSUE_LABEL);
   const facts = { ...input, pr: { ...input.pr, validLabels } };
   const classification = isDependabotAuthor(facts.pr.author, config)

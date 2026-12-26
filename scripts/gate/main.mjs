@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { loadConfig, repoRoot } from '../lib/config.mjs';
 import { apiPath, createClient as createClientDefault, repoFromEnv } from '../lib/github.mjs';
 import { isNullOr, isSha, isText } from './facts.mjs';
-import { RERUN_STEP, createFailure, quote, renderAnnotation, renderFailure } from './guidance.mjs';
+import { RERUN_STEP, createFailure, quote, renderAnnotation, renderFailure, thenRerun } from './guidance.mjs';
 import { UNREAD_WHY, judgePull, pullUrl } from './judge.mjs';
 import { mergeGroupPull, pullsAtHead, readOpenPulls } from './read-pr.mjs';
 
@@ -22,8 +22,8 @@ const RUN_ID = /^\d+$/;
 export function parseMode(value) {
   if ((value ?? '') === '') return 'off';
   if (MODES.includes(value)) return value;
-  const refusal = { what: `GATE_MODE holds the unknown value ${quote(value)}`, why: 'Gate runs only in a known mode.',
-    next: `the owner sets the repository variable GATE_MODE to ${MODES.join(' or ')}, or deletes it to turn Gate off.` };
+  const refusal = { what: `\`GATE_MODE\` holds the unknown value ${quote(value)}`, why: 'Gate runs only in a known mode.',
+    next: thenRerun(`Ask the owner to set the repository variable \`GATE_MODE\` to ${MODES.map(quote).join(' or ')}, or to delete it to turn Gate off.`) };
   throw Object.assign(new Error(`WHAT: ${refusal.what}. WHY: ${refusal.why} NEXT: ${refusal.next}`), { refusal });
 }
 
@@ -54,7 +54,8 @@ async function readLivePull({ client, repo }, number) {
 async function findInGroup(context, { headBranch }) {
   const group = mergeGroupPull(headBranch);
   if (!group) {
-    return refused(context, { kind: 'merge-group-name', what: `The merge queue branch ${quote(headBranch)} names no PR` });
+    return refused(context, { kind: 'merge-group-name', what: `The merge queue branch ${quote(headBranch)} names no PR`,
+      next: 'Enqueue the PR again. If that ends the same way, report this Gate fault in an issue.' });
   }
   const live = await readLivePull(context, group.number);
   return live.state === 'open' ? { live, queuedBase: group.base } : { none: `PR #${group.number} is not open` };
@@ -69,7 +70,7 @@ async function findAtHead(context, { headSha }) {
     return refused(context, { kind: 'pull-several', commentOn: numbers,
       what: `Several open PRs have this head: ${numbers.map((number) => `#${number}`).join(', ')}`,
       why: 'A check belongs to a commit, so one result cannot serve several PRs.',
-      next: 'Close all but one of these PRs, or push a different commit to each.' });
+      next: 'Close all but one of these PRs, then close and reopen the one that stays, so that its checks run again.' });
   }
   const live = await readLivePull(context, matches[0].number);
   if (live.state !== 'open' || live.head.sha !== headSha) return { none: `PR #${live.number} is closed or its head has moved` };
@@ -111,7 +112,9 @@ export async function judge({ payload, mode, env, client, config, root }, evalua
   const context = { client, repo, repoUrl, config, root, env, mode, headSha: signal.headSha };
   const subject = await findSubject(context, signal);
   if (subject.none) return { none: subject.none };
-  return { verdict: makeVerdict(context, subject.refusal ?? await judgeSubject(context, subject, rules)) };
+  const judgement = subject.refusal ?? await judgeSubject(context, subject, rules);
+  if (judgement.none) return { none: judgement.none };
+  return { verdict: makeVerdict(context, judgement) };
 }
 
 // Reasons, warnings and refusals can carry GitHub text, so workflow commands are off while they print.

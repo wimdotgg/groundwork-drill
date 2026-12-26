@@ -22,7 +22,7 @@ const OVERVIEW_QUERY = `query($owner: String!, $repo: String!, $pullCursor: Stri
       nodes { name target { ... on Commit { message committedDate } } } }
   }
 }`;
-const ISSUE_FIELDS = `comments(last: 100) { nodes { author { login __typename } createdAt body } }
+const ISSUE_FIELDS = `comments(last: 100) { nodes { author { login __typename } createdAt lastEditedAt body } }
   timelineItems(itemTypes: [LABELED_EVENT, UNLABELED_EVENT], last: 100) { nodes { __typename
     ... on LabeledEvent { createdAt label { name } } ... on UnlabeledEvent { createdAt label { name } } } }`;
 const PULL_FIELDS = `mergeable commits(last: 1) { nodes { commit { statusCheckRollup { contexts(first: 100) { pageInfo { hasNextPage }

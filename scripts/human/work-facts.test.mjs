@@ -42,6 +42,8 @@ test('#403: one query reads the details, and nothing is sent when nothing needs 
   const details = await readDetails({ client, repoRef }, { questions: [{ number: 10 }], branches: [{ number: 12 }], candidates });
   assert.deepEqual(Object.keys(details), ['i10', 'i12', 'h12', 'p13', 'b13']);
   assert.equal(queries.length, 1);
+  // #572 AC6: the edit time of each comment.
+  assert.match(queries[0], /comments\(last: 100\) \{ nodes \{ [^{}]*\{[^}]*\} createdAt lastEditedAt body \} \}/);
   assert.ok(queries[0].includes('b13: ref(qualifiedName: "refs/heads/a\\"b") { compare(headRef: "issue/13") { behindBy } }'));
 });
 

@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -20,6 +21,8 @@ const CONFIG = {
   apps: { admin: 'wimdotgg-admin', release: 'wimdotgg-release' },
   deploy: 'scripts',
 };
+// Projects run these tests on their own settings, and only the control repo has scripts/groundwork/.
+const isControlRepo = existsSync(path.join(REAL_ROOT, 'scripts', 'groundwork'));
 const SIGNALS = { kitInstalled: true, codeScanningConfigured: true, pass2Ran: true };
 const BEFORE_PASS_2 = { kitInstalled: true, codeScanningConfigured: false, pass2Ran: false };
 
@@ -1061,13 +1064,29 @@ test('#421 AC3 the real settings load with and without teamAccess matches the ra
   };
   assert.deepEqual(await loadDesiredState({ root: REAL_ROOT }), raw);
   const { teamAccess: _teamAccess, ...withoutTeamAccess } = settings;
-  const files = {
-    'settings.json': withoutTeamAccess,
-    'labels.json': labels,
-    ...Object.fromEntries(raw.rulesets.map((ruleset) => [`rulesets/${ruleset.name}.json`, ruleset])),
-  };
-  const migrated = await withTempRoot(files, (root) => loadDesiredState({ root }));
-  assert.deepEqual(migrated, { ...raw, settings: withoutTeamAccess });
+  for (const shape of [withoutTeamAccess, { ...settings, teamAccess: [] }]) {
+    const files = {
+      'settings.json': shape,
+      'labels.json': labels,
+      ...Object.fromEntries(raw.rulesets.map((ruleset) => [`rulesets/${ruleset.name}.json`, ruleset])),
+    };
+    const loaded = await withTempRoot(files, (root) => loadDesiredState({ root }));
+    assert.deepEqual(loaded, { ...raw, settings: shape });
+  }
+});
+
+test('#423 AC3: the control repo settings have no teamAccess key', async () => {
+  if (!isControlRepo) return;
+  const settings = JSON.parse(await readFile(path.join(REAL_ROOT, '.github', 'groundwork', 'settings.json'), 'utf8'));
+  assert.equal(Object.hasOwn(settings, 'teamAccess'), false);
+});
+
+test('#423 AC3: a non-empty legacy teamAccess loads unchanged', async () => {
+  const teamAccess = [{ team: 'agents', permission: 'push' }];
+  const files = validFiles();
+  files['settings.json'].teamAccess = teamAccess;
+  const loaded = await withTempRoot(files, (root) => loadDesiredState({ root }));
+  assert.deepEqual(loaded.settings.teamAccess, teamAccess);
 });
 
 const compareDesired = (desired, live = liveState()) => compareStates(desired, live, { repoKind: 'control', config: CONFIG, signals: SIGNALS });

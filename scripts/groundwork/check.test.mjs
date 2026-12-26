@@ -5,6 +5,7 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { checkNames } from '../gate/post.mjs';
 import { createFixtureClient } from '../lib/github.mjs';
 import {
   PROTECTED_LABELS_EVENT_POLICY as EVENT_POLICY, compareStates, loadDesiredState,
@@ -14,6 +15,7 @@ import { OP, PERMISSIONS, TOKEN_SCOPE, run, runCheck, validateArgs } from './che
 const OWNER = 'wimdotgg';
 const REPO = 'groundwork';
 const R = `/repos/${OWNER}/${REPO}`;
+const GITHUB_ACTIONS_APP_ID = 15368;
 const REAL_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const CONFIG = {
   controlRepo: 'groundwork',
@@ -140,14 +142,30 @@ test('#366 AC1-AC3: the real branch rulesets declare their contracts', async () 
   const required = epic.rules.find((rule) => rule.type === 'required_status_checks').parameters;
   assert.equal(required.strict_required_status_checks_policy, true);
   assert.equal(required.do_not_enforce_on_create, true);
-  assert.deepEqual(required.required_status_checks, [
-    { context: 'Check', integration_id: 15368 },
-    { context: 'PR metadata', integration_id: 15368 },
-    { context: 'pr-size', integration_id: 15368 },
-  ]);
+  assert.deepEqual(required.required_status_checks.map(({ context }) => context), ['Gate (epic)']);
   const main = state.rulesets.find((ruleset) => ruleset.name === 'main');
   assert.deepEqual(main.rules.find((rule) => rule.type === 'pull_request').parameters.allowed_merge_methods, ['squash']);
   assert.ok(main.rules.some((rule) => rule.type === 'required_linear_history'));
+});
+
+test('#395 AC3-AC4: each branch class requires only the check that Gate posts for it, from one App, and main keeps its other rules', async () => {
+  const { rulesets } = await loadDesiredState({ root: REAL_ROOT });
+  const rulesOf = (name) => rulesets.find((ruleset) => ruleset.name === name).rules;
+  const parametersOf = (name, type) => rulesOf(name).find((rule) => rule.type === type).parameters;
+  const { required_status_checks: [{ integration_id: keeper }], ...policy } = parametersOf('main', 'required_status_checks');
+  // The drill has no keeper App: its stand-in posts as GitHub Actions.
+  assert.equal(keeper, GITHUB_ACTIONS_APP_ID);
+  for (const [name, baseRef] of [['main', 'main'], ['epic-branches', 'epic/1']]) {
+    const posted = checkNames({ mode: 'active', pull: { baseRef } }).map((context) => ({ context, integration_id: keeper }));
+    assert.deepEqual([posted.length, parametersOf(name, 'required_status_checks').required_status_checks], [1, posted]);
+  }
+  assert.deepEqual(policy, { strict_required_status_checks_policy: false, do_not_enforce_on_create: false });
+  assert.deepEqual(rulesOf('main').map((rule) => rule.type),
+    ['deletion', 'non_fast_forward', 'required_linear_history', 'pull_request', 'required_status_checks', 'merge_queue', 'code_scanning']);
+  const review = { required_approving_review_count: 0, dismiss_stale_reviews_on_push: true, require_last_push_approval: false,
+    required_review_thread_resolution: true, require_extra_approval_for_unattributed_changes: true };
+  assert.deepEqual(parametersOf('main', 'pull_request'), { ...review, require_code_owner_review: true, allowed_merge_methods: ['squash'] });
+  assert.deepEqual(parametersOf('epic-branches', 'pull_request'), { ...review, require_code_owner_review: false, allowed_merge_methods: ['squash', 'merge'] });
 });
 
 function yamlBlock(text, name) {

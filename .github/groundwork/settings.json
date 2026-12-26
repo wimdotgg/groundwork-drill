@@ -22,7 +22,6 @@
   "controlRepository": {
     "is_template": true
   },
-  "teamAccess": [],
   "security": {
     "private_vulnerability_reporting": true,
     "vulnerability_alerts": true,

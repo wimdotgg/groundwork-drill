@@ -327,3 +327,84 @@ Gate implementation starts after this entry ([#382](https://github.com/wimdotgg/
 - **legacyEpics:** `[334]`, the complete list of open accepted Epics, read on 2026-12-26.
 
 **Owner steps:** none on #382; the landing review is [#426](https://github.com/wimdotgg/groundwork/issues/426).
+
+## 2026-12-26T14:29:35Z: stage 4A closing
+
+Gate is built on `epic/334` and off. This entry belongs to S4A-C [#390](https://github.com/wimdotgg/groundwork/issues/390), PR [#597](https://github.com/wimdotgg/groundwork/pull/597). [#340](https://github.com/wimdotgg/groundwork/issues/340) closes after it merges. The entry conditions are in the stage 4A build entry above.
+
+### Tasks
+
+Tests are named in the Evidence table of each PR.
+
+| Issue | PR | Squash | Check on the final head |
+|---|---|---|---|
+| [#480](https://github.com/wimdotgg/groundwork/issues/480) | [#482](https://github.com/wimdotgg/groundwork/pull/482) | `badcc582` | [Check](https://github.com/wimdotgg/groundwork/actions/runs/51840323770/job/160269554869) |
+| [#382](https://github.com/wimdotgg/groundwork/issues/382) | [#512](https://github.com/wimdotgg/groundwork/pull/512) | `edfb7dbf` | [Check](https://github.com/wimdotgg/groundwork/actions/runs/51871435629/job/160369542325) |
+| [#383](https://github.com/wimdotgg/groundwork/issues/383) | [#515](https://github.com/wimdotgg/groundwork/pull/515) | `17387272` | [Check](https://github.com/wimdotgg/groundwork/actions/runs/51873024943/job/160374689017) |
+| [#385](https://github.com/wimdotgg/groundwork/issues/385) | [#519](https://github.com/wimdotgg/groundwork/pull/519) | `06d84f21` | [Check](https://github.com/wimdotgg/groundwork/actions/runs/51875138734/job/160381512037) |
+| [#499](https://github.com/wimdotgg/groundwork/issues/499) | [#520](https://github.com/wimdotgg/groundwork/pull/520) | `02cd6197` | [Check](https://github.com/wimdotgg/groundwork/actions/runs/51875888686/job/160383794158) |
+| [#384](https://github.com/wimdotgg/groundwork/issues/384) | [#525](https://github.com/wimdotgg/groundwork/pull/525) | `f3c40421` | [Check](https://github.com/wimdotgg/groundwork/actions/runs/51876860916/job/160386987346) |
+| [#485](https://github.com/wimdotgg/groundwork/issues/485) | [#523](https://github.com/wimdotgg/groundwork/pull/523) | `9425ee5c` | [Check](https://github.com/wimdotgg/groundwork/actions/runs/51877627559/job/160389452431) |
+| [#484](https://github.com/wimdotgg/groundwork/issues/484) | [#527](https://github.com/wimdotgg/groundwork/pull/527) | `f8ae09c3` | [Check](https://github.com/wimdotgg/groundwork/actions/runs/51879963856/job/160397048570) |
+| [#510](https://github.com/wimdotgg/groundwork/issues/510) | [#526](https://github.com/wimdotgg/groundwork/pull/526) | `1daeefd5` | [Check](https://github.com/wimdotgg/groundwork/actions/runs/51880423850/job/160398438980) |
+| [#500](https://github.com/wimdotgg/groundwork/issues/500) | [#528](https://github.com/wimdotgg/groundwork/pull/528) | `0b92998b` | [Check](https://github.com/wimdotgg/groundwork/actions/runs/51880893749/job/160399897275) |
+| [#481](https://github.com/wimdotgg/groundwork/issues/481) | [#530](https://github.com/wimdotgg/groundwork/pull/530) | `930cb4f5` | [Check](https://github.com/wimdotgg/groundwork/actions/runs/51881341923/job/160401468718) |
+| [#387](https://github.com/wimdotgg/groundwork/issues/387) | [#535](https://github.com/wimdotgg/groundwork/pull/535) | `82633149` | [Check](https://github.com/wimdotgg/groundwork/actions/runs/51883902771/job/160409680743) |
+| [#506](https://github.com/wimdotgg/groundwork/issues/506) | [#536](https://github.com/wimdotgg/groundwork/pull/536) | `e035bc01` | [Check](https://github.com/wimdotgg/groundwork/actions/runs/51885089497/job/160413669337) |
+| [#496](https://github.com/wimdotgg/groundwork/issues/496) | [#544](https://github.com/wimdotgg/groundwork/pull/544) | `5c35d5a2` | [Check](https://github.com/wimdotgg/groundwork/actions/runs/51888890843/job/160425605995) |
+| [#507](https://github.com/wimdotgg/groundwork/issues/507) | [#548](https://github.com/wimdotgg/groundwork/pull/548) | `467e39d0` | [Check](https://github.com/wimdotgg/groundwork/actions/runs/51890513136/job/160430881654) |
+| [#508](https://github.com/wimdotgg/groundwork/issues/508) | [#554](https://github.com/wimdotgg/groundwork/pull/554) | `69dd9ba5` | [Check](https://github.com/wimdotgg/groundwork/actions/runs/51909961852/job/160492990917) |
+| [#513](https://github.com/wimdotgg/groundwork/issues/513) | [#556](https://github.com/wimdotgg/groundwork/pull/556) | `54f25492` | [Check](https://github.com/wimdotgg/groundwork/actions/runs/51912254137/job/160500165604) |
+| [#509](https://github.com/wimdotgg/groundwork/issues/509) | [#560](https://github.com/wimdotgg/groundwork/pull/560) | `a1331032` | [Check](https://github.com/wimdotgg/groundwork/actions/runs/51913789906/job/160505114532) |
+| [#380](https://github.com/wimdotgg/groundwork/issues/380) | [#479](https://github.com/wimdotgg/groundwork/pull/479) | `1f3b1e30` | [Check](https://github.com/wimdotgg/groundwork/actions/runs/51922175351/job/160532061434) |
+| [#381](https://github.com/wimdotgg/groundwork/issues/381) | [#579](https://github.com/wimdotgg/groundwork/pull/579) | `30daca60` | [Check](https://github.com/wimdotgg/groundwork/actions/runs/51923373404/job/160535849110) |
+| [#569](https://github.com/wimdotgg/groundwork/issues/569) | [#582](https://github.com/wimdotgg/groundwork/pull/582) | `ff438840` | [Check](https://github.com/wimdotgg/groundwork/actions/runs/51925798433/job/160543643249) |
+| [#388](https://github.com/wimdotgg/groundwork/issues/388) | [#584](https://github.com/wimdotgg/groundwork/pull/584) | `8bd8c25d` | [Check](https://github.com/wimdotgg/groundwork/actions/runs/51942830957/job/160597241031) |
+| [#570](https://github.com/wimdotgg/groundwork/issues/570) | [#586](https://github.com/wimdotgg/groundwork/pull/586) | `a4f59a41` | [Check](https://github.com/wimdotgg/groundwork/actions/runs/51948454782/job/160614888386) |
+| [#591](https://github.com/wimdotgg/groundwork/issues/591) | [#593](https://github.com/wimdotgg/groundwork/pull/593) | `dde27209` | [Check](https://github.com/wimdotgg/groundwork/actions/runs/51952329332/job/160626956762) |
+| [#571](https://github.com/wimdotgg/groundwork/issues/571) | [#592](https://github.com/wimdotgg/groundwork/pull/592) | `c52a1432` | [Check](https://github.com/wimdotgg/groundwork/actions/runs/51954396599/job/160633520459) |
+| [#572](https://github.com/wimdotgg/groundwork/issues/572) | [#596](https://github.com/wimdotgg/groundwork/pull/596) | `783d0c7d` | [Check](https://github.com/wimdotgg/groundwork/actions/runs/51960602041/job/160652963773) |
+
+[#386](https://github.com/wimdotgg/groundwork/issues/386) was closed as not planned. **Final run** on `c52a1432`: 3144 of 3144 tests in 86 files passed, none skipped. On the same tree, `actionlint` ([job](https://github.com/wimdotgg/groundwork/actions/runs/51954396599/job/160633337344)) and `zizmor` ([job](https://github.com/wimdotgg/groundwork/actions/runs/51954396599/job/160633337257)) passed over every workflow, the Gate ones included; one `zizmor` rule is ignored inline in `gate.yml`, for its trigger.
+
+### Probes against the merged rules (AC7)
+
+| Probe | Outcome | Rule on `epic/334` |
+|---|---|---|
+| A6 | Passed at the first try, fallback not used: [record](probes/stage-4-apps.md) | `gate-signal.yml` lists `pull_request` with seven activity types, `pull_request_review` and `merge_group`, and grants no permission; `gate.yml` judges on `workflow_run` from the default branch. A PR opened before the signal reached `main` can lack a judgement until it is updated: known limit of [#584](https://github.com/wimdotgg/groundwork/pull/584), sweep [#393](https://github.com/wimdotgg/groundwork/issues/393) |
+| A12 | Rests on the live release App: [record](probes/stage-4-apps.md) | Only the job `post` names the environment `main` and the keeper key. Whether the keeper App may write `Gate`, and whether a rule can be bound to it, go to [#401](https://github.com/wimdotgg/groundwork/issues/401); personal accounts to [#419](https://github.com/wimdotgg/groundwork/issues/419) |
+| A17 | By GitHub's documentation every writer can read repository secrets: [record](probes/stage-4-apps.md) | No Gate job reads a repository secret; the key stands in the environment |
+| A7 | An approval survives a clean update and GitHub moves its `commit_id`; a hidden edit dismisses it (seen once): [record](probes/stage-4-approvals.md) | [#569](https://github.com/wimdotgg/groundwork/issues/569) replaced the constant in `approvals.mjs`: the commits the owner can have had in view come from the branch activity, and Gate recomputes each clean update. `review.mjs` keeps a review after a recomputed clean update. [#571](https://github.com/wimdotgg/groundwork/issues/571) applies the same rule to plan approvals |
+| A9 | A base change to `main` dismisses the approval; old checks, `Gate` included, stay on the head: [record](probes/stage-4-approvals.md) | `BASE_CHANGE_KEEPS_EVIDENCE = false` in `approvals.mjs`, `checks.mjs` and `review.mjs`: agrees |
+
+A19, the ruleset import, moved to [#396](https://github.com/wimdotgg/groundwork/issues/396). Gate never trusts the `commit_id` of an approval alone: the branch activity decides which commits the owner can have had in view.
+
+### Leftovers of #480 (AC6)
+
+- A footer without an exact `---` line above it counts as none in the agent scripts, so its session can hold a second task and clear its own review. Accepted: Gate refuses that footer as unreadable.
+- A lone carriage return in a State field can damage the footer. Repair in [#575](https://github.com/wimdotgg/groundwork/issues/575).
+- `resolve-thread` compares repository names case-sensitively. Accepted: it refuses, it never passes wrongly.
+
+### Review of the stage as one piece
+
+Done at `a1331032` with attacks on each rule, a comparison with the agent scripts, and the merged command on real PRs. Its findings became [#569](https://github.com/wimdotgg/groundwork/issues/569), [#570](https://github.com/wimdotgg/groundwork/issues/570), [#571](https://github.com/wimdotgg/groundwork/issues/571), [#572](https://github.com/wimdotgg/groundwork/issues/572) and [#575](https://github.com/wimdotgg/groundwork/issues/575). [#591](https://github.com/wimdotgg/groundwork/issues/591) cleared the CodeQL alerts. The changes merged since that commit ([#569](https://github.com/wimdotgg/groundwork/issues/569), [#388](https://github.com/wimdotgg/groundwork/issues/388), [#570](https://github.com/wimdotgg/groundwork/issues/570), [#571](https://github.com/wimdotgg/groundwork/issues/571), [#591](https://github.com/wimdotgg/groundwork/issues/591)) were read once more as one diff, which showed nothing that passes wrongly and two wrong refusals. A failed read of the branch activity refuses a PR whose approval no rule needs ([#588](https://github.com/wimdotgg/groundwork/issues/588)), and `review-queue` does not list a Dependabot PR after a clean update that Gate accepts ([#405](https://github.com/wimdotgg/groundwork/issues/405)).
+
+[#572](https://github.com/wimdotgg/groundwork/issues/572) (wrong refusals, a NUL byte that hides a line) merged while this entry was in review. That one diff and the final run do not cover it; its own review and `Check` do.
+
+**Repairs of this stage that come after this entry:** [#588](https://github.com/wimdotgg/groundwork/issues/588) (an approval lost by a clean sync of an Epic, the failed activity read), [#575](https://github.com/wimdotgg/groundwork/issues/575) (next steps, State values) and [#405](https://github.com/wimdotgg/groundwork/issues/405) (`review-queue`). Gate is off, so none of them can block or pass a merge today.
+
+**First live run:** the shadow sweep of [#587](https://github.com/wimdotgg/groundwork/pull/587) in the drill on 2026-12-26, [run 51953767490](https://github.com/wimdotgg/groundwork-drill/actions/runs/51953767490): one PR judged, `Gate: fail`, and the refusals posted as one comment on the PR. **Open:** that PR is Dependabot's, and Gate judged it as an ordinary one (it asked for `Closes #N`). Why is being looked into; whether it is a defect is not settled.
+
+**Known limits,** accepted by the coordinating session under the owner's delegation: the full list with the reason for each is in [#597](https://github.com/wimdotgg/groundwork/pull/597). **Not covered:** merge groups, forks and the keeper App posting live; a real landing, plan or sync PR; submodules in merges. The drill of [#392](https://github.com/wimdotgg/groundwork/issues/392) and [#389](https://github.com/wimdotgg/groundwork/issues/389) take the live part.
+
+### Seven invariant answers
+
+1. **Traceability:** yes. The table maps each task to its PR and squash on `epic/334`.
+2. **Current checks:** yes for the final head of each PR: the linked `Check` runs succeeded. Older runs on some of those heads were cancelled or failed: `PR metadata` while the body was not finished, and runs replaced by a newer one. `protected-labels` ends in `startup_failure` on every head until [#389](https://github.com/wimdotgg/groundwork/issues/389); it is not required. Whether each head was up to date with its base at merge was not re-checked.
+3. **Actionable blocks:** yes with exceptions. Each Gate refusal carries WHAT, WHY and NEXT ([#383](https://github.com/wimdotgg/groundwork/issues/383)); the review found next steps that lead nowhere, for [#575](https://github.com/wimdotgg/groundwork/issues/575), and wrong refusals, repaired by [#572](https://github.com/wimdotgg/groundwork/issues/572) or left for [#588](https://github.com/wimdotgg/groundwork/issues/588).
+4. **One merge authority:** yes. `Check`, `PR metadata` and `pr-size` decide. `gate.yml`, `gate-signal.yml` and the two sweep workflows are absent from `main`. `workflow_run` and a schedule start a workflow only from the default branch, so Gate judges nothing here. That is the evidence for `GATE_MODE`, not a reading of it: the agent may not read repository variables. The `main` ruleset requires only the three checks above.
+5. **Approvals, permissions and rulesets:** yes for what the agent can read. All five rulesets are active with the same `updated_at` as in the stage 3 entry: epic-branches 2026-12-23T13:48:01Z, main 2026-11-21, issue-branches, release-tag-creation and release-tag-immutability 2026-11-17. The agent App has no right to change settings, permissions or rules. `settings.json` on `epic/334` now declares the environment `main` for the keeper key; it does not exist on GitHub yet, and no session runs `apply-settings` here before #426. Bypass lists and variables are not readable to the agent.
+6. **Restoration:** yes, on `epic/334`, with one condition. In a throwaway clone at `c52a1432`, reverting every squash from there back to `edfb7dbf` ([#382](https://github.com/wimdotgg/groundwork/issues/382)), newest first, gave tree `9595a4c5`, the tree before the first Gate commit. Those 54 include tasks of stages 4B, 5 and 6A that merged in between. The squashes of stage 4A alone do not revert cleanly, because later tasks build on Gate files. While Gate is off a repair forward is the cheaper way. No history is rewritten and nothing was pushed.
+7. **Generated projects and PR #333:** generated projects get Gate from the release after [#426](https://github.com/wimdotgg/groundwork/issues/426), published in [#427](https://github.com/wimdotgg/groundwork/issues/427). [#333](https://github.com/wimdotgg/groundwork/pull/333) waits for [#426](https://github.com/wimdotgg/groundwork/issues/426) and is recovered in [#389](https://github.com/wimdotgg/groundwork/issues/389); until then no session pushes to, enqueues or merges a Dependabot PR.
+
+**Next tasks:** [#588](https://github.com/wimdotgg/groundwork/issues/588), then [#393](https://github.com/wimdotgg/groundwork/issues/393); [#396](https://github.com/wimdotgg/groundwork/issues/396) writes the gate record of stage 4B ([#391](https://github.com/wimdotgg/groundwork/issues/391) is closed as not planned, its criteria moved there). **Owner steps:** none here; the protected diff is reviewed at [#426](https://github.com/wimdotgg/groundwork/issues/426). **Release:** none affected.

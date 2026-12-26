@@ -70,10 +70,12 @@ function planRoutes({ number, plan }) {
   const ok = (data) => ({ status: 200, data });
   const file = ok({ sha: 'blob', encoding: 'base64', content: Buffer.from(plan ?? '').toString('base64') });
   const pull = { number: 800 + number, state: 'closed', merged_at: OLD, base: { ref: `epic/${number}` },
-    head: { ref: `plan/${number}`, sha: `plan${number}`, repo: { full_name: 'wimdotgg/groundwork' } } };
+    head: { ref: `plan/${number}`, sha: `${number}`.padStart(40, '0'), repo: { full_name: 'wimdotgg/groundwork' } } };
   const contents = `GET ${BASE}/contents/docs%2Fplans%2F${number}.md?ref=`;
   return {
     [`GET ${BASE}/pulls?head=wimdotgg:plan/${number}&per_page=100&state=all`]: ok(plan === null ? [] : [pull]),
+    // Pushed over a minute before the approval: any closer counts as arriving after it (approval-view).
+    [`GET ${BASE}/activity?per_page=100&ref=refs/heads/plan/${number}`]: ok([{ activity_type: 'push', after: pull.head.sha, timestamp: minutesAgo(700) }]),
     [`GET ${BASE}/pulls/${pull.number}/reviews?per_page=100`]: ok([{ state: 'APPROVED', commit_id: pull.head.sha, submitted_at: OLD, user: { login: OWNER } }]),
     [`${contents}${pull.head.sha}`]: file, [`${contents}epic/${number}`]: file,
   };

@@ -2,7 +2,7 @@ import { viewGap } from '../lib/approval-view.mjs';
 import { sameLogin } from '../lib/trust.mjs';
 import { gateResult } from './evaluate.mjs';
 import { isList, isNullOr, isSha, isText, isTime, requirePrUrl } from './facts.mjs';
-import { RERUN_STEP, createFailure, quote } from './guidance.mjs';
+import { RERUN_STEP, configStep, createFailure, quote } from './guidance.mjs';
 
 const NAME = 'approvals';
 // Probe-dependent (A9): not observed yet whether an approval may survive a base change, so none does.
@@ -11,6 +11,10 @@ const UNDECIDED_STATES = ['COMMENTED', 'PENDING'];
 const UNREAD = {
   why: 'The reviews, head, accounts, author or last base change could not be read, and Gate never passes on missing evidence.',
   next: RERUN_STEP,
+};
+const UNLISTED_COMMITS = {
+  why: 'GitHub lists at most 250 commits of a PR, so nobody can tell who wrote the others.',
+  next: 'Close this PR and open a new one for a new issue, with the same change in fewer than 250 commits.',
 };
 
 const VIEW_PROBLEMS = {
@@ -32,7 +36,7 @@ function newestDecisions(reviews, owner) {
 }
 
 function approveStep(prUrl, headSha) {
-  return `Owner: open ${prUrl}/files and submit Review changes, Approve, on head ${quote(headSha)}.`;
+  return `Ask the owner to open ${prUrl}/files and submit Review changes, Approve, on head ${quote(headSha)}.`;
 }
 
 /** Why an owner decision does not count for the head, or null when it does. Exception lines count under the same condition. */
@@ -57,11 +61,11 @@ function refusal(input, keepsBaseChange) {
   if (sameLogin(owner, agent)) {
     return {
       why: 'The owner and agent accounts are the same login, so the agent could approve itself.',
-      next: 'Owner: set accounts.owner and accounts.agent in .github/groundwork/config.json to different logins.',
+      next: configStep('sets `accounts.owner` and `accounts.agent` in `.github/groundwork/config.json` to different logins'),
     };
   }
   if (sameLogin(pr.author, owner)) {
-    return { why: 'The PR author is the owner, and a self-approval does not count.', next: `Have the agent account open this change as a new PR in place of ${prUrl}.` };
+    return { why: 'The PR author is the owner, and a self-approval does not count.', next: 'Close this PR and have the agent account open the same change as a new PR.' };
   }
   const decisions = newestDecisions(reviews, owner);
   if (!decisions) return UNREAD;
@@ -72,11 +76,11 @@ function refusal(input, keepsBaseChange) {
 }
 
 export function evaluateApprovals(input, baseChangeKeepsEvidence = BASE_CHANGE_KEEPS_EVIDENCE) {
-  const { needed, prUrl } = input;
+  const { needed, hasUnlistedCommits, prUrl } = input;
   requirePrUrl(prUrl, 'evaluateApprovals');
   if (!isList(needed, isNeeded)) {
     const what = 'The items that need owner approval are unknown';
-    return gateResult(NAME, { failures: [createFailure({ kind: 'approval-unread', what, ...UNREAD, item: prUrl })] });
+    return gateResult(NAME, { failures: [createFailure({ kind: 'approval-unread', what, ...(hasUnlistedCommits ? UNLISTED_COMMITS : UNREAD), item: prUrl })] });
   }
   const reason = refusal(input, baseChangeKeepsEvidence === true);
   const failures = reason ? needed.map(({ kind, item }) => createFailure({

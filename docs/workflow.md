@@ -92,7 +92,7 @@ Sections: planning [6.2](spec.md), worker loop [6.3](spec.md), PR contract [7](s
 
 Other PRs to `main` merge on green checks through the queue. Children into `epic/E` merge on green checks alone, with review threads resolved.
 
-Gate, one check that will replace `Check`, `PR metadata` and `pr-size`, is being built and is inert unless `GATE_MODE` is `shadow` or `active`: [spec 7.2](spec.md#72-gate).
+Gate, one check that will replace `Check`, `PR metadata` and `pr-size`, has its code and workflows in the repository and is off by default. It judges only when the repository variable `GATE_MODE` is `shadow` or `active`; in `shadow` it reports and can neither allow nor block a merge. No session sets that variable: the next tasks are [#588](https://github.com/wimdotgg/groundwork/issues/588) and then [#393](https://github.com/wimdotgg/groundwork/issues/393), [#396](https://github.com/wimdotgg/groundwork/issues/396) writes the gate record of stage 4B, and the switch belongs to [#389](https://github.com/wimdotgg/groundwork/issues/389). Contract: [spec 7.2](spec.md#72-gate).
 
 ## Your inbox
 

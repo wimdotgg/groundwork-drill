@@ -1,10 +1,12 @@
 // The scheduled sweep (spec 7.2): main.mjs and post.mjs run for every open PR, as if its signal had just arrived.
+// observe.mjs refuses a missing result and hands over only a verdict that differs from the posted one.
 import { appendFile as appendFileDefault } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createClient as createClientDefault, repoFromEnv } from '../lib/github.mjs';
 import { isText } from './facts.mjs';
 import { parseMode, renderCrash, run as runJudge } from './main.mjs';
+import { judgeForSweep } from './observe.mjs';
 import { run as runPost } from './post.mjs';
 import { pullsAtHead, readOpenPulls } from './read-pr.mjs';
 
@@ -16,7 +18,9 @@ const atHead = (command) => (input) => {
   const payload = { workflow_run: { head_sha: input.env.HEAD_SHA, event: 'pull_request', head_branch: null } };
   return command({ ...input, readFile: async () => JSON.stringify(payload) });
 };
-const COMMANDS = { plan, judge: atHead(runJudge), post: atHead(runPost) };
+// The posted result is compared here and not in plan: only inside this job does the concurrency group keep an event judgement out.
+const judge = ({ evaluators, ...input }) => runJudge({ ...input, evaluators: { ...evaluators, judgePull: judgeForSweep(evaluators?.judgePull) } });
+const COMMANDS = { plan, judge: atHead(judge), post: atHead(runPost) };
 const listed = (pulls) => pulls.map((pull) => `#${pull.number}`).join(', ') || 'none';
 
 async function plan({ env, appendFile = appendFileDefault, createClient = createClientDefault, stdout }) {

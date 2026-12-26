@@ -10,7 +10,7 @@ const ISSUE_STATES = ['open', 'closed'];
 const isNumber = (value) => Number.isInteger(value) && value > 0;
 const isCount = (value) => Number.isInteger(value) && value >= 0;
 // A fork picks its branch name, so any text passes. A deleted fork has head.repo null, never this repository.
-const isPull = (pull) => isNumber(pull?.number) && typeof pull.head?.ref === 'string'
+const isPull = (pull) => isNumber(pull?.number) && typeof pull.head?.ref === 'string' && isText(pull.base?.ref)
   && isNullOr(pull.head.repo, (headRepo) => isText(headRepo?.full_name));
 
 function isIssueUrl(url, { owner, repo }, number) {
@@ -37,18 +37,21 @@ function requirePulls(pulls) {
   return pulls;
 }
 
-const isFrom = (pull, { owner, repo }, ref) => sameLogin(pull.head.repo?.full_name, `${owner}/${repo}`) && pull.head.ref === ref;
+const isPair = (pull, { owner, repo }, [ref, base]) => sameLogin(pull.head.repo?.full_name, `${owner}/${repo}`)
+  && pull.head.ref === ref && pull.base.ref === base;
 
+// The branch name alone proves nothing: a PR into any other base lands or plans nothing.
 function openPairPrs(openPulls, repo, epic) {
+  const pairs = [[`epic/${epic}`, 'main'], [`plan/${epic}`, `epic/${epic}`]];
   return requirePulls(openPulls)
-    .filter((pull) => [`epic/${epic}`, `plan/${epic}`].some((ref) => isFrom(pull, repo, ref)))
+    .filter((pull) => pairs.some((pair) => isPair(pull, repo, pair)))
     .map((pull) => pull.number);
 }
 
 async function readEpicPlan(client, repo, { epic, config }) {
-  const { approved, openPlanPr } = await loadEpicPlan(client, repo, epic, { config });
-  if (typeof approved !== 'boolean' || !isNullOr(openPlanPr, isNumber)) throw new Error('the approved plan has a value of the wrong type');
-  return { epic, approved, openPlanPr };
+  const { approved, openPlanPr, sequence } = await loadEpicPlan(client, repo, epic, { config });
+  if (typeof approved !== 'boolean' || !isNullOr(openPlanPr, isNumber) || !isList(sequence, isNumber)) throw new Error('the approved plan has a value of the wrong type');
+  return { epic, approved, openPlanPr, sequence };
 }
 
 export async function readEpicFacts(client, repo, { epic, config, openPulls }) {

@@ -212,10 +212,10 @@ describe('install preview', { concurrency: true }, () => {
       return { code, calls, err: err.join('') };
     };
     const argv = ['install', 'o/r', '--clone', 'x', '--issue', '5', '--label', 'a', '--label=-b'];
-    for (const wrong of [['install'], argv.slice(0, 4), argv.with(5, '0'), argv.with(8, '--label').concat('-b'), [...argv, '--write']]) {
+    for (const wrong of [['install'], argv.slice(0, 4), argv.with(5, '0'), argv.with(8, '--label').concat('-b'), [...argv, '--force']]) {
       const refused = await invoke(wrong);
       assert.deepEqual([refused.code, refused.calls.length], [1, 0]);
-      assert.match(refused.err, /usage: gw\.mjs install OWNER\/REPO --clone DIR --issue N \[--label NAME\]\.\.\.\n$/);
+      assert.match(refused.err, /usage: gw\.mjs install OWNER\/REPO --clone DIR --issue N \[--label NAME\]\.\.\. \[--write\]\n$/);
     }
     const passed = await invoke(argv, { result: { code: 1, stdout: '', stderr: 'install refused ghs_abc123\nmore\n' } });
     assert.deepEqual([passed.code, passed.err], [1, 'install refused [redacted]\nmore\n']);

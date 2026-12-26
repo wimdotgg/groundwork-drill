@@ -1,9 +1,12 @@
+import { execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createFixtureClient, GitHubError } from '../lib/github.mjs';
 import { loadConfig, repoRoot } from '../lib/config.mjs';
-import { collectInbox, formatOutput, isProtectedPath, parseArgs, parseProtectedPatterns } from './inbox.mjs';
+import * as world from './fixtures/status-world.mjs';
+import { collectInbox, collectReport, formatOutput, isProtectedPath, parseArgs, parseProtectedPatterns } from './inbox.mjs';
+import { collectStatus } from './status.mjs';
 
 const root = repoRoot(import.meta.url);
 const configRoot = fileURLToPath(new URL('../lib/fixtures/config-root/', import.meta.url));
@@ -33,7 +36,7 @@ const alertTitle = (number) => `\`\`\`untrusted github-actions[bot]\n#${number} 
 // Routes every list the inbox reads; a test overrides the ones it cares about.
 function inboxClient(overrides = {}, options = {}) {
   const ok = (data) => ({ status: 200, data });
-  return createFixtureClient({
+  const client = createFixtureClient({
     [`GET ${BASE}/contents/.github%2Fgroundwork%2Fadoption.json`]: { status: 404, data: {} },
     [`GET ${BASE}/issues?per_page=100&state=open`]: ok([]),
     [`GET ${BASE}/pulls?per_page=100&state=open`]: ok([]),
@@ -41,6 +44,7 @@ function inboxClient(overrides = {}, options = {}) {
     [`GET ${BASE}/git/matching-refs/heads/issue/?per_page=100`]: ok([]),
     ...overrides,
   }, options);
+  return { ...client, graphql: world.fixture().client.graphql };
 }
 
 const sectionOf = (sections, key) => sections.find((section) => section.key === key);
@@ -492,7 +496,8 @@ test('#413 AC4: a claimed issue with a type conflict is shown with the reason an
 test('#398 AC5: an unlisted Epic is listed with its plan step, a listed one by its label, and no other section changes', async () => {
   const ok = (data) => ({ status: 200, data });
   const epic = (number, names = []) => issue(number, { type: { name: 'Epic' }, labels: names.map((name) => ({ name })) });
-  const plan = (number, merged_at) => pull(number, { state: merged_at ? 'closed' : 'open', merged_at, base: { ref: 'epic/70' }, head: { ...pull(number).head, ref: 'plan/70' } });
+  const shaOf = (number) => `${number}`.padStart(40, '0');
+  const plan = (number, merged_at) => pull(number, { state: merged_at ? 'closed' : 'open', merged_at, base: { ref: 'epic/70' }, head: { ...pull(number).head, sha: shaOf(number), ref: 'plan/70' } });
   const file = (ref, text) => ({ [`GET ${BASE}/contents/docs%2Fplans%2F70.md?ref=${ref}`]: ok({ sha: text, encoding: 'base64', content: Buffer.from(text).toString('base64') }) });
   const [approved, open] = [plan(90, LONG_AGO), plan(91, null)];
   const cases = [[[], /^open a plan\/70 PR/], [[open], /^the owner approves .*#91/], [[approved], null], [[approved, open], /^the owner approves .*#91/]];
@@ -502,8 +507,10 @@ test('#398 AC5: an unlisted Epic is listed with its plan step, a listed one by i
       [`GET ${BASE}/issues/10/timeline?per_page=100`]: ok([]),
       [`GET ${BASE}/issues/11/timeline?per_page=100`]: ok([{ event: 'labeled', label: { name: 'accepted' }, actor: { login: OWNER }, created_at: LONG_AGO }]),
       [`GET ${BASE}/pulls?head=wimdotgg:plan/70&per_page=100&state=all`]: ok(pulls),
-      [`GET ${BASE}/pulls/90/reviews?per_page=100`]: ok([{ state: 'APPROVED', commit_id: 'head90', submitted_at: LONG_AGO, user: { login: OWNER } }]),
-      [`GET ${BASE}/pulls/91/reviews?per_page=100`]: ok([]), ...file('epic/70', '- a\n- b'), ...file('head90', '- a\n- b'), ...file('head91', '- b\n- a'),
+      [`GET ${BASE}/pulls/90/reviews?per_page=100`]: ok([{ state: 'APPROVED', commit_id: shaOf(90), submitted_at: LONG_AGO, user: { login: OWNER } }]),
+      // Pushed over a minute before the approval: any closer counts as arriving after it (approval-view).
+      [`GET ${BASE}/activity?per_page=100&ref=refs/heads/plan/70`]: ok([{ activity_type: 'push', after: shaOf(90), timestamp: '2025-12-31T00:00:00Z' }]),
+      [`GET ${BASE}/pulls/91/reviews?per_page=100`]: ok([]), ...file('epic/70', '- a\n- b'), ...file(shaOf(90), '- a\n- b'), ...file(shaOf(91), '- b\n- a'),
     }));
     assert.deepEqual(items.map(({ title }) => title), ['#10 issue 10', ...(step ? ['#70 issue 70'] : [])]);
     assert.equal(items[0].detail, undefined);
@@ -534,4 +541,86 @@ test('#573 AC4: a Reported in line in the old text of a picked-up task does not 
   const body = '<!-- groundwork:picked-up -->\n## Scope\nx\n\n## Original text\n## Context\n- Reported in #150\n';
   const sections = await collect(reportsClient([report(150)], { 150: [mention({ number: 903, body })] }));
   assert.deepEqual(reportTitles(sections), [reportTitle(150)]);
+});
+
+const WAITING_LABELS = [{ name: 'needs-decision' }, { name: 'autorelease: pending' }];
+const checkRun = (id, title, extra = {}) => ({
+  id, name: 'Gate', status: 'completed', app: { slug: config.apps.release }, details_url: `${HTML}/actions/runs/9`, output: { title, summary: 'x' }, ...extra,
+});
+const refusal = (next) => ({ title: 'refused', summary: `## Gate: refused\n\n\`\`\`untrusted \nWHAT: x\nNEXT: ${next}\nITEM: y\n\`\`\`\n\nNEXT: later` });
+
+/** PR 30 waits as a question and as the release PR, PR 31 on a protected path; every read of check runs gets the given answer. */
+function gateWorld({ checks = [], checksStatus = 200, sweepRuns = [world.sweepRun(1, 'success')] } = {}) {
+  const listed = [world.draft(30, 'topic-30'), world.pull(31, 'topic-31')];
+  const answer = { status: checksStatus, data: { check_runs: checks, message: 'no' } };
+  return world.fixture({ pulls: listed, sweep: { oid: 'x' }, routes: {
+    [world.SWEEP_RUNS]: world.ok({ workflow_runs: sweepRuns }),
+    [`GET ${BASE}/pulls?per_page=100&state=open`]: world.ok([pull(30, { draft: true, labels: WAITING_LABELS }), pull(31)]),
+    [`GET ${BASE}/pulls/31/files?per_page=100`]: world.ok([{ filename: 'AGENTS.md' }]),
+    [`GET ${BASE}/pulls/31/reviews?per_page=100`]: world.ok([]),
+    ...Object.fromEntries(listed.map(({ headRefOid }) => [`GET ${BASE}/commits/${headRefOid}/check-runs?filter=all&per_page=100`, answer])),
+  } });
+}
+const contextOf = ({ client }) => ({ client, repoRef, config, root, now: world.NOW });
+
+test('#559 AC1: the notices lead the sections, and a notice is never beside an empty inbox', async () => {
+  const { sections, notices } = await collectReport(contextOf(gateWorld({ sweepRuns: [world.sweepRun(1, 'failure')] })));
+  assert.match(formatOutput(sections, { json: false, notices }),
+    /^Notices\n  sweep-down: gate-sweep\.yml: the newest scheduled run ended in failure: \S+\n    next \(agent\): inspect \.github\/workflows\/gate-sweep\.yml: .*\nNeeds decision \(1\)\n/);
+  const onlyNotice = JSON.parse(formatOutput([], { json: true, notices }));
+  assert.deepEqual([onlyNotice.empty, onlyNotice.notices, onlyNotice.sections], [false, notices, []]);
+  assert.doesNotMatch(formatOutput([], { json: false, notices }), /inbox empty/);
+  assert.equal(formatOutput([], { json: false, notices: [] }), 'inbox empty: nothing waits on you');
+});
+
+test('#559 AC3, AC4: the inbox and gw status show the same Gate state and next step for a PR, and only read', async () => {
+  const hostile = `run\u0007 \u202e${'x'.repeat(300)}`;
+  const cases = [
+    [{ checks: [checkRun(1, 'refused'), checkRun(2, 'passed')] }, 'Gate: passed'],
+    [{ checks: [checkRun(1, '', { output: refusal('fix the title') })] }, 'Gate: refused; fix the title'],
+    [{ checks: [checkRun(1, '', { name: 'Gate (shadow)', output: refusal(hostile) })] }, `Gate (shadow): refused; run ${'x'.repeat(196)}`],
+    [{ checks: [checkRun(1, 'waiting for project checks', { status: 'in_progress' })] }, 'Gate: waiting for project checks'],
+    [{ checks: [checkRun(1, 'passed', { app: { slug: 'other' } })] }, 'Gate: no result; wait for the next hourly gate-sweep run, which posts the cause and the repair step'],
+    [{ checksStatus: 403 }, 'Gate: unreadable'], [{ checksStatus: 404 }, 'Gate: unreadable'],
+    [{ checks: [checkRun(1, 'passed')], sweepRuns: [world.sweepRun(1, 'skipped')] }],
+    [{ sweepRuns: [] }],
+  ];
+  for (const [state, expected] of cases) {
+    const gate = gateWorld(state);
+    const { sections } = await collectReport(contextOf(gate));
+    const { ownerWaits } = await collectStatus({ ...contextOf(gate), listLocalBranches: async () => [] });
+    const details = [expected ? `PR; ${expected}` : 'PR', expected, expected];
+    assert.deepEqual(['needs-decision', 'protected-pulls', 'release-pull'].map((key) => sectionOf(sections, key).items[0].detail), details);
+    assert.deepEqual(ownerWaits.map(({ items }) => items[0].evidence ?? undefined), details);
+    assert.ok(gate.calls.every(({ method }) => method === 'GET') && gate.queries.every((query) => !/mutation/i.test(query)));
+  }
+  await assert.rejects(collectReport(contextOf(gateWorld({ checksStatus: 500 }))), GitHubError);
+});
+
+test('#559 AC2: a failed overview or sweep read keeps the rows of the PRs in gw status and is still an outage', async () => {
+  const statusOf = (context) => collectStatus({ ...context, listLocalBranches: async () => [] });
+  const withGraphql = (error) => contextOf({ client: { ...gateWorld().client, graphql: async () => { throw error; } } });
+  const sweepDown = gateWorld();
+  const request = async (...args) => (args[1].includes('gate-sweep') ? Promise.reject(new GitHubError('no route to host')) : sweepDown.client.request(...args));
+  for (const context of [withGraphql(new GitHubError('no route to host')), contextOf({ client: { ...sweepDown.client, request } })]) {
+    const { notices, ownerWaits } = await statusOf(context);
+    assert.deepEqual(notices.map(({ kind, message }) => [kind, message]), [['github-unreachable', 'no route to host']]);
+    assert.deepEqual(ownerWaits.map(({ key, items }) => [key, items[0].title, items[0].evidence ?? undefined]),
+      [['needs-decision', '#30 pull 30', 'PR'], ['protected-pulls', '#31 pull 31', undefined], ['release-pull', '#30 pull 30', undefined]]);
+    await assert.rejects(collectReport(context), /^GitHubError: no route to host$/);
+  }
+  await assert.rejects(statusOf(withGraphql(new TypeError('bug'))), TypeError);
+  await assert.rejects(collectReport(withGraphql(new TypeError('bug'))), TypeError);
+});
+
+test('#559 AC2: without GitHub the command prints the outage notice and exits 1; a usage error is not an outage', async () => {
+  const { GH_TOKEN, GITHUB_TOKEN, GITHUB_ACTIONS, ...env } = process.env;
+  const runInbox = (...args) => new Promise((resolve) => {
+    execFile(process.execPath, [fileURLToPath(new URL('./inbox.mjs', import.meta.url)), ...args], { env }, (error, stdout) => resolve([error?.code, stdout]));
+  });
+  const [[textCode, text], [jsonCode, json], [usageCode, usage]] = await Promise.all([runInbox(), runInbox('--json'), runInbox('--all')]);
+  assert.deepEqual([textCode, jsonCode, usageCode, usage], [1, 1, 1, '']);
+  assert.match(text, /^Notices\n  github-unreachable: refusing to call GitHub without the agent token.*\n    next \(agent\): check the network and /);
+  const { ok, reason, notices } = JSON.parse(json);
+  assert.deepEqual([ok, notices.map(({ kind, message }) => [kind, message])], [false, [['github-unreachable', reason]]]);
 });

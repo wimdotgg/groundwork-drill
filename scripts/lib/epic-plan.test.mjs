@@ -8,22 +8,26 @@ const found = (data) => ({ status: 200, data });
 const missing = { status: 404, data: {} };
 const PLAN = '- #12 a\n- #11 b\n';
 const NEW_PLAN = /^open a plan\/1 PR into epic\/1 that adds docs\/plans\/1\.md, then the owner approves it and it merges$/;
-const [JAN2, JAN3] = ['2026-01-02T00:00:00Z', '2026-01-03T00:00:00Z'];
+const [JAN1, JAN2, JAN3] = ['2026-01-01T00:00:00Z', '2026-01-02T00:00:00Z', '2026-01-03T00:00:00Z'];
+const shaOf = (name) => name.replace(/^h/, '').padStart(40, '0');
 const planPull = (number, extra = {}) => ({
-  number, state: 'closed', draft: false, merged_at: JAN2, base: { ref: 'epic/1' }, head: { ref: 'plan/1', sha: `h${number}`, repo: { full_name: 'acme/app' } }, ...extra,
+  number, state: 'closed', draft: false, merged_at: JAN2, base: { ref: 'epic/1' }, head: { ref: 'plan/1', sha: shaOf(`h${number}`), repo: { full_name: 'acme/app' } }, ...extra,
 });
 const openPlan = (number, extra = {}) => planPull(number, { state: 'open', merged_at: null, ...extra });
-const review = (state, extra = {}) => ({ state, commit_id: 'h70', submitted_at: JAN2, user: { login: 'owner1' }, ...extra });
-const contentsKey = (ref) => `GET ${REPO}/contents/docs%2Fplans%2F1.md?ref=${ref}`;
+const review = (state, extra = {}) => ({ state, commit_id: shaOf('h70'), submitted_at: JAN2, user: { login: 'owner1' }, ...extra });
+const contentsKey = (ref) => `GET ${REPO}/contents/docs%2Fplans%2F1.md?ref=${ref.startsWith('h') ? shaOf(ref) : ref}`;
+const ACTIVITY = `GET ${REPO}/activity?per_page=100&ref=refs/heads/plan/1`;
+const arrival = (name, timestamp) => ({ activity_type: 'push', after: shaOf(name), timestamp });
 const planFile = (text) => found({ sha: `blob:${text}`, encoding: 'base64', content: Buffer.from(text).toString('base64') });
 
-// By default PR #70 is merged and approved, and its file is the one on epic/1.
-function planRoutes({ pulls = [planPull(70)], reviews = [review('APPROVED')], files = {} } = {}) {
+// By default PR #70 is merged and approved, and its file is the one on epic/1. PR #71 reuses the branch after the merge.
+function planRoutes({ pulls = [planPull(70)], reviews = [review('APPROVED')], files = {}, arrivals = [arrival('h70', JAN1), ...(pulls.length > 1 ? [arrival('h71', JAN3)] : [])] } = {}) {
   const texts = { h70: PLAN, 'epic/1': PLAN, ...files };
   return {
+    [ACTIVITY]: found(arrivals),
     [`GET ${REPO}/pulls?head=acme:plan/1&per_page=100&state=all`]: found(pulls),
     ...Object.fromEntries(pulls.map(({ number }) => [`GET ${REPO}/pulls/${number}/reviews?per_page=100`, found(number === 70 ? reviews : [])])),
-    ...Object.fromEntries(['h70', 'h71', 'epic/1'].map((ref) => [contentsKey(ref), texts[ref] ? planFile(texts[ref]) : missing])),
+    ...Object.fromEntries(['h60', 'h70', 'h71', 'epic/1'].map((ref) => [contentsKey(ref), texts[ref] ? planFile(texts[ref]) : missing])),
   };
 }
 const readPlan = (routes) => loadEpicPlan(createFixtureClient(routes), { owner: 'acme', repo: 'app' }, 1, { config: { accounts: { owner: 'Owner1' } } });
@@ -62,6 +66,18 @@ for (const [name, world, approved, openPlanPr, next, reviewStep = null] of PLAN_
     assertStep(plan.reviewStep, reviewStep);
   });
 }
+
+test('#571 AC8: an approval that GitHub moved counts only when every version in view is the plan at the head', async () => {
+  // Approved on h60 at JAN2; h70 came an hour later, and the PR was merged on JAN3.
+  const moved = [arrival('h60', JAN1), arrival('h70', '2026-01-02T01:00:00Z')];
+  const isApproved = async (text, arrivals = moved) => (await readPlan(planRoutes({ pulls: [planPull(70, { merged_at: JAN3 })], files: { h60: text }, arrivals }))).approved;
+  assert.equal(await isApproved(PLAN), true);
+  for (const text of ['- #12 a\n', undefined]) assert.equal(await isApproved(text), false);
+  // The activity does not say what was on the branch at the approval.
+  assert.equal(await isApproved(PLAN, moved.slice(1)), false);
+  for (const arrivals of [[], moved.slice(0, 1), [{ after: 'x' }]]) await assert.rejects(isApproved(PLAN, arrivals));
+  await assert.rejects(readPlan({ ...planRoutes(), [ACTIVITY]: undefined }));
+});
 
 test('#398 AC1: a failed or unreadable plan read throws', async () => {
   const unreadable = [planRoutes({ reviews: [review('APPROVED', { submitted_at: null })] }), planRoutes({ pulls: [planPull(70, { merged_at: 'x' })] }), planRoutes({ pulls: [planPull(70), planPull(69, { merged_at: 'x' })] }),

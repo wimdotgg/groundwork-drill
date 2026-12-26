@@ -24,7 +24,7 @@ const TEXT_HASH = /^[0-9a-f]{64}$/;
 const LINE_BREAK = /[\r\n\u2028\u2029]/;
 const MARKER = 'gate';
 const KEEPER = 'app:release';
-const TITLES = { pass: 'passed', fail: 'refused', pending: 'waiting for project checks' };
+export const TITLES = { pass: 'passed', fail: 'refused', pending: 'waiting for project checks' };
 const done = (conclusion) => ({ status: 'completed', conclusion });
 const STATES = { pass: done('success'), fail: done('failure'), pending: { status: 'in_progress' } };
 

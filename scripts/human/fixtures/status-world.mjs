@@ -38,6 +38,8 @@ export const check = (conclusion, extra = {}) => ({
   __typename: 'CheckRun', databaseId: 1, name: 'Check', status: 'COMPLETED', conclusion, completedAt: ago(90), summary: '',
   checkSuite: { app: { databaseId: 7 } }, ...extra,
 });
+export const SWEEP_RUNS = `GET ${BASE}/actions/workflows/gate-sweep.yml/runs?branch=main&event=schedule&per_page=100`;
+export const sweepRun = (hours, conclusion, status = 'completed') => ({ created_at: ago(hours), status, conclusion, html_url: `${HTML}/actions/runs/1` });
 const isRun = (result) => result.__typename === 'CheckRun';
 const runStatesOf = (checks) => checks.filter(isRun).map(({ status, conclusion }) => (status === 'COMPLETED' ? conclusion : status));
 const countsOf = (states) => states.map((state) => ({ state, count: 1 }));
