@@ -25,7 +25,7 @@ jobs:
     steps:
       - id: mode
         env:
-          GATE_MODE: shadow
+          GATE_MODE: active
         run: |
           case "${GATE_MODE}" in
             '') echo "Gate is off." ;;
