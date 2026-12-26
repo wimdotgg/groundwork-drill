@@ -2,7 +2,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { evaluateLanding } from './landing.mjs';
-import { RERUN_STEP } from './guidance.mjs';
+import { assertVoice } from './assert-voice.mjs';
+import { NEW_HEAD_STEP, RERUN_STEP } from './guidance.mjs';
 
 const TEMPLATE = readFileSync(new URL('../../.github/pull_request_template.md', import.meta.url), 'utf8')
   .replace(/\r\n/g, '\n');
@@ -17,7 +18,12 @@ const task = (number, extra = {}) => ({
 const open = (number, extra = {}) => task(number, { state: 'open', stateReason: null, ...extra });
 const notPlanned = (number) => task(number, { stateReason: 'not_planned' });
 const decisions = (line) => `## Goal\nx\n\n## Decisions\n${line}\n`;
-const evaluate = (facts = {}) => evaluateLanding({
+const evaluate = (facts) => {
+  const result = judge(facts);
+  result.failures.forEach(assertVoice);
+  return result;
+};
+const judge = (facts = {}) => evaluateLanding({
   landing: { epic: 10, task: null },
   pr: { body: FILLED },
   prUrl: PR_URL,
@@ -43,6 +49,7 @@ test('AC1: each open task is one failure with its URL and next step', () => {
   assert.deepEqual(items(result), [url(1), url(3)]);
   assert.match(result.failures[0].what, /#1 `Task 1` is still open/);
   assert.match(result.failures[0].next, /merge it into epic\/10, or close it as not planned .*## Decisions of #10/);
+  assert.ok(result.failures[0].next.endsWith(`${NEW_HEAD_STEP} ${RERUN_STEP}`), result.failures[0].next);
 });
 
 test('AC1: only an unfinished task blocks a landing', () => {
@@ -103,7 +110,7 @@ test('AC3: a not-planned task without a reason blocks, and NEXT names the accept
   assert.deepEqual(items(result), [url(5)]);
   assert.match(result.failures[0].next, /^Add a line in ## Decisions of #10 that names #5/);
   assert.equal(result.failures[0].why, 'main must never hold half of Epic #10');
-  assert.match(result.failures[0].next, /"not planned", "dropped", "won't", "superseded", "duplicate", "obsolete", "no longer" or "cancel"$/);
+  assert.match(result.failures[0].next, /"not planned", "dropped", "won't", "superseded", "duplicate", "obsolete", "no longer" or "cancel"\. Re-run Gate /);
 });
 
 test('AC3: a visible Decisions line with the task number and a reason settles it; any other line does not', () => {
@@ -133,11 +140,16 @@ test('AC3: a visible Decisions line with the task number and a reason settles it
   for (const epicBody of blocking) assert.equal(concludeDropped(epicBody), 'fail', epicBody);
 });
 
+test('#575 AC1: a sub-issue of another repository has to go, because a re-run reads it again', () => {
+  const [failure] = evaluate({ readError: 'a sub-issue of #10 is malformed or belongs to another repository' }).failures;
+  assert.match(failure.next, /^Take .* another repository out .* Re-run Gate /);
+});
+
 test('AC3: a reason line the reader does not see is named', () => {
   for (const hidden of ['[//]: # (#5 dropped)', '- <!-- x\n- #5 dropped']) {
     const [failure] = evaluate({ epicBody: decisions(hidden), descendants: [notPlanned(5)] }).failures;
-    assert.match(failure.why, /#5.*dropped.*a reader does not see it$/);
-    assert.match(failure.next, /^Write the reason as a visible line in ## Decisions of #10/);
+    assert.match(failure.why, /^A reader does not see the reason .*#5.*dropped/);
+    assert.match(failure.next, /^Write the reason as a visible line in ## Decisions of #10.* Re-run Gate /);
   }
 });
 

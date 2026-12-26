@@ -1,6 +1,6 @@
 import { gateResult } from './evaluate.mjs';
 import { isList, isNullOr, isSha, isText, isTime, requirePrUrl } from './facts.mjs';
-import { RERUN_STEP, createFailure, quote } from './guidance.mjs';
+import { RERUN_STEP, configStep, createFailure, quote, thenPushed } from './guidance.mjs';
 
 // Probe-dependent (A9): not observed yet whether a check run may survive a base change, so none does.
 const BASE_CHANGE_KEEPS_EVIDENCE = false;
@@ -45,7 +45,7 @@ function unpassedCheck(name, run) {
     kind: 'check-failed',
     what: `Required check ${quote(name)} ended ${quote(run.conclusion)}`,
     why: 'Only the conclusion success passes; neutral and skipped do not.',
-    next: `Open ${link}, fix the failing step and push.`,
+    next: thenPushed(`Open ${link}, fix the failing step and push.`),
   };
 }
 
@@ -62,7 +62,7 @@ function checkProblem(name, { runs, headSha, staleUpTo }) {
       kind: 'check-missing',
       what: `Required check ${quote(name)} has no run on the current head`,
       why: `Only a pull_request run on head ${quote(headSha)} counts; a merge_group or push run does not.`,
-      next: `Make the workflow with the ${quote(name)} job run on pull_request, then push the PR branch.`,
+      next: thenPushed(`Close and reopen the PR so that its checks run. If none starts, make the workflow with the ${quote(name)} job run on \`pull_request\` and push.`),
     };
   }
   if (eligible.some(undated)) {
@@ -90,7 +90,7 @@ export function evaluateChecks({ headSha, prUrl, runs, config, baseChangedAt }, 
       kind: 'checks-unconfigured',
       what: 'No project check is configured',
       why: 'An empty checks.required list would let any change pass.',
-      next: 'Name the project checks in checks.required of .github/groundwork/config.json through a PR.',
+      next: configStep('names the project checks in `checks.required` of `.github/groundwork/config.json`'),
     }, prUrl);
   }
   // A null base change says the base never changed.

@@ -5,7 +5,7 @@ import { normalizeIssueBody } from '../lib/issue-model.mjs';
 import { parseSections } from '../lib/markdown.mjs';
 import { gateResult } from './evaluate.mjs';
 import { isList } from './facts.mjs';
-import { RERUN_STEP, createFailure, quote } from './guidance.mjs';
+import { RERUN_STEP, createFailure, quote, stepAfterError, thenPushed, thenRerun } from './guidance.mjs';
 import { CODE, HIDDEN, PARTIAL, SEEN, viewLines } from './visibility.mjs';
 
 const NAME = 'landing';
@@ -24,12 +24,12 @@ const MARKER = /^<!-- groundwork:[\w.:-]+ -->$/;
 const NOT_PLANNED_REASON = /not planned|dropped|won'?t|superseded|duplicate|obsolete|no longer|cancel/i;
 const REASON_WORDS = '"not planned", "dropped", "won\'t", "superseded", "duplicate", "obsolete", "no longer" or "cancel"';
 
-function unreadable(subject, item) {
+function unreadable(subject, item, next = RERUN_STEP) {
   return createFailure({
     kind: 'landing-unreadable',
     what: `Could not read ${subject}`,
     why: 'a landing rule cannot pass on a fact that was not read',
-    next: RERUN_STEP,
+    next,
     item,
   });
 }
@@ -67,12 +67,12 @@ function unsettledTaskFailure(task, { epic, decisions }) {
     what: `Task #${task.number} ${quote(task.title)} is ${status}`,
     why: `main must never hold half of Epic #${epic}`,
     next: closed
-      ? `Add ${reasonLine}`
-      : `Finish #${task.number} and merge it into epic/${epic}, or close it as not planned and add ${reasonLine}`,
+      ? thenRerun(`Add ${reasonLine}.`)
+      : thenRerun(thenPushed(`Finish #${task.number} and merge it into epic/${epic}, or close it as not planned and add ${reasonLine}.`)),
     item: task.url,
     ...(hidden && {
-      why: `${quote(hidden)} in ## Decisions of #${epic} gives a reason, but a reader does not see it`,
-      next: `Write the reason as a visible line in ## Decisions of #${epic} that names #${task.number}: plain text, inline code and links [text](url), no HTML, image, table or escape`,
+      why: `A reader does not see the reason ${quote(hidden)} in ## Decisions of #${epic}.`,
+      next: thenRerun(`Write the reason as a visible line in ## Decisions of #${epic} that names #${task.number}: plain text, inline code and links [text](url), no HTML, image, table or escape.`),
     }),
   });
 }
@@ -84,9 +84,9 @@ function issueFailures(issue, { epic, decisions }) {
   return [unsettledTaskFailure(issue, { epic, decisions })];
 }
 
-function planFailure({ epic, ...fields }) {
+function planFailure({ epic, next, ...fields }) {
   const why = `the owner approved the plan, and the sub-issue links of #${epic} can change without the owner`;
-  return createFailure({ kind: 'landing-plan-tasks', why, ...fields });
+  return createFailure({ kind: 'landing-plan-tasks', why, next: thenRerun(thenPushed(`${next}.`)), ...fields });
 }
 
 /** Tasks that only the plan or only the Epic holds. A grouping issue is no task: the plan has to name the tasks under it. */
@@ -94,7 +94,7 @@ function planFailures(issues, { epic, plannedTasks, prUrl }) {
   // A listed Epic has no plan file.
   if (plannedTasks === null) return [];
   if (!isList(plannedTasks, Number.isInteger)) return [unreadable(`the tasks of the approved plan of #${epic}`, prUrl)];
-  const newPlan = `docs/plans/${epic}.md through a new plan/${epic} PR that the owner approves`;
+  const newPlan = `docs/plans/${epic}.md through a new plan/${epic} PR with the approval of the owner`;
   const editIssue = 'node scripts/agent/token.mjs exec -- gh issue edit';
   if (plannedTasks.length === 0) {
     return [planFailure({ epic, what: `No approved plan of Epic #${epic} that names a task was found`, next: `List each task as \`- #N\` in ${newPlan}`, item: prUrl })];
@@ -118,7 +118,7 @@ function planFailures(issues, { epic, plannedTasks, prUrl }) {
 function taskFailures({ landing, prUrl, epicBody, descendants, readError, plannedTasks }) {
   if (!Number.isInteger(landing?.epic)) return [unreadable('which Epic this landing is for', prUrl)];
   const { epic, task } = landing;
-  if (readError !== null) return [unreadable(`the sub-issues of #${epic}: ${quote(String(readError))}`, prUrl)];
+  if (readError !== null) return [unreadable(`the sub-issues of #${epic}: ${quote(String(readError))}`, prUrl, stepAfterError(String(readError)))];
   // An empty list, or one without the landing's own task, is a partial read.
   const complete = Array.isArray(descendants) && descendants.length > 0
     && (task === null || descendants.some((issue) => issue.number === task));

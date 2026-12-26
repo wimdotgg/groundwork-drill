@@ -8,14 +8,15 @@ import assert from 'node:assert/strict';
 import { loadConfig } from '../lib/config.mjs';
 import { evaluate as legacySize } from '../ci/pr-size.mjs';
 import { evaluate as legacyIntegrity } from '../ci/test-integrity.mjs';
-import { RERUN_STEP } from './guidance.mjs';
+import { assertVoice } from './assert-voice.mjs';
+import { NEW_HEAD_STEP, RERUN_STEP } from './guidance.mjs';
 import { evaluateIntegrity, evaluateSize } from './limits.mjs';
 
 const fixtures = JSON.parse(await readFile(new URL('../ci/fixtures/gate-limits.json', import.meta.url), 'utf8'));
 const { prUrl, headSha, sizeFacts, integrityFacts } = fixtures;
 const config = await loadConfig({ root: fileURLToPath(new URL('../lib/fixtures/config-root/', import.meta.url)) });
 
-const ownerLine = (line) => `Or owner: approve the current head in a new review with the line \`${line}\`. An edited review does not count.`;
+const ownerLine = (line) => `Or ask the owner to approve the current head in a new review with the line \`${line}\`. An edited review does not count.`;
 const listing = (files) => ({ files, changedFiles: files.length });
 const kindsAndSteps = (result) => result.failures.map((failure) => [failure.kind, failure.next]);
 
@@ -49,6 +50,7 @@ for (const { name, evaluate, legacy, facts, items } of GUARDED) {
       const result = judge(null, { ...facts, validLabels });
       assert.equal(result.conclusion, 'fail');
       assert.ok(result.failures.every((failure) => failure.kind === name && failure.item === prUrl && failure.next));
+      result.failures.forEach(assertVoice);
     }
   });
 
@@ -118,7 +120,7 @@ test('no exception lifts the sync cap', () => {
   const result = evaluateSize({ ...sizeFacts, pair, ...listing([]) }, config, { exception, prUrl });
   assert.equal(result.conclusion, 'fail');
   assert.equal(result.failures[0].why, 'No exception lifts this size cap.');
-  assert.doesNotMatch(result.failures[0].next, /owner/i);
+  assert.doesNotMatch(result.failures[0].next, /ask the owner|exception:/i);
   assert.equal(evaluateIntegrity({ ...integrityFacts, pair, files: [] }, config, { exception: null, prUrl }).failures[0].kind, 'integrity-unread');
 });
 
@@ -137,7 +139,7 @@ test('integrity NEXT fits the violation', () => {
   assert.ok(suppressed.next.startsWith('Remove the added suppression') && suppressed.next.endsWith(ownerLine('integrity-exception: src/b.js')), suppressed.next);
   const omitted = { ...integrityFacts, ...listing([{ ...integrityFacts.files[2], patch: null }]) };
   const [failure] = evaluateIntegrity(omitted, config, { exception: null, prUrl }).failures;
-  assert.equal(failure.next, `Split the change so that GitHub shows the patch. ${ownerLine('integrity-exception: src/c.js')}`);
+  assert.equal(failure.next, `Split the change so that GitHub shows the patch. ${NEW_HEAD_STEP} ${ownerLine('integrity-exception: src/c.js')}`);
 });
 
 test('a renamed guarded file is recorded and shown with both paths', () => {
@@ -152,7 +154,7 @@ test('an exception line holds the whole item, or NEXT says why there is none', (
   const long = `scripts/${'a'.repeat(220)}.test.mjs`;
   assert.ok(nextFor({ filename: long }).endsWith(ownerLine(`integrity-exception: ${long}`)));
   assert.ok(nextFor({ status: 'renamed', previousFilename: long, filename: 'src/a.js' }).endsWith(ownerLine(`integrity-exception: ${long} -> src/a.js`)));
-  for (const filename of ['`', '\n', '$', '|', '<', '\\'].map((character) => `scripts/a${character}b.test.mjs`)) assert.match(nextFor({ filename }), /^(?!.*Or owner).*No integrity-exception line can be printed/);
+  for (const filename of ['`', '\n', '$', '|', '<', '\\'].map((character) => `scripts/a${character}b.test.mjs`)) assert.match(nextFor({ filename }), /^(?!.*Or ask the owner).*No integrity-exception line can be printed/);
 });
 
 test('deleted lines of a guarded file whose patch GitHub omitted cannot be verified', () => {
@@ -163,13 +165,19 @@ test('deleted lines of a guarded file whose patch GitHub omitted cannot be verif
       const file = { ...lost, patch, ...change };
       const { failures } = judge(file);
       assert.equal(failures.length, 1, JSON.stringify(file));
-      assert.equal(failures[0].what, `\`${file.filename}: patch omitted by GitHub, cannot verify (+${file.additions} -${file.deletions}).\``);
+      assert.equal(failures[0].what, `Test integrity: \`${file.filename}: patch omitted by GitHub, cannot verify (+${file.additions} -${file.deletions}).\``);
       assert.match(failures[0].next, /^Split the change so that GitHub shows the patch/);
     }
     assert.equal(judge({ ...lost, patch }, { ...fixtures.exception, items: [lost.filename] }).conclusion, 'pass');
     assert.equal(judge({ ...lost, patch, filename: 'src/a.js' }).conclusion, 'pass');
   }
   assert.equal(judge({ ...lost, patch: '-// a comment' }).conclusion, 'pass');
+});
+
+test('#575 AC1: a list that GitHub never completes asks for a smaller PR, not only for a re-run', () => {
+  const unread = (changedFiles) => evaluateSize({ ...sizeFacts, changedFiles }, config, { exception: null, prUrl }).failures[0];
+  assert.equal(unread(3000).next, RERUN_STEP);
+  assert.match(unread(3001).next, /^Split the PR/);
 });
 
 test('a list of changed files that is not complete is unread, except for the size of a clean sync', () => {

@@ -68,7 +68,8 @@ test('a Dependabot PR is refused unless its base is main', () => {
   assert.match(failure.next, /gh pr edit https:\S+\/pull\/7 --base main/);
   assert.equal(base({ kind: 'dependabot', pr: { ...pr, baseRef: 'main' }, files: undefined }).conclusion, 'pass');
   assert.match(base({ kind: 'unknown' }).failures[0].next, /--base main/);
-  const [stray] = base({ kind: 'unknown', isReleaseApp: true }).failures;
+  assert.deepEqual(base({ kind: 'unknown', isRetargeted: true }).failures, []);
+  const [stray] = base({ kind: 'unknown', isReleaseApp: true, isRetargeted: true }).failures;
   assert.match(stray.what, /release App .*`issue\/5` into `epic\/3`/);
   assert.match(stray.next, /token\.mjs exec -- gh pr close https:\S+\/pull\/7/);
 });

@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { assertVoice } from './assert-voice.mjs';
 import { RERUN_STEP } from './guidance.mjs';
 import { readFile } from 'node:fs/promises';
 import { evaluateChecks } from './checks.mjs';
@@ -25,13 +26,18 @@ for (const { description, runs, kind, text } of fixtures.checkCases) {
     const [failure] = result.failures;
     assert.ok(`${failure.what} ${failure.why} ${failure.next}`.includes(text), JSON.stringify(failure));
     assert.equal(failure.item, prUrl);
+    assertVoice(failure);
   });
 }
 
 test('no configured check fails, and each unmet one fails on its own', () => {
   assert.equal(checks({}).failures.length, 2);
   assert.equal(checks({ config: { checks: { required: [] } } }).failures[0].kind, 'checks-unconfigured');
-  assert.equal(checks({ config: {} }).failures[0].kind, 'checks-unconfigured');
+  const [unset] = checks({ config: {} }).failures;
+  assert.equal(unset.kind, 'checks-unconfigured');
+  // #575 AC1: Gate refuses the PR that fills the list as well.
+  assert.match(unset.next, /^Ask the owner to merge a PR that .*ruleset bypass: .* If the ruleset has no bypass, ask them to disable it .* enable it again\. Re-run Gate/);
+  assertVoice(unset);
 });
 
 // One entry per malformed form; a sparse list and an array where text belongs are among them.

@@ -4,7 +4,7 @@ import { isTrustedAuthor, resolveActor, sameLogin } from '../lib/trust.mjs';
 import { approvalProblem } from './approvals.mjs';
 import { gateResult } from './evaluate.mjs';
 import { isList, isNullOr, isSha, isText, isTime, requirePrUrl } from './facts.mjs';
-import { RERUN_STEP, createFailure, quote } from './guidance.mjs';
+import { RERUN_STEP, createFailure, quote, retargetStep, thenPushed } from './guidance.mjs';
 import { CODE, SEEN, viewLines } from './visibility.mjs';
 
 const DEPENDABOT = 'dependabot[bot]';
@@ -14,7 +14,7 @@ const PLAN_WRITERS = ['plan', 'sync'];
 const KINDS = ['main', 'dependabot', 'release', 'child'];
 const REVIEWED_KINDS = ['main', 'dependabot'];
 const COMMON_EVALUATORS = ['base', 'metadata', 'approvals', 'checks', 'size', 'integrity'];
-const MAX_LISTED_COMMITS = 250;
+export const MAX_LISTED_COMMITS = 250;
 const MINOR_UPDATES = ['patch', 'minor'];
 const FIXED_PATHS = ['/.github/', '/.groundwork/', '/docs/plans/', 'AGENTS.md', 'CODEOWNERS'];
 const SEGMENT = String.raw`(?!\.{1,2}(?:/|$))(?:[^/*?\[\]{}\\!]|\*(?!\*))+`;
@@ -51,7 +51,7 @@ function dependabotBaseProblems({ kind, pr, prUrl }) {
     kind: 'base-dependabot',
     what: `Dependabot PR targets ${quote(pr.baseRef)}, not main`,
     why: 'Dependency updates go to main, also when they close a Chore of an Epic.',
-    next: `node scripts/agent/token.mjs exec -- gh pr edit ${prUrl} --base main`,
+    next: retargetStep(prUrl, 'main'),
   }];
 }
 
@@ -79,11 +79,11 @@ function planProblems({ kind, pair, pr, files }) {
     kind: 'base-plan',
     what: `A PR into ${quote(pr.baseRef)} changes plan file ${quote(name)}`,
     why: 'Only plan/E edits a plan file, and sync/E brings it from main.',
-    next: `Restore that file as ${quote(pr.baseRef)} has it and push, or change the plan through ${quote(`plan/${epicOf(pr.baseRef) ?? PLAN_FILE.exec(name)[1]}`)}.`,
+    next: thenPushed(`Restore that file as ${quote(pr.baseRef)} has it and push, or change the plan through ${quote(`plan/${epicOf(pr.baseRef) ?? PLAN_FILE.exec(name)[1]}`)}.`),
   }));
 }
 
-function kindProblems({ kind, isReleaseApp: byReleaseApp, pr, prUrl }) {
+function kindProblems({ kind, isRetargeted, isReleaseApp: byReleaseApp, pr, prUrl }) {
   if (KINDS.includes(kind)) return [];
   if (byReleaseApp) return [{
     kind: 'base-release',
@@ -91,11 +91,12 @@ function kindProblems({ kind, isReleaseApp: byReleaseApp, pr, prUrl }) {
     why: 'It is trusted only for release PRs: from a release-please branch of this repository into main.',
     next: `Close it with \`node scripts/agent/token.mjs exec -- gh pr close ${prUrl}\`.`,
   }];
+  if (isRetargeted) return [];
   return [{
     kind: 'base-kind',
     what: `Gate has no rules for a PR into ${quote(pr.baseRef)}`,
     why: 'Only release, Dependabot, epic child and main PRs are accepted.',
-    next: `node scripts/agent/token.mjs exec -- gh pr edit ${prUrl} --base main`,
+    next: retargetStep(prUrl, 'main'),
   }];
 }
 

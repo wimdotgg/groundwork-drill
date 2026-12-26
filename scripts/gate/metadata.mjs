@@ -4,7 +4,7 @@ import { ISSUE_TYPES, isHotfixLane, isStandaloneTask, normalizeIssueBody } from 
 import { parseSections } from '../lib/markdown.mjs';
 import { gateResult } from './evaluate.mjs';
 import { sameLogin } from '../lib/trust.mjs';
-import { RERUN_STEP, createFailure, quote } from './guidance.mjs';
+import { NEW_HEAD_STEP, RERUN_STEP, createFailure, quote, retargetStep, thenPushed, thenRerun } from './guidance.mjs';
 
 const MERGE_GROUP_EVENT = 'merge_group';
 const EPIC_HEAD = /^epic\/([1-9]\d*)$/;
@@ -22,15 +22,15 @@ const numberOr = (value, fallback) => (Number.isInteger(value) ? value : fallbac
 const prNumber = (facts) => numberOr(facts.pr?.number, 'N');
 const issueNumber = (facts) => numberOr(facts.issue?.number, 'N');
 const rerun = () => RERUN_STEP;
-const thenRerun = (sentence) => `${sentence} ${RERUN_STEP}`;
-const followWhat = () => 'Do what WHAT says, then push.';
+const followWhat = () => thenPushed('Do what WHAT says, then push.');
 const editWhat = () => 'Edit the PR title or body as WHAT says.';
 const pairEpic = (facts) => numberOr(facts.pair?.epic, 'E');
 const EVIDENCE_WHY = 'Every acceptance criterion needs substantive evidence.';
 const STATE_WHY = 'A ready PR needs a complete State section supported by evidence.';
 const CHECKPOINT = '`node scripts/agent/token.mjs exec -- node scripts/agent/checkpoint.mjs --session <id>`';
 const TITLE_WHY = 'The squash title must be a Conventional Commit that fits the linked issue.';
-const FORK_NEXT = 'Open a replacement PR from a branch in this repository that closes an issue with `Closes #N`.';
+// Two open PRs on one head are refused, so the old one is closed first.
+const FORK_NEXT = 'Close this PR, then open a new one from a branch in this repository that closes an issue with `Closes #N`.';
 
 function nearestEpic(issue) {
   return issue?.ancestors.find((ancestor) => ancestor.type === 'Epic') ?? null;
@@ -52,7 +52,15 @@ function expectedBase(facts) {
 function retarget(facts) {
   const pairBase = facts.pair?.kind === 'landing' ? 'main' : `epic/${epicNumber(facts)}`;
   const base = facts.pair ? pairBase : expectedBase(facts);
-  return `Run \`node scripts/agent/token.mjs exec -- gh pr edit ${prNumber(facts)} --base ${base}\`.`;
+  return retargetStep(prNumber(facts), base);
+}
+
+// A merged plan moves the head of a landing; for any other PR only the facts change.
+const thenJudged = (facts, step) => thenRerun(facts.pair?.kind === 'landing' ? `${step} ${NEW_HEAD_STEP}` : step);
+
+function planNext(facts) {
+  const epic = epicNumber(facts);
+  return thenJudged(facts, `Ask the owner to approve the current head of the open plan/${epic} PR into epic/${epic}, or of a new one that changes docs/plans/${epic}.md, then merge it.`);
 }
 
 function acceptanceNext(facts) {
@@ -76,7 +84,7 @@ export const ERROR_ROWS = [
     (facts) => (sameLogin(facts.pr?.headRepo, facts.repo) ? 'Ask the owner to re-apply no-issue to this PR after its latest push or reopen.' : FORK_NEXT)],
   [/^Dependabot (?:exemption|update) refused: every commit /, 'dependabot-commit',
     'The PR of a bot is exempt only for what that bot wrote and pushed itself.',
-    () => 'Move that change to its own PR with an issue; then the owner comments `@dependabot rebase` on this PR so that Dependabot rebuilds its branch, or `@dependabot recreate` when it will not rebase an edited one.'],
+    () => thenPushed('Move that change to its own PR with an issue. Ask the owner to comment `@dependabot rebase` on this PR so that Dependabot rebuilds its branch, or `@dependabot recreate` when it will not rebase an edited one.')],
   [/^Dependabot (?:exemption|update) refused:/, 'dependabot-exemption',
     'Only dependabot[bot] minor or patch updates with valid trailers receive the exemption.',
     () => 'Edit the PR body to add one `Closes #N` for an open Chore issue.'],
@@ -88,7 +96,7 @@ export const ERROR_ROWS = [
   [/^Issue #\d+ is in the adoption baseline$/, 'issue-baselined', 'A baselined issue stays untouched until it is picked up.', () => thenRerun(PICK_UP_STEP)],
   [/^Epic #\d+ is in the adoption baseline$/, 'epic-baselined', 'A baselined Epic approves no work until it is picked up.', () => thenRerun(PICK_UP_STEP)],
   [/^Issue #\d+ is not open$/, 'issue-closed', 'A PR cannot close an issue that is already closed.',
-    (facts) => thenRerun(`Reopen issue #${issueNumber(facts)}, or change the PR to close an open issue.`)],
+    (facts) => thenRerun(`Reopen issue #${issueNumber(facts)}, or close this PR and open a new one from the branch of an open issue.`)],
   [/^Issue #\d+ (?:has no issue type|has unsupported type)/, 'issue-type',
     'The linked issue needs a supported type that matches its work.',
     (facts) => thenRerun(`Run \`node scripts/agent/token.mjs exec -- gh issue edit ${issueNumber(facts)} --type <Feature|Bug|Chore|Spike>\` with the type that matches the work.`)],
@@ -97,7 +105,7 @@ export const ERROR_ROWS = [
   [/^Issue #\d+ body is invalid:/, 'issue-body', 'The linked issue body violates the existing issue contract.',
     (facts) => thenRerun(`Edit issue #${issueNumber(facts)} to fix the exact body error quoted in WHAT.`)],
   [/^Issue #\d+ was authored by /, 'issue-author', 'Only trusted issues authorize repository changes.',
-    () => 'Ask a trusted author to recreate the report as an issue, then reference that issue in the PR body.'],
+    () => 'Ask a trusted author to recreate the report as an issue, then close this PR and open a new one from the branch of that issue.'],
   [/^Issue #\d+ has no ancestor epic/, 'issue-acceptance',
     'The linked issue has not met the acceptance rule for its place in the hierarchy.', acceptanceNext],
   [/^Issue #\d+ is blocked by open /, 'issue-blocked', 'Open blockers prevent this task from landing.',
@@ -107,9 +115,9 @@ export const ERROR_ROWS = [
   [/^A Dependabot PR must close/, 'dependabot-issue', 'A non-exempt Dependabot PR must trace to a Chore issue.',
     () => 'Edit the PR body to close an open Chore issue instead of the current issue.'],
   [/^Branch `[^`]+` must be /, 'branch-name', 'The head branch must match the linked issue.',
-    (facts) => `Open a replacement PR from branch \`issue/${issueNumber(facts)}\` containing the same commits.`],
+    (facts) => `Close this PR, then open a new one from branch \`issue/${issueNumber(facts)}\` with the same commits.`],
   [/^Head repository /, 'fork-head', 'Groundwork does not accept fork heads for trusted branch claims.',
-    () => 'Open a replacement PR from a branch in this repository containing the same commits.'],
+    () => 'Close this PR, then open a new one from a branch in this repository containing the same commits.'],
   [/^Title .* is not a Conventional Commit$/, 'pr-title', TITLE_WHY,
     () => 'Rewrite the PR title as type(optional-scope): summary using the linked issue type.'],
   [/^Title .* contains a closing keyword: remove it$/, 'pr-title', TITLE_WHY,
@@ -131,15 +139,14 @@ export const ERROR_ROWS = [
   [/^## State has missing or empty fields/, 'state-section', STATE_WHY,
     () => `Keep a numeric checkpoint in the ## State heading, give every State field a text value under "fields" and a "journal" in .artifacts/checkpoint.json, then run ${CHECKPOINT}.`],
   [/^Spike PR must add/, 'spike-files', 'A Spike delivers exactly one decision record.',
-    () => 'Make the single docs/decisions/N-<slug>.md addition named in WHAT the only change, then push.'],
+    () => thenPushed('Make the single docs/decisions/N-<slug>.md addition named in WHAT the only change, then push.')],
   [/^Sync merge was not measured/, 'sync-unread', 'The sync merge could not be measured.', rerun],
   [/^Sync changed non-conflicted /, 'sync-conflict', 'The sync branch or its conflict declarations need repair.', followWhat],
   [/^Sync conflict `/, 'sync-conflict', 'The sync branch or its conflict declarations need repair.', editWhat],
   [/^Sync (?:conflict resolutions |has )/, 'sync-limit', 'The sync conflict resolutions exceed a size limit.',
-    () => 'Reduce the conflict resolutions below the limit named in WHAT, or split the Epic work, then push.'],
+    () => thenPushed('Reduce the conflict resolutions below the limit named in WHAT, or split the Epic work, then push.')],
   [/^Landing merged child PRs were not read/, 'landing-unread', 'Merged child PRs could not be read.', rerun],
-  [/^Landing requires /, 'landing-plan', 'An Epic landing needs its plan file at the head SHA.',
-    (facts) => `Merge the plan/${pairEpic(facts)} PR into epic/${pairEpic(facts)}.`],
+  [/^Landing requires /, 'landing-plan', 'An Epic landing needs its plan file at the head SHA.', planNext],
   [/^Landing title `/, 'landing-title', 'The landing title must represent every merged child.', editWhat],
   [/^Child PR #/, 'child-title', 'Every merged child title must be a Conventional Commit.',
     () => thenRerun('Set the child PR title named in WHAT to a Conventional Commit, and update the landing title if its rank changes.')],
@@ -151,9 +158,9 @@ export const ERROR_ROWS = [
   [/^Pair body needs exactly one line/, 'pair-body', 'The pair needs one visible Epic reference.',
     (facts) => `Edit the PR body to contain exactly one visible line \`Epic: #${numberOr(facts.pair?.epic, 'E')}\`.`],
   [/^Plan PR must/, 'plan-files', 'A plan PR may change only its Epic plan file.',
-    (facts) => `Make docs/plans/${pairEpic(facts)}.md the only changed file, added or modified, then push.`],
+    (facts) => thenPushed(`Make docs/plans/${pairEpic(facts)}.md the only changed file, added or modified, then push.`)],
   [/^Epic #\d+ was not found/, 'epic-missing', 'The head branch names no existing Epic.',
-    () => 'Fix the head branch so that it names an existing Epic, in a replacement PR.'],
+    () => 'Close this PR, then open a new one from a branch that names an existing Epic.'],
   [/^Epic #\d+ is not open$/, 'epic-closed', 'A closed Epic cannot accept work on its child issues.',
     (facts) => thenRerun(`Ask the owner to reopen Epic #${epicNumber(facts)}.`)],
   [/^Epic #\d+ is not open/, 'epic-closed', 'A closed Epic cannot accept pair work.',
@@ -161,20 +168,20 @@ export const ERROR_ROWS = [
   [/^Issue #\d+ must have type Epic/, 'epic-type', 'The pair must reference an Epic issue.',
     (facts) => thenRerun(`Run \`node scripts/agent/token.mjs exec -- gh issue edit ${pairEpic(facts)} --type Epic\`.`)],
   [/^Epic #\d+ was authored/, 'epic-author', 'Only a trusted Epic authorizes pair work.',
-    () => 'Ask a trusted author to recreate the Epic, then correct the pair head branch.'],
+    () => 'Ask a trusted author to recreate the Epic, then close this PR and open a new one from the branch that names it.'],
   [/^Epic #\d+ needs its own valid accepted label/, 'epic-acceptance', 'The Epic itself needs owner acceptance.',
     (facts) => thenRerun(`Ask the owner to apply the accepted label to Epic #${pairEpic(facts)}.`)],
   [/^Epic #\d+ body is invalid/, 'epic-body', 'The Epic body violates the issue contract.',
     (facts) => thenRerun(`Edit Epic #${pairEpic(facts)} to fix the exact body error quoted in WHAT.`)],
-  [/^Epic #\d+ has no owner-approved plan/, 'epic-plan', 'An unlisted Epic needs an owner-approved merged plan.',
-    (facts) => thenRerun(`Ask the owner to approve and merge plan/${epicNumber(facts)} for Epic #${epicNumber(facts)}.`)],
+  [/^Epic #\d+ has no owner-approved plan/, 'epic-plan', 'An unlisted Epic needs an owner-approved merged plan.', planNext],
   [/^Epic #\d+ has open plan PR/, 'epic-plan', 'An unlisted Epic cannot have another open plan PR.',
-    (facts) => thenRerun(`Finish plan PR #${numberOr(facts.gate?.epicPlan?.openPlanPr, 'N')}: get the owner's approval and merge it into epic/${epicNumber(facts)}.`)],
+    (facts) => thenJudged(facts, `Ask the owner to approve the current head of plan PR #${numberOr(facts.gate?.epicPlan?.openPlanPr, 'N')}, then merge it into epic/${epicNumber(facts)}.`)],
   [/^Base epic\/\d+ has no open /, 'open-epic-prs', 'An unlisted Epic branch needs an open landing or plan PR.',
     (facts) => thenRerun(`Open the draft landing or plan PR for ${quote(facts.pr.baseRef)}.`)],
   [/^Landing PR #\d+ is missing recorded owner exceptions:/, 'owner-exceptions',
     'An issue/L landing needs current-head owner size and integrity exceptions.',
-    (facts) => thenRerun(`Ask the owner to approve the current head of PR #${prNumber(facts)} in a review with the line \`size-exception: LINES/FILES\` and a line \`integrity-exception: PATH\` for every refused file; the size and integrity refusals of the same Gate result give the exact values.`)],
+    (facts) => `Ask the owner to approve the current head of PR #${prNumber(facts)} in a new review with the line \`size-exception: LINES/FILES\` and a line \`integrity-exception: PATH\` for every refused file. An edited review does not count. `
+      + 'The size and integrity refusals of this result give the values. Where there is none, write the changed lines and files of the PR, and `none` as PATH.'],
   [/^Issue #\d+ has \d+ sub-issues;/, 'grouping-issue', 'A grouping issue cannot be closed by a task PR.',
     () => 'Close this PR and claim one leaf sub-issue on its own issue/N branch instead.'],
 ];

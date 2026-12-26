@@ -7,6 +7,7 @@ import { loadConfig } from '../lib/config.mjs';
 import { createClient } from '../lib/github.mjs';
 import { addMarker } from '../lib/markdown.mjs';
 import { compareStates, loadDesiredState } from '../lib/settings.mjs';
+import { NEW_HEAD_STEP } from './guidance.mjs';
 import { run } from './sweep.mjs';
 
 const ROOT = fileURLToPath(new URL('../../', import.meta.url));
@@ -140,9 +141,9 @@ const minutesAgo = (minutes) => new Date(Date.now() - minutes * 60_000).toISOStr
 const W = 'node scripts/agent/token.mjs exec --';
 const LOST = `Run \`${W} gh pr close 7 && ${W} gh pr reopen 7\` to start a new event.`;
 const RERUN = `Run \`${W} gh run rerun 60\`.`;
-const RESTORE = `Restore \`${SIGNAL_PATH}\` from the base \`main\` and push it.`;
+const RESTORE = `Restore \`${SIGNAL_PATH}\` from the base \`main\` and push it. ${NEW_HEAD_STEP}`;
 const UNREAD_NEXT = 'Re-run Gate with the command it prints under its result, or re-run the gate-signal job from the Checks tab of this PR.';
-const MERGE = 'Merge the base `main` into the branch of this PR, resolve the conflicts and push it.';
+const MERGE = `Merge the base \`main\` into the branch of this PR, resolve the conflicts and push it. ${NEW_HEAD_STEP}`;
 
 test('a head without a result gets one failing keeper check that names what is missing, never a pass', async () => {
   const shadow = ['Gate (shadow)', 'neutral'];
@@ -162,13 +163,13 @@ test('each cause of a missing result has its own next step, and a judgement that
   const files = (file) => ({ ...withRuns(), 'pulls/7/files': [{ filename: 'docs/a.md', ...file }] });
   const mergeable = [null, false];
   const slow = () => ({ ...PULLS[0], mergeable: mergeable.shift() });
-  const approve = `The owner opens ${signalRun().html_url}, reads the workflow changes of this PR and approves the workflows to run.`;
+  const approve = `Ask the owner to open ${signalRun().html_url}, read the workflow changes of this PR and approve the workflows to run.`;
   // The merge commit of a PR; the answer is what GitHub gives for the signal file there, 404 without one.
   const merged = (answer, change) => ({ change: { created_at: minutesAgo(31), merge_commit_sha: '7'.repeat(40), ...change },
     routes: { ...withRuns(), [`contents/${SIGNAL_PATH}?ref=${'7'.repeat(40)}`]: answer } });
   const rows = [
     ['merge commit without the signal, at once', merged(null, { created_at: minutesAgo(1) }), 'signal-outdated', `Run \`${W} gh pr update-branch 7\`.`],
-    ['Dependabot PR without the signal', merged(null, { user: { login: 'dependabot[bot]' } }), 'signal-outdated', 'The owner comments `@dependabot rebase` on this PR.'],
+    ['Dependabot PR without the signal', merged(null, { user: { login: 'dependabot[bot]' } }), 'signal-outdated', `Ask the owner to comment \`@dependabot rebase\` on this PR. ${NEW_HEAD_STEP}`],
     ['merge commit with the signal', merged({ type: 'file' }), 'signal-lost', LOST], ['no merge commit', merged(null, { merge_commit_sha: null }), 'signal-lost', LOST],
     ['unread merge commit', merged(() => { throw new Error('down'); }), 'result-unread', UNREAD_NEXT],
     ['queued signal', { routes: withRuns(signalRun({ status: 'queued', conclusion: null })) }],

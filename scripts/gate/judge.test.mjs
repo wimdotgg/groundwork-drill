@@ -7,6 +7,7 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { loadConfig } from '../lib/config.mjs';
 import { createFixtureClient } from '../lib/github.mjs';
+import { assertVoice } from './assert-voice.mjs';
 import { judgePull } from './judge.mjs';
 import { readVerdict, textHash } from './post.mjs';
 
@@ -76,12 +77,13 @@ const landingRoutes = () => ({
 
 const findCleanUpdates = async () => ({ from: [], stop: { commit: HEAD, reason: 'an ordinary commit' } });
 
-async function judged(routes, { queuedBase, evaluators, calls = [], root = ROOT, env = {}, legacyEpics = config.legacyEpics } = {}) {
+async function judged(routes, { queuedBase, evaluators, calls = [], root = ROOT, env = {}, legacyEpics = config.legacyEpics, rules } = {}) {
   const client = createFixtureClient(routes, { onCall: (call) => calls.push(call) });
   const live = routes[PULL].data;
-  const context = { client, repo: { owner: 'wimdotgg', repo: 'groundwork' }, repoUrl: `https://github.com/${REPO}`, config: { ...config, legacyEpics }, root, env };
+  const context = { client, repo: { owner: 'wimdotgg', repo: 'groundwork' }, repoUrl: `https://github.com/${REPO}`, config: { ...config, legacyEpics, ...rules }, root, env };
   const subject = queuedBase ? { live, queuedBase } : { live, openPulls: routes[OPEN].data };
   const judgement = await judgePull(context, subject, { findCleanUpdates, ...evaluators });
+  judgement.failures.forEach(assertVoice);
   // What post.mjs accepts, once main.mjs has added its own fields.
   const verdict = { version: 1, mode: 'active', headSha: live.head.sha, moreFailures: 0, ...judgement };
   assert.ok(readVerdict(JSON.stringify(verdict), { mode: 'active' }), JSON.stringify(verdict));
@@ -155,6 +157,30 @@ test('an evaluator that throws is a refusal', async () => {
   assert.match(unreviewed.failures[0].why, /could not compute them; it stopped at `a{40}`: `broken`/);
 });
 
+test('#575 AC1, AC2: a child of an Epic with another base gets one command, to epic/E, and passes after it', async () => {
+  const wrong = await judged(childRoutes(livePull({ base: { ref: 'dev', sha: BASE } })));
+  assert.deepEqual([wrong.result, kinds(wrong)], ['fail', ['base-branch']]);
+  assert.match(wrong.failures[0].next, /^Run `node scripts\/agent\/token\.mjs exec -- gh pr edit 7 --base epic\/3`\. Then close and reopen the PR/);
+  assert.deepEqual(kinds(await judged(childRoutes())), []);
+});
+
+test('#575 AC1: what a re-run would repeat has a repair, and the repair ends the refusal', async () => {
+  const rules = { issueTypeLabels: { bug: 'Bug', chore: 'Chore' } };
+  const labelled = (...names) => ({ [one('issues/5')]: ok(issue(5, { type: null, labels: ['size:S', ...names].map((name) => ({ name })) })) });
+  const commits = (count) => ({ [list('pulls/7/commits')]: ok(Array(count).fill({ author: { login: AGENT }, commit: { message: 'chore: x' } })) });
+  const closed = (time) => ({ [list('pulls', 'head=wimdotgg:issue/5&state=closed&')]: ok([{ number: 6, closed_at: time }]) });
+  for (const [broken, repaired, kind, next] of [
+    [labelled('bug', 'chore'), labelled('chore'), 'metadata-unread', /^Give that issue .*exactly one .* Re-run Gate /],
+    [{ [FILES]: ok(Array(3000).fill(file())), [PULL]: ok(livePull({ changed_files: 3001 })) }, {}, 'size-unread', /^Split the PR: .* new head needs/],
+    [commits(250), commits(249), 'approval-unread', /^Close this PR and open a new one for a new issue.*fewer than 250/],
+    [closed('2026-01-04T00:00:00Z'), closed(OPENED), 'check-missing', /^Close and reopen the PR/],
+  ]) {
+    const refused = await judged({ ...mainRoutes(), ...broken }, { rules });
+    assert.match(refused.failures.find((failure) => failure.kind === kind)?.next, next);
+    assert.deepEqual(kinds(await judged({ ...mainRoutes(), ...repaired }, { rules })), [], kind);
+  }
+});
+
 const mergeBase = { [one(`compare/${BASE}...${HEAD}`)]: ok({ merge_base_commit: { sha: OTHER } }) };
 const blobAt = (name, sha) => ({ ...mergeBase, [one(`contents/${name}?ref=${OTHER}`)]: ok({ sha }) });
 const unshown = (changes) => file({ filename: 'scripts/x.test.mjs', additions: 0, patch: undefined, ...changes });
@@ -168,7 +194,9 @@ test('a PR edited between two reads, a moved queue base and a hidden change of a
   const client = createFixtureClient(drafted);
   const context = { client, repo: { owner: 'wimdotgg', repo: 'groundwork' }, repoUrl: `https://github.com/${REPO}`, config, root: ROOT, env: {} };
   assert.ok(kinds(await judgePull(context, { live: livePull(), openPulls: [] }, { findCleanUpdates })).includes('pull-changed'));
-  assert.deepEqual(kinds(await judged(mainRoutes(), { queuedBase: 'epic/3' })), ['merge-group-base']);
+  const requeue = await judged(mainRoutes(), { queuedBase: 'epic/3' });
+  assert.deepEqual(kinds(requeue), ['merge-group-base']);
+  assert.match(requeue.failures[0].next, /enqueue it again, so that the queue builds on `main`/);
   for (const status of ['modified', 'changed']) {
     const routes = withFile(unshown({ status }), blobAt('scripts/x.test.mjs', HEAD));
     assert.ok(kinds(await judged(routes)).includes('integrity'), status);
@@ -221,6 +249,7 @@ test('#588 AC6: unread branch activity refuses only a PR that needs an approval 
   const guarded = await withApproval('wianvdm', { filename: 'AGENTS.md' });
   assert.deepEqual(kinds(guarded), ['approval-protected']);
   assert.match(guarded.failures[0].why, /could not be read from the branch activity/);
+  assert.match(guarded.failures[0].next, /^Re-run Gate/);
 });
 
 test('#588 AC6: a refusal that rests on an exception nobody could weigh asks for a new run, not for the exception again', async () => {
@@ -238,6 +267,17 @@ test('#588 AC6: a refusal that rests on an exception nobody could weigh asks for
   for (const [login, line, extra] of [['stranger', 'size-exception: 500/1'], ['wianvdm', 'size-exception: 500/1', { commit_id: null }], ['wianvdm', 'size-exception: 499/1'], ['wianvdm', '']]) {
     const { failures: [failure] } = await guarded(login, line, large, extra);
     assert.match(failure.next, /^Split the PR/, `${login} ${line}`);
+  }
+});
+
+test('#575 AC1: a landing whose owner exceptions nobody could weigh asks for a new run, not for the exceptions again', async () => {
+  const label = { name: 'accepted' };
+  const landing = (lines) => ({ ...childRoutes(livePull()), [one('issues/5')]: ok(issue(5, { body: taskBody('E1').replace('## Touches\ntext', '## Touches\n- lands epic/3') })),
+    [one('issues/3')]: ok({ ...epic, labels: [label] }), [list('issues/3/timeline')]: ok([{ event: 'labeled', label, actor: { login: 'wianvdm' }, created_at: OPENED }]),
+    [list('issues/3/sub_issues')]: ok([issue(5)]), [REVIEWS]: ok([reviewed, review('wianvdm', 'APPROVED', lines)]) });
+  for (const [lines, next] of [['size-exception: 1/1\nintegrity-exception: none', /^Re-run Gate/], ['', /^Ask the owner to approve/]]) {
+    const { failures } = await judged(landing(lines), { legacyEpics: [3] });
+    assert.match(failures.find((failure) => failure.kind === 'owner-exceptions').next, next, lines);
   }
 });
 

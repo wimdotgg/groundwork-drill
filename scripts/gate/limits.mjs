@@ -3,14 +3,14 @@ import { evaluate as evaluateTestIntegrity } from '../ci/test-integrity.mjs';
 import { normalizeLabel, sameLogin } from '../lib/trust.mjs';
 import { gateResult } from './evaluate.mjs';
 import { isList, isNullOr, isSha, isText, requirePrUrl } from './facts.mjs';
-import { RERUN_STEP, createFailure, quote } from './guidance.mjs';
+import { NEW_HEAD_STEP, RERUN_STEP, SPLIT_LIST_STEP, createFailure, quote } from './guidance.mjs';
 import { SEEN, viewLines } from './visibility.mjs';
 
 const PULL_REQUEST_EVENT = 'pull_request';
 const READ_EVENTS = [PULL_REQUEST_EVENT, 'merge_group'];
 const SIZE_COUNTS_PATTERN = /^(\d+) changed lines across (\d+) files/;
 const INTEGRITY_LABEL = 'integrity-exception';
-const UNREAD_FACTS = 'The pull request event, head, changed files, labels, author or branch pair';
+const UNREAD_FACTS = 'The PR event, head, changed files, labels, author or branch pair';
 // The legacy message goes on to name the owner label, which does not pass Gate.
 const OMITTED_HELP_PATTERN = /^(.+?: patch omitted by GitHub, cannot verify \(\+\d+ -\d+\)\.).*/;
 // Matched in order: an added suppression line may quote any later problem text.
@@ -21,11 +21,12 @@ const INTEGRITY_NEXT_STEPS = [
   ['', 'Restore the guarded test, threshold or check named above and push.'],
 ];
 
-function unread(name, what, prUrl) {
-  const failure = { kind: `${name}-unread`, what: `${what} could not be read`, why: 'Gate never passes on missing evidence.', next: RERUN_STEP, item: prUrl };
+function unread(name, what, { changedFiles, prUrl }) {
+  const failure = { kind: `${name}-unread`, what: `${what} could not be read`, why: 'Gate never passes on missing evidence.', next: changedFiles > MAX_LISTED_FILES ? SPLIT_LIST_STEP : RERUN_STEP, item: prUrl };
   return gateResult(name, { failures: [createFailure(failure)] });
 }
 
+const MAX_LISTED_FILES = 3000;
 const FILE_STATUSES = ['added', 'removed', 'modified', 'renamed', 'copied', 'changed', 'unchanged'];
 // File types that are binary by nature: images, fonts, archives, media and PDF.
 const BINARY_FILE = /\.(?:png|jpe?g|gif|webp|avif|ico|bmp|tiff?|woff2?|ttf|otf|eot|zip|gz|tgz|bz2|xz|7z|tar|mp3|mp4|m4a|wav|ogg|webm|mov|pdf)$/i;
@@ -41,7 +42,7 @@ const isPair = (pair) => isList(pair?.contractErrors, isText) && isNullOr(pair.s
 export const isRecordable = (label, item) => !/[`\p{Cc}\p{Cf}\p{Bidi_Control}\u2028\u2029]|^\s|\s$/u.test(item) && viewLines(`${label}: ${item}`).every(({ view }) => view === SEEN);
 function ownerStep(label, item) {
   if (!isRecordable(label, item)) return `No ${label} line can be printed for ${quote(item)}: its name holds a character that GitHub may not show as plain text, such as a backtick, $, | or <. Restore the file, or rename it in its own PR first.`;
-  return `Or owner: approve the current head in a new review with the line \`${label}: ${item}\`. An edited review does not count.`;
+  return `Or ask the owner to approve the current head in a new review with the line \`${label}: ${item}\`. An edited review does not count.`;
 }
 
 function sizeCounts({ details }) {
@@ -90,7 +91,7 @@ function sizeFailures(legacy, { found, liftable, facts, config, label }) {
   return [{
     what: `PR is over the size limit: ${legacy.errors.join('; ')}`,
     why: liftable ? exception : 'No exception lifts this size cap.',
-    next: [`Split the PR to at most ${prChangedLines} changed lines and ${prFiles} files.`, liftable && ownerStep(label, found[0])].filter(Boolean).join(' '),
+    next: [`Split the PR to at most ${prChangedLines} changed lines and ${prFiles} files.`, NEW_HEAD_STEP, liftable && ownerStep(label, found[0])].filter(Boolean).join(' '),
   }];
 }
 
@@ -98,9 +99,9 @@ function integrityFailures(legacy, { found, liftable, facts, config, label }) {
   const itemOf = new Map(facts.files.flatMap((file) => integrityOf({ ...facts, files: [file] }, config).errors.map((problem) => [problem, itemFor(file)])));
   const why = `Only an owner review can record an integrity exception, with one line for every refused file: ${found.map(quote).join(', ')}.`;
   return legacy.errors.map((problem) => ({
-    what: quote(problem.replace(OMITTED_HELP_PATTERN, '$1')),
+    what: `Test integrity: ${quote(problem.replace(OMITTED_HELP_PATTERN, '$1'))}`,
     why,
-    next: [INTEGRITY_NEXT_STEPS.find(([marker]) => problem.includes(marker))[1], liftable && ownerStep(label, itemOf.get(problem))].filter(Boolean).join(' '),
+    next: [INTEGRITY_NEXT_STEPS.find(([marker]) => problem.includes(marker))[1], NEW_HEAD_STEP, liftable && ownerStep(label, itemOf.get(problem))].filter(Boolean).join(' '),
   }));
 }
 
@@ -137,7 +138,7 @@ function unreadList(rule, facts) {
 
 function evaluateGuarded(rule, facts, { config, exception, prUrl }) {
   const missing = readable(facts) ? unreadList(rule, facts) : UNREAD_FACTS;
-  if (missing) return unread(rule.name, missing, prUrl);
+  if (missing) return unread(rule.name, missing, { changedFiles: facts?.changedFiles, prUrl });
   // Labels never pass Gate; only the recorded exception does.
   const validLabels = facts.validLabels.filter((label) => normalizeLabel(label) !== rule.label);
   const guarded = { ...facts, validLabels };

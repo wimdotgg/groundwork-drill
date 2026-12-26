@@ -9,14 +9,14 @@ import { evaluateApprovals } from './approvals.mjs';
 import { evaluateChecks } from './checks.mjs';
 import { findCleanUpdates } from './clean-update.mjs';
 import { combineResults, gateResult } from './evaluate.mjs';
-import { RERUN_STEP, createFailure, quote } from './guidance.mjs';
+import { RERUN_STEP, createFailure, quote, stepAfterError } from './guidance.mjs';
 import { evaluateLanding } from './landing.mjs';
 import { evaluateIntegrity, evaluateSize } from './limits.mjs';
 import { evaluateMetadata } from './metadata.mjs';
 import { textHash } from './post.mjs';
 import { readDescendants, readEpicFacts } from './read-epic.mjs';
 import { readOpenPulls, readPullEvidence } from './read-pr.mjs';
-import { evaluateBase, isReleaseApp, neededApprovals, pullKind, recordedExceptions, requiredEvaluators } from './requirements.mjs';
+import { MAX_LISTED_COMMITS, evaluateBase, isReleaseApp, neededApprovals, pullKind, recordedExceptions, requiredEvaluators } from './requirements.mjs';
 import { evaluateReview } from './review.mjs';
 
 export const UNREAD_WHY = 'Gate never passes on missing evidence.';
@@ -25,6 +25,8 @@ const UNWEIGHED_WHY = 'The owner recorded an exception for this, but the branch 
 // A review whose edits are unread keeps its approval and records no exception. Without the activity an approval counts for nothing,
 // so only a rule that needs one refuses.
 const WARNING_FACTS = ['contentUnchanged', 'reviewEdits', 'reviewActivity'];
+// Both name the right base; the base rule knows only main.
+const RETARGETED = ['base-branch', 'pair-base'];
 const EVALUATORS = {
   evaluateBase, evaluateMetadata, evaluateApprovals, evaluateChecks, evaluateSize, evaluateIntegrity, evaluateReview, evaluateLanding,
   findCleanUpdates,
@@ -117,9 +119,10 @@ function factFindings({ live, queuedBase }, { evidence, collected, commits, epic
     ...(search.error ? [{ fact: 'clean-update', message: search.error.message }] : [])];
   const warnings = unread.filter(({ fact }) => WARNING_FACTS.includes(fact)).map(unreadText);
   const problems = unread.filter(({ fact }) => !WARNING_FACTS.includes(fact))
-    .map((entry) => ({ kind: `${entry.fact}-unread`, what: unreadText(entry) }));
+    .map((entry) => ({ kind: `${entry.fact}-unread`, what: unreadText(entry), next: stepAfterError(entry.message) }));
   if (queuedBase !== undefined && queuedBase !== live.base.ref) {
-    problems.push({ kind: 'merge-group-base', what: `The merge group builds on ${quote(queuedBase)}, but the PR targets ${quote(live.base.ref)}` });
+    problems.push({ kind: 'merge-group-base', what: `The merge group builds on ${quote(queuedBase)}, but the PR targets ${quote(live.base.ref)}`,
+      next: `Take the PR out of the merge queue and enqueue it again, so that the queue builds on ${quote(live.base.ref)}.` });
   }
   const seen = collected.metadata.value?.pr;
   // The legacy collector reads the PR again; an edit undone before posting would otherwise go unnoticed.
@@ -134,23 +137,24 @@ function judgedBy(name, prUrl, evaluate) {
     return evaluate();
   } catch (error) {
     const failure = { kind: `${name}-unread`, what: `The ${name} rule could not be judged: ${quote(error.message)}`,
-      why: UNREAD_WHY, next: RERUN_STEP, item: prUrl };
+      why: UNREAD_WHY, next: stepAfterError(error.message), item: prUrl };
     return gateResult(name, { failures: [createFailure(failure)] });
   }
 }
 
-// The exceptions that would count if the unread activity showed only the head. They lift nothing.
+// The reviews as they would count if the unread activity showed only the head. They lift nothing.
 // An approval without a commit names none: no activity can tell what the owner had in view.
-function unweighedExceptions(input, unread) {
+function unweighedInput(input, unread) {
   if (!unread.some(({ fact }) => fact === 'reviewActivity')) return null;
-  return recordedExceptions({ ...input, reviews: input.reviews?.map((review) => ({ ...review, givenFor: review.commitId === null ? null : [input.headSha] })) });
+  return { ...input, reviews: input.reviews?.map((review) => ({ ...review, givenFor: review.commitId === null ? null : [input.headSha] })) };
 }
 
-// Asking again for an exception that the owner has given leads nowhere, so a refusal that rests on it asks for a new run.
-function judgedLimit(evaluate, { exception, unweighed }) {
+// Asking again for what the owner has given leads nowhere, so a refusal that rests on it asks for a new run.
+function judgedLimit(evaluate, { exception, unweighed, why = UNWEIGHED_WHY }) {
   const result = evaluate(exception);
-  if (result.conclusion !== 'fail' || !unweighed || evaluate(unweighed).conclusion !== 'pass') return result;
-  return gateResult(result.name, { ...result, failures: result.failures.map((failure) => createFailure({ ...failure, why: UNWEIGHED_WHY, next: RERUN_STEP })) });
+  if (result.conclusion !== 'fail' || !unweighed) return result;
+  const lasting = evaluate(unweighed).failures.map((failure) => failure.kind);
+  return { ...result, failures: result.failures.map((failure) => (lasting.includes(failure.kind) ? failure : createFailure({ ...failure, why: why ?? failure.why, next: RERUN_STEP }))) };
 }
 
 async function evaluateAll(context, { subject, facts, evaluators }) {
@@ -173,11 +177,13 @@ async function evaluateAll(context, { subject, facts, evaluators }) {
   const isDependabotWork = kind === 'dependabot' && prMetadata.dependabotCommitsAreTrusted(commitAuthors ?? [], config);
   const given = { reviews: evidence.reviews, headSha, number: live.number, owner, cleanBaseUpdateFrom: clean.from, baseChangedAt: evidence.baseChangedAt };
   const exceptions = recordedExceptions(given);
-  const unweighed = unweighedExceptions(given, evidence.unread);
-  const metadataFacts = () => withGate(context, { prUrl, facts: withoutUpdates(valueOf(collected.metadata), updates), epic, exceptions });
+  const counted = unweighedInput(given, evidence.unread);
+  const unweighed = counted && recordedExceptions(counted);
+  const metadataFacts = (exception = exceptions) => withGate(context, { prUrl, facts: withoutUpdates(valueOf(collected.metadata), updates), epic, exceptions: exception });
   const judgeMetadata = (judged) => evaluators.evaluateMetadata(judged, config);
-  const metadata = safely('metadata', () => judgeMetadata(metadataFacts()));
+  const metadata = safely('metadata', () => judgedLimit((exception) => judgeMetadata(metadataFacts(exception)), { exception: exceptions, unweighed }));
   const landing = metadata?.landing;
+  const isRetargeted = metadata?.failures?.some((failure) => RETARGETED.includes(failure.kind)) === true;
   const pair = collected.metadata.value?.pair;
   // A list GitHub cut short is no list: base and approvals would miss the files that are not on it.
   const files = evidence.files?.length === evidence.changedFiles ? evidence.files : undefined;
@@ -194,25 +200,27 @@ async function evaluateAll(context, { subject, facts, evaluators }) {
   // The trailers of a commit that is not proven to be Dependabot's say nothing.
   const updateType = isDependabotWork ? prMetadata.dependabotUpdateType(live.title, live.body ?? '', commitMessages) : undefined;
   const results = [
-    safely('base', () => evaluators.evaluateBase({ kind, isReleaseApp: isReleaseApp(live.user?.login, config), pair, prUrl, files,
+    safely('base', () => evaluators.evaluateBase({ kind, isRetargeted, isReleaseApp: isReleaseApp(live.user?.login, config), pair, prUrl, files,
       pr: { number: live.number, headRef: live.head.ref, baseRef: live.base.ref } })),
     metadata,
-    safely('approvals', () => evaluators.evaluateApprovals({ ...reviews, owner, pr: { author: live.user?.login },
-      needed: neededApprovals({ kind, pair, landing, files, changedFiles: evidence.changedFiles,
-        codeowners: facts.codeowners, commitAuthors, updateType }, config) })),
+    safely('approvals', () => judgedLimit((input) => evaluators.evaluateApprovals({ ...reviews, reviews: input.reviews, owner, pr: { author: live.user?.login },
+      hasUnlistedCommits: commits.value?.commitAuthors.length >= MAX_LISTED_COMMITS,
+      // A PR of no known kind is refused for its base; what it needs is known once that is right.
+      needed: kind === 'unknown' ? [] : neededApprovals({ kind, pair, landing, files, changedFiles: evidence.changedFiles,
+        codeowners: facts.codeowners, commitAuthors, updateType }, config) }), { exception: given, unweighed: counted, why: null })),
     safely('checks', () => evaluators.evaluateChecks({ ...shared, runs: evidence.runs, config })),
     safely('size', () => judgedLimit((exception) => evaluators.evaluateSize(sizeFacts(), config, { exception, prUrl }),
       { exception: exceptions?.size, unweighed: unweighed?.size })),
     safely('integrity', () => judgedLimit((exception) => evaluators.evaluateIntegrity(integrityFacts(), config, { exception, prUrl }),
       { exception: exceptions?.integrity, unweighed: unweighed?.integrity })),
-    safely('review', () => evaluators.evaluateReview({ ...reviews, prKind: kind === 'dependabot' && !isDependabotWork ? 'main' : kind, footer: evidence.footer, session: evidence.session,
-      cleanUpdateStop: clean.stop })),
+    ...(kind === 'unknown' ? [] : [safely('review', () => evaluators.evaluateReview({ ...reviews, prKind: kind === 'dependabot' && !isDependabotWork ? 'main' : kind, footer: evidence.footer, session: evidence.session,
+      cleanUpdateStop: clean.stop }))]),
     safely('landing', () => evaluators.evaluateLanding({ ...below, landing, prUrl, epicBody: epic?.epicBody,
       plannedTasks: config.legacyEpics.includes(landing?.epic) ? null : epic?.epicPlan?.sequence,
       pr: { body: live.body ?? '' }, template: facts.template })),
   ];
   const { problems, warnings } = factFindings(subject, { ...facts, search });
-  const failures = problems.map((problem) => createFailure({ ...problem, why: UNREAD_WHY, next: RERUN_STEP, item: prUrl }));
+  const failures = problems.map((problem) => createFailure({ why: UNREAD_WHY, next: RERUN_STEP, item: prUrl, ...problem }));
   results.push(gateResult('facts', { failures, warnings }));
   return combineResults({ required: requiredEvaluators({ kind, landing }), results, item: prUrl });
 }

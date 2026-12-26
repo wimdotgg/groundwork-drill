@@ -3,7 +3,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { apiPath } from '../lib/github.mjs';
 import { isList, isNullOr, isText, isTime } from './facts.mjs';
 import { readGateResult } from './gate-result.mjs';
-import { RERUN_STEP, createFailure, quote } from './guidance.mjs';
+import { RERUN_STEP, createFailure, quote, thenPushed } from './guidance.mjs';
 import { UNREAD_WHY, judgePull, pullUrl } from './judge.mjs';
 import { TITLES, textHash } from './post.mjs';
 
@@ -77,14 +77,14 @@ async function causeWithoutSignal(context, live) {
   const base = quote(live.base.ref);
   if (await isConflicted(context, live)) {
     return { kind: 'signal-conflict', what: `${missing}: GitHub starts none for a PR with conflicts`,
-      next: `Merge the base ${base} into the branch of this PR, resolve the conflicts and push it.` };
+      next: thenPushed(`Merge the base ${base} into the branch of this PR, resolve the conflicts and push it.`) };
   }
   if (await touchesSignal(context, live)) {
     return { kind: 'signal-removed', what: `${missing}: this PR removes or changes ${quote(SIGNAL_PATH)}`,
-      next: `Restore ${quote(SIGNAL_PATH)} from the base ${base} and push it.` };
+      next: thenPushed(`Restore ${quote(SIGNAL_PATH)} from the base ${base} and push it.`) };
   }
   if (await isBeforeSignal(context, live)) {
-    const next = live.user?.login === DEPENDABOT ? 'The owner comments `@dependabot rebase` on this PR.' : `Run \`${WRAPPER} gh pr update-branch ${live.number}\`.`;
+    const next = live.user?.login === DEPENDABOT ? thenPushed('Ask the owner to comment `@dependabot rebase` on this PR.') : `Run \`${WRAPPER} gh pr update-branch ${live.number}\`.`;
     return { kind: 'signal-outdated', what: `${missing}: the PR was opened before that workflow reached its base, so its merge commit starts none`, next };
   }
   const reopen = ['close', 'reopen'].map((command) => `${WRAPPER} gh pr ${command} ${live.number}`).join(' && ');
@@ -95,7 +95,7 @@ function causeOfSignal(live, { id, conclusion, html_url: url }) {
   const missing = missingWhat(live);
   if (conclusion === 'action_required') {
     return { kind: 'signal-unapproved', what: `${missing}: gate-signal run ${id} waits for approval of the workflows of a fork`,
-      next: `The owner opens ${url}, reads the workflow changes of this PR and approves the workflows to run.` };
+      next: `Ask the owner to open ${url}, read the workflow changes of this PR and approve the workflows to run.` };
   }
   return { kind: 'result-missing', what: `${missing}: gate-signal run ${id} completed, but its judgement crashed or never started`,
     next: `Run \`${WRAPPER} gh run rerun ${id}\`.`, mayStillCome: true };
