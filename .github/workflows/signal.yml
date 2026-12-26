@@ -1,0 +1,11 @@
+name: signal
+on: [pull_request, pull_request_review, merge_group]
+permissions: {}
+jobs:
+  signal:
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_REF: ${{ github.event.pull_request.number || github.event.merge_group.head_sha }}
+        run: echo "$EVENT_NAME $EVENT_REF"
