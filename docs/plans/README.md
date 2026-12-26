@@ -8,7 +8,7 @@ Checked from #363, used for new Epics from #367 ([spec 7.1](../spec.md#71-epic-b
 
 A plan states:
 - the goal and the criteria it covers;
-- the children and their order, as list items or table rows that start with `#N`: `next` follows it;
+- the children and their order, as list items or table rows that start with `#N`: `next` follows it. The plan names every task, not only the grouping issue above it, because the landing compares them;
 - the risks and the way back.
 
 The owner approves the current head of the `plan/E` PR, then it merges. The children can start when the file on `epic/E` is that approved version. Until #389, `PR metadata` also asks for the owner's `accepted` label on the Epic.

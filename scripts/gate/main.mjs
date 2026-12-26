@@ -111,7 +111,9 @@ export async function judge({ payload, mode, env, client, config, root }, evalua
   const context = { client, repo, repoUrl, config, root, env, mode, headSha: signal.headSha };
   const subject = await findSubject(context, signal);
   if (subject.none) return { none: subject.none };
-  return { verdict: makeVerdict(context, subject.refusal ?? await judgeSubject(context, subject, rules)) };
+  const judgement = subject.refusal ?? await judgeSubject(context, subject, rules);
+  if (judgement.none) return { none: judgement.none };
+  return { verdict: makeVerdict(context, judgement) };
 }
 
 // Reasons, warnings and refusals can carry GitHub text, so workflow commands are off while they print.

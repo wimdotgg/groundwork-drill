@@ -25,6 +25,7 @@ const evaluate = (facts = {}) => evaluateLanding({
   descendants: [task(1)],
   readError: null,
   template: TEMPLATE,
+  plannedTasks: null,
   ...facts,
 });
 const withBody = (body) => evaluate({ pr: { body } });
@@ -61,6 +62,38 @@ test('AC1: only an unfinished task blocks a landing', () => {
     assert.equal(result.conclusion, blocking.length === 0 ? 'pass' : 'fail');
     assert.deepEqual(items(result), blocking.map(url));
   }
+});
+
+const planFailures = (facts) => evaluate(facts).failures.filter(({ kind }) => kind === 'landing-plan-tasks');
+
+test('#571 AC2, AC3: a task on one side only is refused by name, with both ways out', () => {
+  const [missing, ...rest] = planFailures({ plannedTasks: [1, 2] });
+  assert.deepEqual([rest, missing.item], [[], PR_URL]);
+  assert.match(missing.what, /plan .*names #2.* not below Epic #10/);
+  assert.match(missing.next, /token\.mjs exec -- gh issue edit 2 --parent 10`.*take #2 out of docs\/plans\/10\.md through a new plan\/10 PR/);
+  // Closed or open, a task that the plan does not name is an unapproved part of the landing.
+  for (const added of [task(3), open(3)]) {
+    const [unplanned, ...others] = planFailures({ plannedTasks: [1], descendants: [task(1), added] });
+    assert.deepEqual([others, unplanned.item], [[], url(3)]);
+    assert.match(unplanned.what, /#3 `Task 3` is below Epic #10.* does not name it/);
+    assert.match(unplanned.next, /gh issue edit 3 --remove-parent`.*add #3 to docs\/plans\/10\.md through a new plan\/10 PR/);
+  }
+});
+
+test('#571 AC2, AC3: a grouping issue counts by its tasks, whether the plan names it or not', () => {
+  const descendants = [task(4, { subIssueCount: 1 }), task(5)];
+  for (const plannedTasks of [[5], [4, 5], [10, 5]]) assert.deepEqual(evaluate({ plannedTasks, descendants }).failures, [], String(plannedTasks));
+  assert.deepEqual(planFailures({ plannedTasks: [4], descendants }).map(({ item }) => item), [url(5)]);
+});
+
+test('#571 AC4: a plan without a readable task list refuses, and a listed Epic has none', () => {
+  assert.match(planFailures({ plannedTasks: [] })[0].next, /`- #N`.* docs\/plans\/10\.md through a new plan\/10 PR/);
+  for (const plannedTasks of [undefined, '1', ['1'], [null], new Array(1)]) {
+    const [failure] = evaluate({ plannedTasks }).failures;
+    assert.deepEqual([failure.kind, failure.next], ['landing-unreadable', RERUN_STEP]);
+    assert.match(failure.what, /approved plan of #10/);
+  }
+  assert.deepEqual(evaluate({ plannedTasks: null }).failures, []);
 });
 
 const concludeDropped = (epicBody) => evaluate({ epicBody, descendants: [notPlanned(5)] }).conclusion;

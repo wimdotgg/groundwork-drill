@@ -9,7 +9,6 @@ import { evaluateApprovals } from './approvals.mjs';
 import { evaluateChecks } from './checks.mjs';
 import { findCleanUpdates } from './clean-update.mjs';
 import { combineResults, gateResult } from './evaluate.mjs';
-import { isText } from './facts.mjs';
 import { RERUN_STEP, createFailure, quote } from './guidance.mjs';
 import { evaluateLanding } from './landing.mjs';
 import { evaluateIntegrity, evaluateSize } from './limits.mjs';
@@ -21,8 +20,11 @@ import { evaluateBase, isReleaseApp, neededApprovals, pullKind, recordedExceptio
 import { evaluateReview } from './review.mjs';
 
 export const UNREAD_WHY = 'Gate never passes on missing evidence.';
-// Without a blob ID a file counts as changed, which limits.mjs judges. Refusing too would block a large rename for good.
-const WARNING_FACTS = ['contentUnchanged'];
+const UNWEIGHED_WHY = 'The owner recorded an exception for this, but the branch activity could not be read, so Gate cannot tell which commits the owner had in view.';
+// Without a blob ID a file counts as changed, which limits.mjs judges, and an exception can lift only that refusal.
+// A review whose edits are unread keeps its approval and records no exception. Without the activity an approval counts for nothing,
+// so only a rule that needs one refuses.
+const WARNING_FACTS = ['contentUnchanged', 'reviewEdits', 'reviewActivity'];
 const EVALUATORS = {
   evaluateBase, evaluateMetadata, evaluateApprovals, evaluateChecks, evaluateSize, evaluateIntegrity, evaluateReview, evaluateLanding,
   findCleanUpdates,
@@ -89,30 +91,33 @@ function withGate(context, { prUrl, facts, epic, exceptions }) {
   } };
 }
 
+// The legacy judgement of a pair asks every Epic for the `accepted` label, so Gate judges the pair again for the size rule.
+// As there, no label counts, and what a sync changed is left to the size rule itself.
+function withGatePair(size, { metadataFacts, judgeMetadata }) {
+  if (!size.pair) return size;
+  const metadata = metadataFacts();
+  const { pr, pair } = metadata;
+  const sync = pair.sync && { ...pair.sync, conflicted: [], changed: [] };
+  const { failures } = judgeMetadata({ ...metadata, pr: { ...pr, labels: [], validLabels: [] }, pair: { ...pair, sync } });
+  return { ...size, pair: { ...size.pair, contractErrors: failures.map((failure) => failure.what) } };
+}
+
 // The legacy collector reads the content of an added file whose patch GitHub leaves out; the evidence compares blob IDs.
 function integrityFiles(collected, evidence) {
   const unchanged = new Set(evidence.files?.filter((file) => file.contentUnchanged === true).map((file) => file.filename));
   return collected.files.map((file) => ({ ...file, contentUnchanged: unchanged.has(file.filename) }));
 }
 
-// limits.mjs does not look for hidden lines in an added file, so one that could not be read would pass it.
-function unreadAdditions(files, { testGlobs, thresholdGlobs }) {
-  return files.filter((file) => file.status === 'added' && !isText(file.patch) && file.additions + file.deletions === 0
-    && [...testGlobs, ...thresholdGlobs].some((glob) => path.posix.matchesGlob(file.filename, glob)))
-    .map((file) => ({ kind: 'integrity-unread', what: `The content of added file ${quote(file.filename)} could not be read` }));
-}
-
 const unreadText = ({ fact, message }) => `The fact ${fact} could not be read: ${quote(message)}`;
 
 // What was not read, or no longer is what the rest was read for. Only an unread fact of WARNING_FACTS does not refuse.
-function factFindings({ live, queuedBase }, { evidence, collected, commits, epic, search }, config) {
+function factFindings({ live, queuedBase }, { evidence, collected, commits, epic, search }) {
   const unread = [...evidence.unread, ...(epic?.unread ?? []),
     ...(commits.error ? [{ fact: 'commitAuthors', message: commits.error.message }] : []),
     ...(search.error ? [{ fact: 'clean-update', message: search.error.message }] : [])];
   const warnings = unread.filter(({ fact }) => WARNING_FACTS.includes(fact)).map(unreadText);
   const problems = unread.filter(({ fact }) => !WARNING_FACTS.includes(fact))
     .map((entry) => ({ kind: `${entry.fact}-unread`, what: unreadText(entry) }));
-  problems.push(...unreadAdditions(collected.integrity.value?.files ?? [], config.testIntegrity));
   if (queuedBase !== undefined && queuedBase !== live.base.ref) {
     problems.push({ kind: 'merge-group-base', what: `The merge group builds on ${quote(queuedBase)}, but the PR targets ${quote(live.base.ref)}` });
   }
@@ -134,6 +139,20 @@ function judgedBy(name, prUrl, evaluate) {
   }
 }
 
+// The exceptions that would count if the unread activity showed only the head. They lift nothing.
+// An approval without a commit names none: no activity can tell what the owner had in view.
+function unweighedExceptions(input, unread) {
+  if (!unread.some(({ fact }) => fact === 'reviewActivity')) return null;
+  return recordedExceptions({ ...input, reviews: input.reviews?.map((review) => ({ ...review, givenFor: review.commitId === null ? null : [input.headSha] })) });
+}
+
+// Asking again for an exception that the owner has given leads nowhere, so a refusal that rests on it asks for a new run.
+function judgedLimit(evaluate, { exception, unweighed }) {
+  const result = evaluate(exception);
+  if (result.conclusion !== 'fail' || !unweighed || evaluate(unweighed).conclusion !== 'pass') return result;
+  return gateResult(result.name, { ...result, failures: result.failures.map((failure) => createFailure({ ...failure, why: UNWEIGHED_WHY, next: RERUN_STEP })) });
+}
+
 async function evaluateAll(context, { subject, facts, evaluators }) {
   const { client, repo, config, env } = context;
   const { live } = subject;
@@ -152,10 +171,12 @@ async function evaluateAll(context, { subject, facts, evaluators }) {
   const updates = kind === 'dependabot' && clean.from ? [headSha, ...clean.from].slice(0, -1) : [];
   const { commitAuthors, commitMessages } = withoutUpdates(commits.value, updates) ?? {};
   const isDependabotWork = kind === 'dependabot' && prMetadata.dependabotCommitsAreTrusted(commitAuthors ?? [], config);
-  const exceptions = recordedExceptions({ reviews: evidence.reviews, headSha, number: live.number, owner,
-    cleanBaseUpdateFrom: clean.from, baseChangedAt: evidence.baseChangedAt });
-  const metadata = safely('metadata', () => evaluators.evaluateMetadata(
-    withGate(context, { prUrl, facts: withoutUpdates(valueOf(collected.metadata), updates), epic, exceptions }), config));
+  const given = { reviews: evidence.reviews, headSha, number: live.number, owner, cleanBaseUpdateFrom: clean.from, baseChangedAt: evidence.baseChangedAt };
+  const exceptions = recordedExceptions(given);
+  const unweighed = unweighedExceptions(given, evidence.unread);
+  const metadataFacts = () => withGate(context, { prUrl, facts: withoutUpdates(valueOf(collected.metadata), updates), epic, exceptions });
+  const judgeMetadata = (judged) => evaluators.evaluateMetadata(judged, config);
+  const metadata = safely('metadata', () => judgeMetadata(metadataFacts()));
   const landing = metadata?.landing;
   const pair = collected.metadata.value?.pair;
   // A list GitHub cut short is no list: base and approvals would miss the files that are not on it.
@@ -164,7 +185,8 @@ async function evaluateAll(context, { subject, facts, evaluators }) {
   const shared = { prUrl, headSha, baseChangedAt: evidence.baseChangedAt };
   const reviews = { ...shared, reviews: evidence.reviews, agent, cleanBaseUpdateFrom: clean.from };
   const counts = { changedFiles: evidence.changedFiles, pr: { number: live.number, headSha } };
-  const sizeFacts = () => ({ ...withoutUpdates(valueOf(collected.size), updates), ...counts, files: evidence.files });
+  const sizeFacts = () => ({ ...withGatePair(withoutUpdates(valueOf(collected.size), updates), { metadataFacts, judgeMetadata }),
+    ...counts, files: evidence.files });
   const integrityFacts = () => {
     const legacy = valueOf(collected.integrity);
     return { ...legacy, ...counts, files: integrityFiles(legacy, evidence) };
@@ -179,15 +201,17 @@ async function evaluateAll(context, { subject, facts, evaluators }) {
       needed: neededApprovals({ kind, pair, landing, files, changedFiles: evidence.changedFiles,
         codeowners: facts.codeowners, commitAuthors, updateType }, config) })),
     safely('checks', () => evaluators.evaluateChecks({ ...shared, runs: evidence.runs, config })),
-    safely('size', () => evaluators.evaluateSize(sizeFacts(), config, { exception: exceptions?.size, prUrl })),
-    safely('integrity', () => evaluators.evaluateIntegrity(integrityFacts(), config,
-      { exception: exceptions?.integrity, prUrl })),
+    safely('size', () => judgedLimit((exception) => evaluators.evaluateSize(sizeFacts(), config, { exception, prUrl }),
+      { exception: exceptions?.size, unweighed: unweighed?.size })),
+    safely('integrity', () => judgedLimit((exception) => evaluators.evaluateIntegrity(integrityFacts(), config, { exception, prUrl }),
+      { exception: exceptions?.integrity, unweighed: unweighed?.integrity })),
     safely('review', () => evaluators.evaluateReview({ ...reviews, prKind: kind === 'dependabot' && !isDependabotWork ? 'main' : kind, footer: evidence.footer, session: evidence.session,
       cleanUpdateStop: clean.stop })),
     safely('landing', () => evaluators.evaluateLanding({ ...below, landing, prUrl, epicBody: epic?.epicBody,
+      plannedTasks: config.legacyEpics.includes(landing?.epic) ? null : epic?.epicPlan?.sequence,
       pr: { body: live.body ?? '' }, template: facts.template })),
   ];
-  const { problems, warnings } = factFindings(subject, { ...facts, search }, config);
+  const { problems, warnings } = factFindings(subject, { ...facts, search });
   const failures = problems.map((problem) => createFailure({ ...problem, why: UNREAD_WHY, next: RERUN_STEP, item: prUrl }));
   results.push(gateResult('facts', { failures, warnings }));
   return combineResults({ required: requiredEvaluators({ kind, landing }), results, item: prUrl });

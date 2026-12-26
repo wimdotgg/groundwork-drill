@@ -15,7 +15,7 @@ const fixtures = JSON.parse(await readFile(new URL('../ci/fixtures/gate-limits.j
 const { prUrl, headSha, sizeFacts, integrityFacts } = fixtures;
 const config = await loadConfig({ root: fileURLToPath(new URL('../lib/fixtures/config-root/', import.meta.url)) });
 
-const ownerLine = (line) => `Or owner: approve the current head in a review with the line \`${line}\`.`;
+const ownerLine = (line) => `Or owner: approve the current head in a new review with the line \`${line}\`. An edited review does not count.`;
 const listing = (files) => ({ files, changedFiles: files.length });
 const kindsAndSteps = (result) => result.failures.map((failure) => [failure.kind, failure.next]);
 
@@ -186,10 +186,11 @@ test('a list of changed files that is not complete is unread, except for the siz
 const silent = { filename: 'scripts/a.test.mjs', previousFilename: null, status: 'modified', additions: 0, deletions: 0, patch: null };
 const judgeOne = (file, exception = null) => evaluateIntegrity({ ...integrityFacts, ...listing([file]) }, config, { exception, prUrl });
 
-test('a guarded file without patch and counted lines cannot be verified', () => {
+test('#572 AC4: a file without patch and counted lines cannot be verified, whatever its name', () => {
   const copied = { status: 'copied', previousFilename: silent.filename, filename: 'src/a.js' };
   const renamed = { status: 'renamed', previousFilename: 'scripts/b.test.mjs', contentUnchanged: 'true' };
-  for (const change of [{}, { filename: 'scripts/a:b.test.mjs' }, { filename: 'eslint.config.js' }, { status: 'changed' }, { patch: ' ' }, copied, renamed]) {
+  for (const change of [{}, { filename: 'scripts/a:b.test.mjs' }, { filename: 'eslint.config.js' }, { status: 'changed' }, { patch: ' ' }, copied, renamed,
+    { filename: 'src/a.mjs' }, { filename: 'LICENSE' }, { filename: 'docs/png' }, { filename: 'src/a.mjs', status: 'added' }, { filename: 'img/a.png', status: 'renamed', previousFilename: 'src/a.mjs' }]) {
     const file = { ...silent, ...change };
     const item = file.previousFilename ? `${file.previousFilename} -> ${file.filename}` : file.filename;
     const [failure] = judgeOne(file).failures;
@@ -198,8 +199,18 @@ test('a guarded file without patch and counted lines cannot be verified', () => 
     assert.equal(judgeOne(file, { ...fixtures.exception, items: [item] }).conclusion, 'pass');
     assert.equal(judgeOne({ ...file, contentUnchanged: true }).conclusion, 'pass');
   }
-  for (const change of [{ status: 'added' }, { status: 'unchanged' }, { filename: 'docs/logo.png' }]) {
+  const binary = ['docs/logo.png', 'a.JPG', 'font.woff2', 'x.tar.gz', 'clip.mp4', 'paper.pdf'].flatMap((filename) => [{ filename }, { filename, status: 'added' }]);
+  for (const change of [{ status: 'unchanged' }, ...binary, { filename: 'b.png', previousFilename: 'a.gif', status: 'renamed' }]) {
     assert.equal(judgeOne({ ...silent, ...change }).conclusion, 'pass', JSON.stringify(change));
+  }
+});
+
+test('#572 AC4: an added file with content but no counted line is refused, however harmless it reads', () => {
+  // As GitHub lists a new file with an early NUL byte (drill PR 79); the collector puts its content into the patch.
+  const added = { ...silent, status: 'added', filename: 'docs/probe-392/source.mjs', patch: '@@ -0,0 +1,1 @@\n+// early \0 byte' };
+  assert.match(judgeOne(added).failures[0].what, /no diff and no counted lines, cannot verify/);
+  for (const change of [{ additions: 1 }, { patch: '@@ -0,0 +1,0 @@\n' }, { filename: 'a.png' }]) {
+    assert.equal(judgeOne({ ...added, ...change }).conclusion, 'pass', JSON.stringify(change));
   }
 });
 
@@ -216,6 +227,7 @@ test('Gate refuses a test file that one NUL byte made binary, emptied or not', a
   for (const content of ['\0', `${original}\0`]) {
     await writeFile(tracked, content);
     assert.equal(git('diff', '--numstat'), `-\t-\t${silent.filename}\n`);
-    assert.equal(judgeOne(silent).conclusion, 'fail'); // "-" is no counted line and no patch.
+    // "-" is no counted line and no patch.
+    for (const filename of [silent.filename, 'src/a.mjs']) assert.equal(judgeOne({ ...silent, filename }).conclusion, 'fail');
   }
 });

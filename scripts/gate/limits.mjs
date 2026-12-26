@@ -1,4 +1,3 @@
-import { posix } from 'node:path';
 import { evaluate as evaluatePrSize } from '../ci/pr-size.mjs';
 import { evaluate as evaluateTestIntegrity } from '../ci/test-integrity.mjs';
 import { normalizeLabel, sameLogin } from '../lib/trust.mjs';
@@ -28,6 +27,8 @@ function unread(name, what, prUrl) {
 }
 
 const FILE_STATUSES = ['added', 'removed', 'modified', 'renamed', 'copied', 'changed', 'unchanged'];
+// File types that are binary by nature: images, fonts, archives, media and PDF.
+const BINARY_FILE = /\.(?:png|jpe?g|gif|webp|avif|ico|bmp|tiff?|woff2?|ttf|otf|eot|zip|gz|tgz|bz2|xz|7z|tar|mp3|mp4|m4a|wav|ogg|webm|mov|pdf)$/i;
 const MOVED_STATUSES = ['renamed', 'copied'];
 const isCount = (value) => Number.isSafeInteger(value) && value >= 0;
 const hasFittingPreviousName = ({ previousFilename, status }) => (previousFilename === null ? status !== 'renamed' : isText(previousFilename) && MOVED_STATUSES.includes(status));
@@ -40,7 +41,7 @@ const isPair = (pair) => isList(pair?.contractErrors, isText) && isNullOr(pair.s
 export const isRecordable = (label, item) => !/[`\p{Cc}\p{Cf}\p{Bidi_Control}\u2028\u2029]|^\s|\s$/u.test(item) && viewLines(`${label}: ${item}`).every(({ view }) => view === SEEN);
 function ownerStep(label, item) {
   if (!isRecordable(label, item)) return `No ${label} line can be printed for ${quote(item)}: its name holds a character that GitHub may not show as plain text, such as a backtick, $, | or <. Restore the file, or rename it in its own PR first.`;
-  return `Or owner: approve the current head in a review with the line \`${label}: ${item}\`.`;
+  return `Or owner: approve the current head in a new review with the line \`${label}: ${item}\`. An edited review does not count.`;
 }
 
 function sizeCounts({ details }) {
@@ -54,17 +55,21 @@ const itemFor = (file) => (file.previousFilename ? `${file.previousFilename} -> 
 // The legacy check reads an empty or blank patch as a diff with nothing in it; Gate reads it as omitted.
 const withOmittedPatch = (file) => (isText(file.patch) ? file : { ...file, patch: null });
 
-// Git calls a text file with one NUL byte binary, so an emptied test shows no patch and no counted line.
+// The collector puts the content of an added file into its patch. Lines there that GitHub does not count are hidden from the owner and the size limit.
+const hasUncountedContent = (file) => file.status === 'added' && isText(file.patch) && file.patch.includes('\n+');
+
+// Git calls a text file with one NUL byte binary, so an emptied test or an added suppression shows no patch and no counted line.
 // The same old and new blob proves that nothing was lost, whatever the status: a pure rename or copy, or a change of permissions.
-function isUnverifiable(file, { testGlobs, thresholdGlobs }) {
-  if (['removed', 'added', 'unchanged'].includes(file.status) || file.contentUnchanged === true) return false;
-  if (isText(file.patch) || file.additions + file.deletions > 0) return false;
-  return [...testGlobs, ...thresholdGlobs].some((glob) => [file.filename, file.previousFilename].some((name) => name && posix.matchesGlob(name, glob)));
+// An added file comes with its content as the patch, also when it is empty; without one it could not be read.
+function isUnverifiable(file) {
+  if (['removed', 'unchanged'].includes(file.status) || file.contentUnchanged === true) return false;
+  if (file.additions + file.deletions > 0 || (isText(file.patch) && !hasUncountedContent(file))) return false;
+  return ![file.filename, file.previousFilename ?? file.filename].every((name) => BINARY_FILE.test(name));
 }
 
 function integrityOf(facts, config) {
   const legacy = evaluateTestIntegrity({ ...facts, files: facts.files.map(withOmittedPatch) }, config);
-  const unverifiable = facts.files.filter((file) => isUnverifiable(file, config.testIntegrity))
+  const unverifiable = facts.files.filter(isUnverifiable)
     .map((file) => `${itemFor(file)}: no diff and no counted lines, cannot verify`);
   if (legacy.conclusion === 'skip' || unverifiable.length === 0) return legacy;
   const problems = [...legacy.errors, ...legacy.warnings, ...unverifiable];

@@ -5,7 +5,10 @@ import { readFile } from 'node:fs/promises';
 import { evaluateChecks } from './checks.mjs';
 
 const fixtures = JSON.parse(await readFile(new URL('../ci/fixtures/gate.json', import.meta.url), 'utf8'));
-const { prUrl, headSha, run } = fixtures;
+const { prUrl, headSha } = fixtures;
+const run = { ...fixtures.run, workflowId: 1, runNumber: 1, runId: 1, runConclusion: 'success' };
+// The shared rows order runs by start time; GitHub numbers them in that order.
+const numbered = (entry) => ({ ...run, runNumber: 1 + Date.parse(entry.startedAt ?? (entry.startedAt === null ? '2027-01-01T00:00:00Z' : run.startedAt)), ...entry });
 
 function checks(overrides, keepsEvidence) {
   return evaluateChecks({ headSha, prUrl, runs: [], config: fixtures.config, baseChangedAt: null, ...overrides }, keepsEvidence);
@@ -15,7 +18,7 @@ const kindsAndSteps = (result) => result.failures.map((failure) => [failure.kind
 
 for (const { description, runs, kind, text } of fixtures.checkCases) {
   test(description, () => {
-    const result = checks({ runs: runs.map((entry) => ({ ...run, ...entry })) });
+    const result = checks({ runs: runs.map(numbered) });
     assert.equal(result.conclusion, kind ? 'fail' : 'pass');
     assert.deepEqual(result.failures.map((failure) => failure.kind), kind ? [kind] : []);
     if (!kind) return;
@@ -40,7 +43,8 @@ const withRun = (change) => ({ runs: [{ ...run, ...change }] });
 const UNREAD_CHECKS = [
   ...NOT_SHA.flatMap((head) => [{ headSha: head }, { headSha: head, runs: [{ ...run, headSha: head }] }, withRun({ headSha: head })]),
   ...['name', 'event', 'status'].flatMap((key) => NOT_TEXT.map((value) => withRun({ [key]: value }))),
-  ...[undefined, '', 7, ['success']].map((conclusion) => withRun({ conclusion })),
+  ...[undefined, '', 7, ['success']].flatMap((conclusion) => [withRun({ conclusion }), withRun({ runConclusion: conclusion })]),
+  ...['workflowId', 'runNumber', 'runId'].flatMap((key) => [undefined, null, 0, 1.5, '1'].map((value) => withRun({ [key]: value }))),
   ...NOT_LIST.map((runs) => ({ runs })),
   ...NOT_TIME.map((baseChangedAt) => ({ baseChangedAt })),
   ...['test', 7, {}, { 0: 'test', length: 1 }, new Array(1), ['test', , 'lint'], ['test', null], ['test', ' '], [['test']]].map((required) => ({ runs: [run], config: { checks: { required } } })),
@@ -61,6 +65,36 @@ test('a step name from the workflow of the PR never reaches any text of the resu
   const result = checks({ runs: [{ ...run, name: 'lint' }, { ...run, ...hostile, conclusion: 'failure' }] });
   assert.equal(result.conclusion, 'fail');
   assert.ok(!JSON.stringify(result).includes('evil.test'));
+});
+
+const required = { config: { checks: { required: ['test'] } } };
+const judgeRuns = (...runs) => checks({ ...required, runs }).failures;
+// PR #560: two runs of ci were created in the same second.
+const cancelled = { ...run, runId: 51913789103, runNumber: 1200, conclusion: 'cancelled', runConclusion: 'cancelled' };
+const passing = { ...run, runId: 51913789906, runNumber: 1201 };
+
+test('#572 AC1: the highest run number of a workflow counts, also within one second and in any order', () => {
+  const failing = { ...passing, conclusion: 'failure', runConclusion: 'failure' };
+  for (const [older, newer, kinds] of [[cancelled, passing, []], [{ ...passing, runNumber: 1199 }, cancelled, ['check-cancelled']],
+    [{ ...run, runNumber: 1200 }, failing, ['check-failed']], [{ ...run, startedAt: '2026-12-25T11:00:00Z' }, failing, ['check-failed']]]) {
+    for (const runs of [[older, newer], [newer, older]]) assert.deepEqual(judgeRuns(...runs).map(({ kind }) => kind), kinds);
+  }
+});
+
+test('#572 AC1: the newest run of each workflow with a job of that name has to pass', () => {
+  const second = { ...run, workflowId: 2, runNumber: 9000, startedAt: '2026-12-25T12:00:00Z' };
+  const failing = { ...run, conclusion: 'failure', runConclusion: 'failure' };
+  for (const runs of [[failing, second], [second, failing]]) assert.deepEqual(judgeRuns(...runs).map(({ kind }) => kind), ['check-failed']);
+  assert.deepEqual(judgeRuns(run, second), []);
+});
+
+test('#572 AC2: a cancelled run gives the command that reruns it, whatever its jobs ended in', () => {
+  for (const change of [{}, { conclusion: 'failure' }, { conclusion: 'skipped' }, { conclusion: 'success' }, { runConclusion: 'failure' }]) {
+    const [failure] = judgeRuns({ ...cancelled, ...change });
+    assert.equal(failure.kind, 'check-cancelled');
+    assert.equal(failure.next, 'Run `node scripts/agent/token.mjs exec -- gh run rerun 51913789103`.');
+    assert.doesNotMatch(JSON.stringify(failure), /failing step/);
+  }
 });
 
 test('A9 decides whether a run survives a base change', () => {

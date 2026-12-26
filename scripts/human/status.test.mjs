@@ -2,13 +2,13 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { GitHubError, createFixtureClient } from '../lib/github.mjs';
 import { repoRoot } from '../lib/config.mjs';
-import { AGENT, BASE, FLAG, HTML, NOW, RELEASED, ago, branch, comment, config, draft, everyKind, fixture, issue, ok, question,
-  repoRef } from './fixtures/status-world.mjs';
+import { AGENT, BASE, FLAG, HTML, NOW, RELEASED, SWEEP_RUNS, ago, branch, comment as writtenComment, config, draft, everyKind, fixture, issue,
+  ok, question, repoRef, sweepRun } from './fixtures/status-world.mjs';
 import { WRAPPER as W, claimStep } from './dead-work.mjs';
 import { collectStatus, formatStatus } from './status.mjs';
 
 const root = repoRoot(import.meta.url);
-const SWEEP_RUNS = `GET ${BASE}/actions/workflows/gate-sweep.yml/runs?branch=main&event=schedule&per_page=1`;
+const comment = (...args) => ({ ...writtenComment(...args), lastEditedAt: null });
 const labelEvent = (type, hours) => ({ __typename: type, createdAt: ago(hours), label: FLAG });
 
 const collect = (client, extra = {}) => collectStatus({ client, repoRef, config, root, now: NOW, listLocalBranches: async () => [], ...extra });
@@ -47,6 +47,23 @@ test('#403 AC1: prints answered items, the five dead-work kinds in order, then o
   assert.equal(formatStatus(await statusOf(), { json: false }), 'nothing waits: no answered question, dead work or owner wait');
 });
 
+test('#572 AC6: the text of an answer that was edited, or not proven unedited, is withheld and asked for again', async () => {
+  for (const [edit, evidence] of [[{ lastEditedAt: ago(2) }, 'the answer was edited, so its text is not shown'],
+    [{ lastEditedAt: undefined }, 'the edits of the answer could not be read, so its text is not shown']]) {
+    for (const labels of [[FLAG], []]) {
+      const events = [labelEvent('LabeledEvent', 30), ...(labels.length > 0 ? [] : [labelEvent('UnlabeledEvent', 6)])];
+      const world = (...comments) => ({ issues: [issue(10, { labels })], pulls: [draft(110, 'issue/10', { body: RELEASED })], details: { i10: question(comments, ...events) } });
+      const changed = { ...comment(20, 'Push it all'), ...edit };
+      const status = await statusOf(world(changed));
+      const next = 'answer the question again in a new comment on this issue; an edited comment does not count';
+      assert.deepEqual(status.answered.map((row) => [row.evidence, row.next, row.by]), [[evidence, next, 'owner']]);
+      assert.ok(!formatStatus(status, { json: true }).includes('Push it all'));
+      const renewed = await statusOf(world(changed, comment(10, 'Option C')));
+      assert.deepEqual(renewed.answered.map((row) => [row.evidence, row.by]), [['answer: "Option C"', 'agent']]);
+    }
+  }
+});
+
 test('#403 AC2: the inbox judges a claim by the time that status was given', async () => {
   const orphansAt = async (claimedAt) => (await statusOf({ issues: [issue(12)], routes: orphanRoutes(12, claimedAt) })).ownerWaits.map(({ key }) => key);
   assert.deepEqual([await orphansAt(ago(1)), await orphansAt(ago(0, 5))], [['orphaned-claims'], []]);
@@ -67,13 +84,18 @@ test('#403 AC3: a failed read keeps the other parts and the local branches, and 
 });
 
 test('#403 AC3: a missing, failed or stale sweep names the workflow, and a healthy or absent one is silent', async () => {
-  const run = (hours, conclusion, state = 'completed') => [{ created_at: ago(hours), status: state, conclusion, html_url: `${HTML}/actions/runs/1` }];
+  const run = (...args) => [sweepRun(...args)];
   const cases = [[[], 'no scheduled run'], [run(1, 'failure'), 'ended in failure'], [run(4, 'success'), '4h old'],
-    [run(3, 'success')], [run(1, null, 'in_progress')], [null]];
+    [run(3, 'success')], [run(1, null, 'in_progress')], [null], [run(9, 'skipped')],
+    [[sweepRun(1, 'cancelled'), sweepRun(2, 'success')]], [[sweepRun(1, 'cancelled'), sweepRun(5, 'success')], '5h old'],
+    [[sweepRun(1, 'cancelled'), sweepRun(2, 'failure')], 'ended in failure'], [run(1, 'cancelled')],
+    [[sweepRun(1, 'cancelled'), sweepRun(6, 'cancelled')], 'every scheduled run of the last 6h was cancelled']];
   for (const [runs, expected] of cases) {
     const status = await statusOf({ sweep: runs && { oid: 'x' }, routes: { [SWEEP_RUNS]: ok({ workflow_runs: runs }) } });
     assert.match(formatStatus(status, { json: false }), expected ? new RegExp(`^Notices\n  sweep-down: gate-sweep\\.yml: .*${expected}`) : /^nothing waits/);
   }
+  const unreadable = await statusOf({ sweep: { oid: 'x' }, routes: { [SWEEP_RUNS]: { status: 403, data: { message: 'no access' } } } });
+  assert.match(formatStatus(unreadable, { json: false }), /^Notices\n  sweep-down: gate-sweep\.yml: the scheduled runs are unreadable \(.*no access/);
 });
 
 test('#403 AC4: an untrusted title stays fenced in text and JSON and never reaches a command', async () => {

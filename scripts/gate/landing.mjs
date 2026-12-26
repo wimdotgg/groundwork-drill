@@ -1,8 +1,10 @@
 // The landing rules of #481: no open task (AC1), no hidden text in or above Release notes (AC2), reasons (AC3).
+// The rule of #571: the tasks below the Epic are the tasks of its approved plan.
 // Known limit: above the section link titles, image texts, tag attributes and folded text pass; none of it reaches the commit.
 import { normalizeIssueBody } from '../lib/issue-model.mjs';
 import { parseSections } from '../lib/markdown.mjs';
 import { gateResult } from './evaluate.mjs';
+import { isList } from './facts.mjs';
 import { RERUN_STEP, createFailure, quote } from './guidance.mjs';
 import { CODE, HIDDEN, PARTIAL, SEEN, viewLines } from './visibility.mjs';
 
@@ -82,7 +84,38 @@ function issueFailures(issue, { epic, decisions }) {
   return [unsettledTaskFailure(issue, { epic, decisions })];
 }
 
-function taskFailures({ landing, prUrl, epicBody, descendants, readError }) {
+function planFailure({ epic, ...fields }) {
+  const why = `the owner approved the plan, and the sub-issue links of #${epic} can change without the owner`;
+  return createFailure({ kind: 'landing-plan-tasks', why, ...fields });
+}
+
+/** Tasks that only the plan or only the Epic holds. A grouping issue is no task: the plan has to name the tasks under it. */
+function planFailures(issues, { epic, plannedTasks, prUrl }) {
+  // A listed Epic has no plan file.
+  if (plannedTasks === null) return [];
+  if (!isList(plannedTasks, Number.isInteger)) return [unreadable(`the tasks of the approved plan of #${epic}`, prUrl)];
+  const newPlan = `docs/plans/${epic}.md through a new plan/${epic} PR that the owner approves`;
+  const editIssue = 'node scripts/agent/token.mjs exec -- gh issue edit';
+  if (plannedTasks.length === 0) {
+    return [planFailure({ epic, what: `No approved plan of Epic #${epic} that names a task was found`, next: `List each task as \`- #N\` in ${newPlan}`, item: prUrl })];
+  }
+  const below = new Set([epic, ...issues.map((issue) => issue.number)]);
+  const missing = plannedTasks.filter((number) => !below.has(number)).map((number) => planFailure({
+    epic,
+    what: `The approved plan of Epic #${epic} names #${number}, which is not below Epic #${epic}`,
+    next: `Put it back with \`${editIssue} ${number} --parent ${epic}\`, or take #${number} out of ${newPlan}`,
+    item: prUrl,
+  }));
+  const unplanned = issues.filter((issue) => issue.subIssueCount === 0 && !plannedTasks.includes(issue.number)).map(({ number, title, url }) => planFailure({
+    epic,
+    what: `Task #${number} ${quote(title)} is below Epic #${epic}, but the approved plan does not name it`,
+    next: `Take it out with \`${editIssue} ${number} --remove-parent\`, or add #${number} to ${newPlan}`,
+    item: url,
+  }));
+  return [...missing, ...unplanned];
+}
+
+function taskFailures({ landing, prUrl, epicBody, descendants, readError, plannedTasks }) {
   if (!Number.isInteger(landing?.epic)) return [unreadable('which Epic this landing is for', prUrl)];
   const { epic, task } = landing;
   if (readError !== null) return [unreadable(`the sub-issues of #${epic}: ${quote(String(readError))}`, prUrl)];
@@ -92,9 +125,9 @@ function taskFailures({ landing, prUrl, epicBody, descendants, readError }) {
   if (!complete) return [unreadable(`the sub-issues of #${epic}: the list is missing, empty or incomplete`, prUrl)];
   if (typeof epicBody !== 'string') return [unreadable(`the body of #${epic}`, prUrl)];
   const decisions = readDecisions(epicBody);
-  return descendants.filter((issue) => issue.number !== task)
-    .map((issue) => ({ ...issue, url: URL_TEXT.test(issue.url) ? issue.url : prUrl }))
-    .flatMap((issue) => issueFailures(issue, { epic, decisions }));
+  const issues = descendants.map((issue) => ({ ...issue, url: URL_TEXT.test(issue.url) ? issue.url : prUrl }));
+  const unsettled = issues.filter((issue) => issue.number !== task).flatMap((issue) => issueFailures(issue, { epic, decisions }));
+  return [...unsettled, ...planFailures(issues, { epic, plannedTasks, prUrl })];
 }
 
 /** The first line in or above the section that holds hidden text or that the squash drops, and whether the section was reached. */

@@ -86,6 +86,33 @@ test('a PR into an epic branch may change a plan file only as plan/E or sync/E o
   for (const files of [undefined, [{}]]) assert.partialDeepStrictEqual(base({ files }).failures[0], { kind: 'base-unread', next: RERUN_STEP });
 });
 
+test('#572 AC3: a child may change a file beside the plans, and no plan', () => {
+  // PR #547 changed the README.
+  assert.equal(base({ files: [file('docs/plans/README.md'), file('docs/plans/notes/3.md')] }).conclusion, 'pass');
+  for (const changed of [file('docs/plans/3.md'), file('docs/plans/README.md', 'docs/plans/3.md')]) {
+    assert.deepEqual(base({ files: [file('docs/plans/README.md'), changed] }).failures.map(({ kind }) => kind), ['base-plan']);
+  }
+});
+
+test('#571 AC7: a task PR into main changes no plan file; a landing carries one, and the README is none', () => {
+  const into = (headRef, files) => base({ kind: 'main', pr: { number: 7, headRef, baseRef: 'main' }, files });
+  for (const changed of [file('docs/plans/3.md'), file('notes.md', 'docs/plans/3.md')]) {
+    const [failure, ...rest] = into('issue/5', [changed]).failures;
+    assert.deepEqual([rest, failure.kind], [[], 'base-plan']);
+    assert.match(failure.next, /Restore that file as `main` has it .* through `plan\/3`/);
+    assert.equal(into('epic/3', [changed]).conclusion, 'pass');
+  }
+  assert.equal(into('issue/5', [file('docs/plans/README.md')]).conclusion, 'pass');
+  // The exact revert of a landing removes its plan file. A child removes none.
+  const withStatus = (status, previousFilename = null) => [{ ...file('docs/plans/3.md', previousFilename), status }];
+  assert.equal(into('issue/5', withStatus('removed')).conclusion, 'pass');
+  for (const changed of [withStatus('added'), withStatus('modified'), withStatus('renamed', 'notes.md'), [{ ...file('notes.md', 'docs/plans/3.md'), status: 'renamed' }]]) {
+    assert.deepEqual(into('issue/5', changed).failures.map(({ kind }) => kind), ['base-plan'], JSON.stringify(changed));
+  }
+  assert.equal(base({ files: withStatus('removed') }).failures[0].kind, 'base-plan');
+  assert.equal(into('issue/5', undefined).failures[0].kind, 'base-unread');
+});
+
 const needed = (change = {}, settings = config) => neededApprovals({
   kind: 'main', pair: null, landing: null, files: [file('src/a.js')], changedFiles: 1, commitAuthors: [agent], updateType: undefined, codeowners, ...change,
 }, settings);
@@ -138,7 +165,7 @@ test('a landing already needs the owner, so unread commit authors do not make it
   assert.deepEqual(items({ landing: { epic: 3 }, commitAuthors: ['eve'] }), ['protected Epic landing', 'adoption eve']);
 });
 
-const review = (body, change = {}) => ({ author: owner, state: 'APPROVED', commitId: head, givenFor: [head], submittedAt: '2026-12-26T10:00:00Z', body, ...change });
+const review = (body, change = {}) => ({ author: owner, state: 'APPROVED', commitId: head, givenFor: [head], submittedAt: '2026-12-26T10:00:00Z', body, isUnedited: true, ...change });
 const seen = { headSha: head, number: 7, owner, cleanBaseUpdateFrom: [], baseChangedAt: null };
 const record = (...reviews) => recordedExceptions({ reviews, ...seen });
 const lines = 'size-exception: 512/21\r\nintegrity-exception: a b.test.js\nintegrity-exception: old.test.js -> new.test.js';
@@ -161,6 +188,15 @@ test('a hidden, quoted or misspelt line, another author or another commit record
   ]) assert.deepEqual(record(review(body)), none, String(body));
   for (const change of [{ author: agent }, { givenFor: ['b'.repeat(40)] }, { givenFor: null }, { state: 'CHANGES_REQUESTED' }, { state: 'PENDING' }]) {
     assert.deepEqual(record(review(line, change)), none, JSON.stringify(change));
+  }
+});
+
+test('#572 AC5: a review that was edited, or whose edits were not read, records nothing', () => {
+  for (const isUnedited of [false, undefined, null, 'true']) {
+    assert.deepEqual(record(review(lines, { isUnedited })), { size: null, integrity: null, names: [] }, String(isUnedited));
+    assert.deepEqual(record(review(lines), review(lines, { isUnedited })).names, []);
+    const renewed = review(lines, { submittedAt: '2026-12-26T11:00:00Z' });
+    assert.deepEqual(record(review(lines, { isUnedited }), renewed).names, ['size', 'integrity']);
   }
 });
 

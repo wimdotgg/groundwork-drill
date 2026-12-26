@@ -20,10 +20,10 @@ const ROUTE = {
 };
 const ok = (data, link) => ({ status: 200, data, headers: link ? { link } : {} });
 const nextPage = (route) => `<https://api.github.com${route.slice('GET '.length)}&page=2>; rel="next"`;
-const workflowRun = (changes) => ({ id: 1, event: 'pull_request', head_sha: HEAD, created_at: LATER,
+const workflowRun = (changes) => ({ id: 1, workflow_id: 5, run_number: 3, status: 'completed', conclusion: 'success', html_url: 'https://github.test/run', event: 'pull_request', head_sha: HEAD, created_at: LATER,
   head_branch: 'topic', head_repository: { full_name: 'o/r' }, ...changes });
 const job = (changes) => ({ name: 'Check', status: 'completed', conclusion: 'success', html_url: 'https://github.test/job', ...changes });
-const review = (changes) => ({ user: { login: 'someone' }, state: 'COMMENTED', commit_id: HEAD, submitted_at: LATER, body: 'fine', ...changes });
+const review = (changes) => ({ user: { login: 'someone' }, state: 'COMMENTED', commit_id: HEAD, submitted_at: LATER, body: 'fine', node_id: 'R1', ...changes });
 const changed = (changes) => ({ filename: 'a', status: 'modified', additions: 1, deletions: 0, patch: '@@', sha: BLOB, ...changes });
 const moved = (changes) => changed({ status: 'renamed', previous_filename: 'b', additions: 0, patch: undefined, ...changes });
 const blobAt = (path, sha) => ({ [`GET /repos/o/r/contents/${path}?ref=${MERGE_BASE}`]: ok({ sha }) });
@@ -40,8 +40,9 @@ function evidence(changes, pull) {
 
 test('a complete read returns every fact and nothing unread', async () => {
   assert.deepEqual(await evidence(), {
-    reviews: [{ author: 'someone', state: 'COMMENTED', commitId: HEAD, submittedAt: LATER, body: 'fine', givenFor: null }],
-    baseChangedAt: null, runs: [{ name: 'Check', headSha: HEAD, event: 'pull_request', status: 'completed', conclusion: 'success', url: 'https://github.test/job', startedAt: LATER }],
+    reviews: [{ author: 'someone', state: 'COMMENTED', commitId: HEAD, submittedAt: LATER, body: 'fine', givenFor: null, isUnedited: false }],
+    baseChangedAt: null, runs: [{ name: 'Check', headSha: HEAD, event: 'pull_request', status: 'completed', conclusion: 'success', url: 'https://github.test/job', startedAt: LATER,
+      workflowId: 5, runNumber: 3, runId: 1, runConclusion: 'success' }],
     files: [{ filename: 'a', previousFilename: null, status: 'modified', additions: 1, deletions: 0, patch: '@@', contentUnchanged: false }],
     changedFiles: 1, footer: 'ok', session: 's-1', unread: [],
   });
@@ -62,6 +63,7 @@ test('a malformed item or PR field leaves its fact unread', async () => {
     ['reviews', { [ROUTE.reviews]: ok([review(), review({ submitted_at: null })]) }], ['reviews', { [ROUTE.reviews]: ok([review({ user: {} })]) }],
     ['baseChangedAt', { [ROUTE.events]: ok([{ event: 'base_ref_changed' }]) }], ['baseChangedAt', { [ROUTE.timeline]: ok([null]) }],
     ['runs', { [ROUTE.runs]: runsOf(workflowRun({ created_at: 'soon' })) }], ['runs', { [ROUTE.jobs]: jobsOf(job({ conclusion: 7 })) }],
+    ...[{ workflow_id: null }, { run_number: '3' }, { run_number: 0 }, { status: null }, { conclusion: undefined }].map((change) => ['runs', { [ROUTE.runs]: runsOf(workflowRun(change)) }]),
     ['runs', { [ROUTE.runs]: runsOf(workflowRun({ head_branch: undefined })) }], ['runs', { [ROUTE.closed]: ok([{ number: 1, head: { sha: HEAD }, closed_at: null }]) }],
     ['runs', {}, { head: { ...HEAD_OF_PULL, repo: null } }], ['runs', {}, { created_at: undefined }],
     ['files', { [ROUTE.files]: ok([changed({ additions: undefined })]) }], ['files', {}, { changed_files: '1' }],
@@ -75,8 +77,8 @@ test('a malformed item or PR field leaves its fact unread', async () => {
 
 test('a second page is read, and a short file list comes with the number GitHub states', async () => {
   const result = await evidence({
-    [ROUTE.activity]: activityOf(['push', HEAD, BEFORE]), [ROUTE.reviews]: ok([review()], nextPage(ROUTE.reviews)), [`${ROUTE.reviews}&page=2`]: ok([review({ state: 'APPROVED' })]), [ROUTE.runs]: { ...runsOf(workflowRun()), headers: { link: nextPage(ROUTE.runs) } },
-    [`${ROUTE.runs}&page=2`]: runsOf(workflowRun({ id: 2 })),
+    [ROUTE.activity]: activityOf(['push', HEAD, BEFORE]), [ROUTE.reviews]: ok([review()], nextPage(ROUTE.reviews)), [`${ROUTE.reviews}&page=2`]: ok([review({ state: 'APPROVED', body: '' })]), [ROUTE.runs]: { ...runsOf(workflowRun()), headers: { link: nextPage(ROUTE.runs) } },
+    [`${ROUTE.runs}&page=2`]: runsOf(workflowRun({ id: 2, workflow_id: 6 })),
     [get('actions/runs/2/jobs')]: jobsOf(job({ name: 'Lint' })), [ROUTE.files]: ok([changed()], nextPage(ROUTE.files)), [`${ROUTE.files}&page=2`]: ok([changed({ filename: 'b' })]),
   }, { changed_files: 2 });
   const names = [result.reviews.map((entry) => entry.state), result.runs.map((run) => run.name), result.files.map((file) => file.filename)];
@@ -99,6 +101,19 @@ test('only runs of this event, head, branch and repository count, from the secon
     { head_repository: { full_name: 'x/r' } }, { head_repository: null }].map(workflowRun);
   const result = await evidence({ [ROUTE.runs]: runsOf(...others, workflowRun({ created_at: OPENED })) });
   assert.deepEqual([result.runs.map((run) => run.startedAt), result.unread], [[OPENED], []]);
+});
+
+test('#572 AC1: a job that the newest run of its workflow does not list yet stands as that run does', async () => {
+  const read = async (newest, listed = []) => {
+    const runs = [workflowRun({ id: 2, run_number: 4, html_url: 'https://github.test/newest', ...newest }), workflowRun(), workflowRun({ id: 3, workflow_id: 6 })];
+    const result = await evidence({ [ROUTE.runs]: runsOf(...runs), [get('actions/runs/2/jobs')]: jobsOf(...listed), [get('actions/runs/3/jobs')]: jobsOf(job({ name: 'Other' })) });
+    return result.runs.filter((run) => run.runNumber === 4).map(({ name, status, conclusion, url, runId }) => [name, status, conclusion, url, runId]);
+  };
+  const newest = ['https://github.test/newest', 2];
+  assert.deepEqual(await read({ status: 'queued', conclusion: null }), [['Check', 'queued', null, ...newest]]);
+  assert.deepEqual(await read({ conclusion: 'cancelled' }, [job({ name: 'Lint' })]),
+    [['Lint', 'completed', 'success', 'https://github.test/job', 2], ['Check', 'completed', 'cancelled', ...newest]]);
+  assert.deepEqual(await read({}), [['Check', 'completed', 'missing', ...newest]]);
 });
 
 test('a queued job has no conclusion, and a step name of the PR is never returned', async () => {
@@ -191,7 +206,7 @@ test('the footer is ok only when it is the single visible one at the end', () =>
 });
 
 const activityOf = (...entries) => ok(entries.map(([type, after, timestamp]) => ({ activity_type: type, after, timestamp })));
-const approved = (commitId, submittedAt) => ok([review({ state: 'APPROVED', commit_id: commitId, submitted_at: submittedAt })]);
+const approved = (commitId, submittedAt) => ok([review({ state: 'APPROVED', body: '', commit_id: commitId, submitted_at: submittedAt })]);
 
 async function approvalRead({ head, commitId, activity, submittedAt }) {
   const routes = { [ROUTE.reviews]: approved(commitId, submittedAt), [ROUTE.activity]: activity };
@@ -241,4 +256,35 @@ test('the activity is read from the repository that holds the branch, across pag
     'GET /repos/o/r/pulls?head=fork:topic&per_page=100&state=closed': ok([]),
   }, { head: { ...HEAD_OF_PULL, repo: { full_name: 'fork/r', owner: { login: 'fork' } } } });
   assert.deepEqual([result.reviews[0].givenFor, result.unread], [[HEAD], []]);
+});
+
+test('#572 AC5: only an approval whose text GitHub reports as never edited is unedited', async () => {
+  const [approvals, activity] = [[1, 2, 3].map((number) => review({ state: 'APPROVED', node_id: `R${number}` })), activityOf(['push', HEAD, BEFORE])];
+  const read = async (nodes, reviews = approvals) => {
+    const answer = nodes && { 'POST /graphql': ok({ data: { nodes } }) };
+    const result = await evidence({ [ROUTE.reviews]: ok(reviews), [ROUTE.activity]: activity, ...answer });
+    assert.deepEqual(result.reviews.map(({ state }) => state), reviews.map(({ state }) => state));
+    return [result.reviews.map(({ isUnedited }) => isUnedited), result.unread.map(({ fact }) => fact)];
+  };
+  const answered = (...times) => times.map((lastEditedAt, index) => ({ id: `R${index + 1}`, lastEditedAt }));
+  assert.deepEqual(await read(answered(null, LATER, null)), [[true, false, true], []]);
+  const unread = [[false, false, false], ['reviewEdits']];
+  // Two answers for one review contradict each other, whichever comes last.
+  const [edited, unedited] = ['2026-12-26T11:00:00Z', null].map((lastEditedAt) => ({ id: 'R1', lastEditedAt }));
+  for (const twice of [[edited, unedited], [unedited, edited]]) assert.deepEqual(await read([...twice, ...answered(null, null, null).slice(1)]), unread);
+  for (const nodes of [undefined, [], [null, null, null], answered(null, null), answered(null, null, undefined), answered(null, null, 'soon')]) {
+    assert.deepEqual(await read(nodes), unread, JSON.stringify(nodes));
+  }
+  assert.deepEqual(await read(answered(null), [review({ state: 'APPROVED', node_id: undefined })]), [[false], ['reviewEdits']]);
+  // Without a text there is no line, so nothing is read.
+  assert.deepEqual(await read(undefined, [review({ state: 'APPROVED', body: ' ' }), review()]), [[false, false], []]);
+});
+
+test('#572 AC5: more than 100 approvals are read in batches', async () => {
+  const reviews = Array.from({ length: 101 }, (_, index) => review({ state: 'APPROVED', node_id: `R${index}` }));
+  const answer = (...ids) => ok({ data: { nodes: ids.map((id) => ({ id, lastEditedAt: null })) } });
+  const ids = reviews.map((entry) => entry.node_id);
+  const result = await evidence({ [ROUTE.reviews]: ok(reviews), [ROUTE.activity]: activityOf(['push', HEAD, BEFORE]),
+    'POST /graphql': [answer(...ids.slice(0, 100)), answer(ids[100])] });
+  assert.deepEqual([result.reviews.every(({ isUnedited }) => isUnedited), result.unread], [true, []]);
 });
