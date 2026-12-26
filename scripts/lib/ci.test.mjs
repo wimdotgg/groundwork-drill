@@ -481,3 +481,4 @@ test('upsert-comment finds the marker on the second comment page', async () => {
   assert.equal(calls.length, 3);
   assert.equal(calls[2], 'PATCH /repos/acme/widgets/issues/comments/8');
 });
+// probe 392:   byte
