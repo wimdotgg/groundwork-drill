@@ -1,7 +1,7 @@
 # Overhaul context
 
 These files are the canonical record of the owner-approved groundwork overhaul from baseline commit `ea45538` (`v0.11.1`) to the target workflow.
-The 12 stages (`S0` through `S6D`) and 95 tasks, six of them not planned, end with the additive conversion of `wianvdm/winzelle-projects` and retirement of the legacy admin runner, using free GitHub tiers and public repositories.
+The 12 stages (`S0` through `S6D`) and 105 tasks, six of them not planned, end with the additive conversion of `wianvdm/winzelle-projects` and retirement of the legacy admin runner, using free GitHub tiers and public repositories.
 
 ## Authority order
 
@@ -21,7 +21,7 @@ Since 2026-12-23 every task collects on `epic/334`. Two landings put the work on
 | 03 | Context part 03: Decision trees: intake to stuck work | [03-decision-trees-build.md](03-decision-trees-build.md) | Decision trees T1 to T7 covering session intake, sizing, branch claims, checks and merge, explicit approvals, epic landing, and stalled work |
 | 04 | Context part 04: Decision trees: change to settings drift | [04-decision-trees-change.md](04-decision-trees-change.md) | Decision trees T8 to T13 covering splits and reverts, parallel work, outsiders and dependency bots, releases, new and converted setup, and settings drift |
 | 05 | Context part 05: Checks, settings and scenarios | [05-checks-settings-scenarios.md](05-checks-settings-scenarios.md) | Failed-check guidance contract, configurable and fixed settings, all 66 traced scenarios, and how each principle is enforced |
-| 06 | Context part 06: Stages and changeover | [06-stages-and-changeover.md](06-stages-and-changeover.md) | Stage structure (`S0` to `S6D`), Epic criteria (`E1` to `E10`), stage locks, rule-transition bridges, full 95-task index (six not planned), changeover rules, finish/stop procedures, and baseline module verdicts |
+| 06 | Context part 06: Stages and changeover | [06-stages-and-changeover.md](06-stages-and-changeover.md) | Stage structure (`S0` to `S6D`), Epic criteria (`E1` to `E10`), stage locks, rule-transition bridges, full 105-task index (six not planned), changeover rules, finish/stop procedures, and baseline module verdicts |
 | 07 | Context part 07: Live probes | [07-live-probes.md](07-live-probes.md) | Local baseline checks, owner sitting pattern, safety rules, and all 19 live platform probes (`A1` to `A19`) plus Stage 6 verification runs with verbatim workflows, commands, pass/fail criteria, and fallbacks |
 | 08 | Context part 08: Defects and dispositions | [08-defects-and-dispositions.md](08-defects-and-dispositions.md) | All 22 reviewed defects (`K1`, `K2`, `C1` to `C12`, `SS-1` to `SS-8`), PR `#333` recovery runbook, `K2` event-policy runbook, old-review issues `RE1` to `RE12`, potential issues `Q1` to `Q14`, deletion candidates, and unproven baseline items |
 | 09 | Context part 09: Platform facts and rejected ideas | [09-platform-facts-and-rejected-ideas.md](09-platform-facts-and-rejected-ideas.md) | Vendor-documented GitHub and harness platform facts (`B1-1a` to `B2-6`), free-tier limits, unproven assumptions summary, design choices, review history, and rejected ideas |

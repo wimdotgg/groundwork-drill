@@ -392,3 +392,35 @@ test('firstHiddenLine returns the first full hidden source line in one section',
   ];
   for (const [body, expected] of cases) assert.equal(firstHiddenLine(body, 'Release notes'), expected, body);
 });
+
+test('a comment opener inside an inline code span stays text; the first opener wins', () => {
+  const cases = [
+    ['span before a second reference', 'Closes #1\nuse `<!--` here\nCloses #2\n<!-- note -->', [1, 2]],
+    ['double backtick span', 'a ``<!-- ` x`` b\nCloses #2\n<!-- note -->', [2]],
+    ['escaped backtick', 'a \\`<!-- b\nCloses #9\n-->\nCloses #2', [2]],
+    ['unmatched backtick before a comment', 'a ` b <!-- Closes #9 --> c\nCloses #2', [2]],
+    ['comment holding backticks', 'x <!-- a ` b --> Closes #2 ` y', [2]],
+    ['HTML block line inside an open run', 'a ` b\n<!-- Closes #9 -->\nCloses #2 `', [2]],
+    ['block quote continuation', '>> see `foo\n>> bar` Closes #2 and `x`\n\n> ```\n> Closes #8\n> ```', [2]],
+    ['raw HTML block', '<section>\n`<!-- x` Closes #9 -->\n</section>\n\nCloses #2', [2]],
+    ['fence in a list item', '1. a\n\n    ```\n    b\n\n    Closes #8\n    ```\n\nCloses #2', [2]],
+    ['table cell', '| a | b |\n|---|---|\n| x ` | <!-- q ` Closes #9 --> |\n\nCloses #2', [2]],
+    ['span cut by a blank line', 'a ` b\n\nc <!-- Closes #9 --> d ` e\nCloses #2', [2]],
+    ...[['1. a', '2.'], ['9) a', '10)'], ['- a', '    -'], ['| a', '|'], ['a', '===\n']].map(([first, next]) => [next, `${first} \` b\n${next} c <!-- Closes #9 --> d \` e\nCloses #2`, [2]]),
+    ['heading', '## a ` b\nc <!-- Closes #9 --> d ` e\nCloses #2', [2]],
+    ['closing reference in a span', 'Use `Closes #1 <!--` and ``Fixes #2``\nCloses #3\n<!-- note -->', [3]],
+  ];
+  for (const [name, body, numbers] of cases) assert.deepEqual(findClosingRefs(body).map((ref) => ref.number), numbers, name);
+  for (const [name, body] of cases) assert.doesNotMatch(stripCommentsAndFences(body), /#9/, name);
+  assert.equal(stripCommentsAndFences('a `<!-- b` c\n<!-- d -->'), 'a `<!-- b` c\n');
+  const criteria = '## Acceptance criteria\n- [ ] AC1 quote `<!--` here\n- [ ] AC2 two\n\n<!-- note -->\n';
+  assert.deepEqual(criterionIds(parseSections(criteria).byName['Acceptance criteria'], 'AC'), ['AC1', 'AC2']);
+  assert.deepEqual(criterionIds(stripCommentsAndFences('<details>\n<summary>`<!--` old</summary>\n\n- [ ] AC9 hidden\n-->\n</details>\n\n- [ ] AC1 x'), 'AC'), ['AC1']);
+});
+
+test('the scan stays linear on many unmatched backtick runs', () => {
+  const lengths = Array.from({ length: 400 }, (_, index) => '`'.repeat(index + 1)).join(' ');
+  for (const text of [lengths, `a ${'`'.repeat(100000)}`, '` '.repeat(50001), 'a `b\n'.repeat(50000)]) {
+    assert.equal(stripCommentsAndFences(`${text}\n<!-- x -->`), `${text}\n`);
+  }
+});

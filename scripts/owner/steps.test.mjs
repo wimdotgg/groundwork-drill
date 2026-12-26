@@ -751,3 +751,31 @@ test('#308 AC3 a default slug over 34 characters refuses before config.json or C
   assert.deepEqual(snapshotCopyFiles(clone), before);
   assert.ok(!io.calls.some((call) => call.startsWith('git commit') || call.startsWith('gh repo')));
 });
+
+test('repo-copy removes groundwork legacyEpics and checks and keeps the layout of the rest', async (t) => {
+  const { clone, org, upstream } = cloneFixture(t);
+  const own = `  "legacyEpics": [334],\n  "checks": {\n    "required": [\n      "scripts"\n    ]\n  },\n`;
+  write(upstream, CONFIG_PATH, CONFIG_TEXT.replace('  "trustedAuthors"', `${own}  "trustedAuthors"`));
+  git(upstream, '-c', 'user.name=Upstream', '-c', 'user.email=upstream@example.com', 'commit', '-q', '-am', 'gate settings');
+  git(clone, 'pull', '-q', 'origin', 'main');
+  const io = cloneIo(clone, { answers: [...COPY_ANSWERS], org });
+  assert.equal(await repoCopy(io), true);
+  const text = readFileSync(path.join(clone, CONFIG_PATH), 'utf8');
+  assert.deepEqual(Object.keys(JSON.parse(text)).filter((key) => ['legacyEpics', 'checks'].includes(key)), []);
+  assert.ok(text.includes(`\n${INLINE_LINE}\n`));
+  assert.ok(io.output.includes("remove from it, as groundwork's own settings: legacyEpics, checks"));
+});
+
+test('repo-copy refuses by naming only the Gate key or the field it cannot rewrite', async (t) => {
+  const cases = [
+    ['  "trustedAuthors"', '  "checks": { "required": ["scripts"] }, "trustedAuthors"', /: delete checks from it, then rerun$/],
+    ['"accounts": {', '"accounts": { "note": {},', /^cannot update accounts in /],
+  ];
+  for (const [from, to, reason] of cases) {
+    const { clone, org, upstream } = cloneFixture(t);
+    write(upstream, CONFIG_PATH, CONFIG_TEXT.replace(from, to));
+    git(upstream, '-c', 'user.name=Upstream', '-c', 'user.email=upstream@example.com', 'commit', '-q', '-am', 'layout');
+    git(clone, 'pull', '-q', 'origin', 'main');
+    await assert.rejects(repoCopy(cloneIo(clone, { answers: [...COPY_ANSWERS], org })), { message: reason });
+  }
+});

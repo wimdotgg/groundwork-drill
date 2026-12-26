@@ -64,3 +64,48 @@ for (const testCase of cases) {
     }
   });
 }
+
+const integration = (actorId, overrides) => ({ actor_type: 'Integration', actor_id: actorId, bypass_mode: 'always', ...overrides });
+const PLACEHOLDER_ACTOR = integration('{{app-id:release}}');
+const ORGANIZATION_ADMIN_ACTOR = { actor_type: 'OrganizationAdmin', actor_id: 1, bypass_mode: 'always' };
+const PLAN_ONLY_CELL = '| differ (plan-only: App ID placeholder unresolved) |';
+
+function bypassActorsLine(liveActors, desiredActors = [PLACEHOLDER_ACTOR]) {
+  const ruleset = { name: 'tags', target: 'tag', enforcement: 'active', conditions: {}, rules: [] };
+  const { details } = evaluate({
+    eventName: 'pull_request', touched: true, repoKind: 'control', loadError: null, signals: {}, baseSettings: {},
+    desired: { settings: {}, labels: [], rulesets: [{ ...ruleset, bypass_actors: desiredActors }] },
+    live: { rulesets: { readable: true, value: [{ ...ruleset, bypass_actors: liveActors }] } },
+  }, config);
+  return details.split('\n').find((line) => line.startsWith('| rulesets | tags.bypass_actors |'));
+}
+
+test('C4 keeps extra Integration actors as ordinary drift', () => {
+  const line = bypassActorsLine([integration(5796650), integration(123456)]);
+  assert.ok(line.endsWith('| differ |'), line);
+});
+
+test('C4 marks plan-only when every live actor pairs with a desired one', () => {
+  for (const [live, desired] of [
+    [[integration(5796650)]],
+    [[integration(1), integration(2)], [PLACEHOLDER_ACTOR, integration('{{app-id:admin}}')]],
+    [[integration(2), { ...ORGANIZATION_ADMIN_ACTOR, actor_id: null }, integration(7)], [PLACEHOLDER_ACTOR, integration(7), ORGANIZATION_ADMIN_ACTOR]],
+  ]) {
+    const line = bypassActorsLine(live, desired);
+    assert.ok(line.endsWith(PLAN_ONLY_CELL), line);
+  }
+});
+
+test('C4 treats any other actor difference as ordinary drift', () => {
+  for (const [live, desired] of [
+    [[integration(1, { bypass_mode: 'pull_request' })]],
+    [[integration(1, { actor_type: 'Team' })]],
+    [[]],
+    [[integration(1), integration(8)], [PLACEHOLDER_ACTOR, integration(7)]],
+    [[integration(1), ORGANIZATION_ADMIN_ACTOR]],
+    [[integration(1)], [PLACEHOLDER_ACTOR, ORGANIZATION_ADMIN_ACTOR]],
+  ]) {
+    const line = bypassActorsLine(live, desired);
+    assert.ok(line.endsWith('| differ |'), line);
+  }
+});

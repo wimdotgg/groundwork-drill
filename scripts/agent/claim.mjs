@@ -1,13 +1,14 @@
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
+import { UNADOPTED, adoptionStateOf, baselineRefusal, loadAdoption } from '../lib/adoption.mjs';
 import { GitHubError, apiPath, createClient, currentRepo, repoFromEnv } from '../lib/github.mjs';
 import { loadConfig, repoRoot } from '../lib/config.mjs';
 import { sameLogin } from '../lib/trust.mjs';
 import {
   TITLE_TYPES, claimCommitMessage, findNearestEpic, isValidAgent, isValidSessionId, leaseState, loadIssueFacts,
   parseClaimCommit, parseConventionalTitle, parseFooter, resolveBase,
-  footerAnalysis, footerRefusal,
+  footerAnalysis, footerRefusal, footerSessions, IssueTypeError, resolveIssueType,
 } from '../lib/issue-model.mjs';
 import { unmetReadiness } from './next.mjs';
 import { fillTemplate, findClosingRefs, hasMarkerLine, removeMarkerLine, stripCommentsAndFences, templateSection } from '../lib/markdown.mjs';
@@ -17,7 +18,8 @@ import './token.mjs'; // exits on an unsupported Node before the script runs
 /** @typedef {{ claimComment: string, pullRequest: string }} Templates */
 /** @typedef {{ client: GitHubClient, repo: { owner: string, repo: string }, config: any, number: number,
  *   session: string, agent: string, templates: Templates, now: Date,
- *   findUnmetReadiness: (number: number) => Promise<{ code: string, reason: string }|null> }} ClaimContext */
+ *   findUnmetReadiness: (number: number) => Promise<{ code: string, reason: string }|null>,
+ *   adoption?: import('../lib/adoption.mjs').Adoption }} ClaimContext */
 /** @typedef {{ exitCode: number, reason?: string, pr?: number, mode?: 'claim'|'takeover' }} ClaimOutcome */
 
 export const EXIT_CLAIMED = 0;
@@ -29,6 +31,8 @@ const CREATED = 201;
 const OK = 200;
 const NEEDS_DECISION_LABEL = 'needs-decision';
 const UNKNOWN_SESSION = 'unknown';
+const ON_BASE_STATUSES = ['identical', 'behind'];
+const OFF_BASE_STATUSES = ['ahead', 'diverged'];
 const MS_PER_MINUTE = 60_000;
 const REPO_PATH = '/repos/{owner}/{repo}';
 const OWNED_PLACEHOLDERS = [
@@ -53,6 +57,7 @@ const issueBranch = (number) => `issue/${number}`;
 const formatTime = (now) => now.toISOString().slice(0, 16).replace('T', ' ');
 
 const footerSession = (body) => parseFooter(body)?.session ?? null;
+const notClaimable = (number) => `#${number} is not a claimable issue (a PR, closed, or without a claimable type)`;
 
 function titlePrefix(issueType) {
   const mapping = TITLE_TYPES[issueType];
@@ -91,7 +96,7 @@ function prTitleFor(prefix, issue) {
   return `${prefix}${parsed.breaking ? '!' : ''}: ${parsed.summary}`;
 }
 
-/** @returns {Promise<number[]>} the draft PRs on other issues that this session holds; a released draft is not held */
+/** @returns {Promise<{ number: number, body: string|null }[]>} the draft PRs on other issues that this session holds; a released draft is not held */
 async function findHeldDrafts(context) {
   const { client, repo, number, session } = context;
   const pulls = await client.paginate(apiPath(`${REPO_PATH}/pulls`, repoParams(repo)), { query: { state: 'open' } });
@@ -101,8 +106,7 @@ async function findHeldDrafts(context) {
       && pull.head.ref !== issueBranch(number)
       && isOurPull(context, pull)
       && !hasMarkerLine(pull.body ?? '', 'released')
-      && footerSession(pull.body) === session)
-    .map((pull) => pull.number);
+      && footerSessions(pull.body).includes(session));
 }
 
 async function findOpenPull(context) {
@@ -126,16 +130,41 @@ async function readBranch({ client, repo, number }) {
   return response.status === NOT_FOUND ? { exists: false, sha: null } : { exists: true, sha: response.data.object.sha };
 }
 
-async function headIsOwnClaimCommit(context, sha) {
-  const { client, repo, number, session } = context;
-  const response = await client.request('GET', apiPath(`${REPO_PATH}/git/commits/{sha}`, repoParams(repo, { sha })));
-  const claim = parseClaimCommit(response.data.message);
-  return claim?.kind === 'claim' && claim.number === number && claim.session === session;
+const unreadable = (what) => new GitHubError(`claim: ${what} could not be read; nothing was written; rerun claim`);
+
+async function readData(client, path, what) {
+  try {
+    return (await client.request('GET', path)).data;
+  } catch (error) {
+    throw unreadable(`${what} (${error.message})`);
+  }
 }
 
-async function branchBelongsToSession(context, sha, openPull) {
-  if (openPull) return !hasMarkerLine(openPull.body ?? '', 'released') && footerSession(openPull.body) === context.session;
-  return headIsOwnClaimCommit(context, sha);
+/** @returns {Promise<object|null>} the commit at `sha` when it is this session's own claim commit */
+async function readOwnClaimCommit({ client, repo, number, session }, sha) {
+  const path = apiPath(`${REPO_PATH}/git/commits/{sha}`, repoParams(repo, { sha }));
+  const commit = await readData(client, path, `head commit ${sha} of ${issueBranch(number)}`);
+  const claim = parseClaimCommit(commit.message);
+  return claim?.kind === 'claim' && claim.number === number && claim.session === session ? commit : null;
+}
+
+const isOwnPull = ({ session }, pull) => !hasMarkerLine(pull.body ?? '', 'released') && footerSession(pull.body) === session;
+
+/** Why a rerun must not open its PR: today's base may not be the one the branch was cut from; null when it is. */
+async function strayBaseReason({ client, repo, number }, claimCommit, base) {
+  const parentSha = claimCommit.parents?.[0]?.sha;
+  if (!parentSha) throw unreadable(`the parent of the claim commit of ${issueBranch(number)}`);
+  const comparison = `the comparison of ${base.name} with ${parentSha}`;
+  const path = apiPath(`${REPO_PATH}/compare/{from}...{to}`, repoParams(repo, { from: base.sha, to: parentSha }));
+  const status = (await readData(client, path, comparison))?.status;
+  if (ON_BASE_STATUSES.includes(status)) return null;
+  if (!OFF_BASE_STATUSES.includes(status)) throw unreadable(comparison);
+  const branch = issueBranch(number);
+  return `${branch} was cut from ${parentSha}, which is not on ${base.name}, the base claim would use now; `
+    + 'a PR would carry commits of another base, so nothing was written; '
+    + `if the parent Epic of #${number} or its branch changed by mistake, restore it and rerun claim; `
+    + 'otherwise delete the branch, which holds only the empty claim commit, with '
+    + `\`node scripts/agent/token.mjs exec -- git push origin --delete ${branch}\`, then rerun claim`;
 }
 
 /**
@@ -256,7 +285,10 @@ function takeoverRefusal(number, analysis) {
 async function takeOver(context, branchSha, pull, issue) {
   const { client, repo, number, session, agent, templates } = context;
   const held = { exitCode: EXIT_HELD, reason: `${issueBranch(number)} is held by another session` };
-  if (!await isTakeoverCandidate(context, pull, issue)) return held;
+  if (!await isTakeoverCandidate(context, pull, issue)) {
+    const refusal = footerRefusal(pull.body, pull.number);
+    return refusal ? { exitCode: EXIT_ERROR, reason: refusal } : held;
+  }
   const headCommit = (await client.request('GET', apiPath(`${REPO_PATH}/git/commits/{branchSha}`, repoParams(repo, { branchSha })))).data;
   if (isRecentForeignTakeover(context, headCommit)) return held;
   const strippedBody = removeMarkerLine(pull.body ?? '', 'released');
@@ -319,20 +351,33 @@ async function completeClaim(context, posts, resume) {
  * @returns {Promise<ClaimOutcome>}
  */
 export async function runClaim(context) {
-  const { client, repo, config, number, session } = context;
+  try {
+    return await claimIssue(context);
+  } catch (error) {
+    // Every type read comes before the first write, so a conflict leaves nothing behind.
+    if (!(error instanceof IssueTypeError)) throw error;
+    return { exitCode: EXIT_HELD, reason: `${notClaimable(context.number)}: ${error.message}` };
+  }
+}
+
+async function claimIssue(context) {
+  const { client, repo, config, number, session, adoption = UNADOPTED } = context;
   const held = await findHeldDrafts(context);
   if (held.length >= config.limits.tasksPerWorker) {
-    return { exitCode: EXIT_ERROR, reason: `session ${session} already holds draft PR #${held[0]}; finish or release it first` };
+    const [draft] = held;
+    const reason = [`session ${session} already holds draft PR #${draft.number}; finish or release it first`, footerRefusal(draft.body, draft.number)];
+    return { exitCode: EXIT_ERROR, reason: reason.filter(Boolean).join('; ') };
   }
   const issue = (await client.request('GET', apiPath(`${REPO_PATH}/issues/{number}`, repoParams(repo, { number })))).data;
-  const prefix = titlePrefix(issue.type?.name);
-  if (issue.pull_request || issue.state === 'closed' || !prefix) {
-    return { exitCode: EXIT_HELD, reason: `#${number} is not a claimable issue (a PR, closed, or without a claimable type)` };
-  }
+  // Ahead of the takeover path, which does not check readiness.
+  if (adoptionStateOf(adoption, issue) === 'baselined') return { exitCode: EXIT_HELD, reason: baselineRefusal(number) };
+  const prefix = issue.pull_request || issue.state === 'closed' ? null : titlePrefix(resolveIssueType(issue, config));
+  if (!prefix) return { exitCode: EXIT_HELD, reason: notClaimable(number) };
   const posts = renderPosts(context, issue, prefix);
   const branch = await readBranch(context);
   const openPull = branch.exists ? await findOpenPull(context) : null;
-  if (branch.exists && !await branchBelongsToSession(context, branch.sha, openPull)) {
+  const claimCommit = branch.exists && !openPull ? await readOwnClaimCommit(context, branch.sha) : null;
+  if (branch.exists && !(openPull ? isOwnPull(context, openPull) : claimCommit)) {
     if (openPull) return takeOver(context, branch.sha, openPull, issue);
     return { exitCode: EXIT_HELD, reason: `${issueBranch(number)} is held by another session` };
   }
@@ -340,7 +385,9 @@ export async function runClaim(context) {
     const unmet = await context.findUnmetReadiness(number);
     if (unmet) return { exitCode: EXIT_HELD, reason: `#${number} is not ready (${unmet.code}): ${unmet.reason}` };
   }
-  const base = openPull ? null : await resolveBase(client, repo, await findNearestEpic(client, repo, issue));
+  const base = openPull ? null : await resolveBase(client, repo, await findNearestEpic(client, repo, issue, config));
+  const strayReason = claimCommit ? await strayBaseReason(context, claimCommit, base) : null;
+  if (strayReason) return { exitCode: EXIT_ERROR, reason: strayReason };
   if (!branch.exists && !await createClaimRef(context, base.sha)) {
     return { exitCode: EXIT_HELD, reason: `${issueBranch(number)} is already claimed` };
   }
@@ -384,6 +431,7 @@ async function main(argv, env) {
   const repo = env.GITHUB_REPOSITORY ? repoFromEnv(env) : await currentRepo();
   const config = await loadConfig({ root });
   const now = new Date();
+  const adoption = await loadAdoption(client, repo);
   const context = {
     client,
     repo,
@@ -396,7 +444,8 @@ async function main(argv, env) {
       pullRequest: await readFile(path.join(templatesDir, 'pull_request_template.md'), 'utf8'),
     },
     now,
-    findUnmetReadiness: async (number) => unmetReadiness(await loadIssueFacts(client, { ...repo, number }, { config }), { config, now }),
+    adoption,
+    findUnmetReadiness: async (number) => unmetReadiness(await loadIssueFacts(client, { ...repo, number }, { config, adoption }), { config, now }),
   };
   const outcome = await runClaim(context);
   report(cli, outcome);

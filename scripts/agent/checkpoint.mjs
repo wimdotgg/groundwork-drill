@@ -8,7 +8,7 @@ import { CONFIG_DIR, ConfigError, loadConfig, repoRoot } from '../lib/config.mjs
 import { apiPath, currentRepo, createClient, GitHubError, repoFromEnv } from '../lib/github.mjs';
 import { DEFAULT_BASE, footerRefusal, isValidSessionId, parseFooter } from '../lib/issue-model.mjs';
 import {
-  fillTemplate, parseSections, parseStateSection, replaceSection, stripCommentsAndFences, templatePlaceholders,
+  fillTemplate, hasMarker, hasMarkerLine, parseSections, parseStateSection, replaceSection, stripCommentsAndFences, templatePlaceholders,
 } from '../lib/markdown.mjs';
 import './token.mjs'; // exits on an unsupported Node before the script runs
 
@@ -73,6 +73,11 @@ function render({ input, header, templates, limits }) {
   const keys = { ...header };
   for (const name of STATE_FIELDS) keys[name.toLowerCase()] = input.fields[name];
   const state = fillTemplate(templates.state, keys).text.trimEnd();
+  // Backticks of two fields can pair up, so the fields are checked together as well.
+  if ([state, ...STATE_FIELDS.map((name) => input.fields[name])].some((text) => hasMarkerLine(text, 'released'))) {
+    const released = STATE_FIELDS.filter((name) => hasMarker(input.fields[name], 'released'));
+    throw new CheckpointError(`input fields hold the released marker alone on a line, which would release this claim: ${released.join(', ')}; put it in backticks inside a sentence or remove it`);
+  }
   const comment = fillTemplate(templates.comment, { ...header, journal: input.journal });
   if (comment.unfilled.length > 0) throw new CheckpointError(`journal comment has unfilled ${comment.unfilled.join(', ')}`);
   if (templatePlaceholders(state).length > 0) throw new CheckpointError('State still has a <...> placeholder');
@@ -84,10 +89,12 @@ function render({ input, header, templates, limits }) {
 }
 
 async function findPullRequest({ client, repo, branch }) {
-  const pulls = await client.request('GET', apiPath('/repos/{owner}/{repo}/pulls', repo), {
+  const pulls = await client.paginate(apiPath('/repos/{owner}/{repo}/pulls', repo), {
     query: { head: `${repo.owner}:${branch}`, state: 'open' },
   });
-  return pulls.data[0] ?? null;
+  // GitHub answers `head=owner:branch` with PRs from the owner's forks too.
+  const ownRepository = `${repo.owner}/${repo.repo}`.toLowerCase();
+  return pulls.find((pull) => pull.head?.repo?.full_name?.toLowerCase() === ownRepository) ?? null;
 }
 
 async function push({ git, branch, base }) {

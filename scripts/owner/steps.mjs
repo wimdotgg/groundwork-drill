@@ -3,6 +3,7 @@
 // From setup-state.json the steps read only org and consent.answeredAt, which setup.mjs validates before any step runs.
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
+import { GROUNDWORK_ONLY_KEYS, withoutGroundworkOnlyKeys } from '../lib/config.mjs';
 
 const CONTROL_CHARACTERS = /\p{Cc}/gu;
 const CONFIG_PATH = '.github/groundwork/config.json';
@@ -228,14 +229,25 @@ function fillCodeowners(text, owner) {
 
 const nestedJson = (value) => JSON.stringify(value, null, 2).replaceAll('\n', '\n  ');
 
-// Rewrites only org, accounts and apps, so the rest of the file keeps its layout and upstream merges stay clean.
+// A top-level member on its own lines, as the kit writes it, whose value holds no nested object.
+const withoutMember = (text, key) => text.replace(new RegExp(`^  "${key}": (?:\\[[^\\]]*\\]|\\{[^{}]*\\}),\\r?\\n`, 'm'), '');
+
+function updateProblem(written, wanted) {
+  const left = GROUNDWORK_ONLY_KEYS.filter((key) => Object.hasOwn(written, key));
+  if (left.length) return `cannot rewrite ${CONFIG_PATH} in place: delete ${left.join(' and ')} from it, then rerun`;
+  const stale = Object.keys(wanted).filter((key) => !isDeepStrictEqual(written[key], wanted[key]));
+  return `cannot update ${stale.join(' and ')} in ${CONFIG_PATH} in place`;
+}
+
+// Edits in place, so the rest of the file keeps its layout and upstream merges stay clean.
 function updateConfigText(text, { org, accounts, apps }) {
-  const updated = text
+  const updated = GROUNDWORK_ONLY_KEYS.reduce(withoutMember, text)
     .replace(/("org":\s*)"[^"]*"/, (_, key) => `${key}${JSON.stringify(org)}`)
     .replace(/("accounts":\s*)\{[^{}]*\}/, (_, key) => `${key}${nestedJson(accounts)}`)
     .replace(/("apps":\s*)\{[^{}]*\}/, (_, key) => `${key}${nestedJson(apps)}`);
-  const expected = { ...JSON.parse(text), org, accounts, apps };
-  return isDeepStrictEqual(JSON.parse(updated), expected) ? updated : refuse(`cannot update org, accounts and apps in ${CONFIG_PATH} in place`);
+  const written = JSON.parse(updated);
+  const expected = { ...withoutGroundworkOnlyKeys(JSON.parse(text)), org, accounts, apps };
+  return isDeepStrictEqual(written, expected) ? updated : refuse(updateProblem(written, { org, accounts, apps }));
 }
 
 async function writeSetupFiles(io, org) {
@@ -253,6 +265,8 @@ async function writeSetupFiles(io, org) {
   const updated = updateConfigText(configText, { org, accounts, apps });
   io.print(`write ${CONFIG_PATH}:`);
   printBlock(io, JSON.stringify({ org, accounts, apps }, null, 2));
+  const dropped = GROUNDWORK_ONLY_KEYS.filter((key) => Object.hasOwn(JSON.parse(configText), key));
+  if (dropped.length) io.print(`remove from it, as groundwork's own settings: ${dropped.join(', ')}`);
   io.print(`write ${CODEOWNERS_PATH}: every owner becomes @${owner}`);
   if (!(await confirm(io, 'Write them? y/N '))) return false;
   io.writeText(fromRoot(io, CONFIG_PATH), updated);

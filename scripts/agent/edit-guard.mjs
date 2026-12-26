@@ -8,7 +8,8 @@ const ISSUE_BRANCH = /^(issue|epic|plan|sync)\/[1-9][0-9]*$/;
 const GIT_ENV_KEYS = ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR', 'GIT_CEILING_DIRECTORIES', 'GIT_OBJECT_DIRECTORY'];
 const SETUP_FILES = new Set(['.github/groundwork/config.json', '.github/CODEOWNERS', '.release-please-manifest.json', 'version.txt', 'CHANGELOG.md']);
 const SETUP_DOC = /^docs\/runs\/\d{4}-\d{2}-\d{2}-setup-consent\.md$/;
-const GIT_TIMEOUT_MS = 2000;
+// All Git calls of one check share this, counted from process start; the hook in .claude/settings.json stops the guard at 15 s.
+const GIT_BUDGET_MS = 10000;
 const WARNINGS = {
   input: ['The edit guard received empty or malformed hook input', 'retry the edit; if it repeats, ask the owner to inspect the hook'],
   path: ['The edit guard received no file path', 'retry the edit; if it repeats, ask the owner to inspect the hook configuration'],
@@ -33,8 +34,10 @@ function gitEnvironment() {
   for (const key of GIT_ENV_KEYS) delete env[key];
   return env;
 }
-function runGit(directory, args) {
-  const options = { encoding: 'utf8', env: gitEnvironment(), timeout: GIT_TIMEOUT_MS, windowsHide: true };
+export function runGit(directory, args) {
+  // execFile treats a timeout of 0 as no limit.
+  const timeout = Math.max(1, Math.ceil(GIT_BUDGET_MS - performance.now()));
+  const options = { encoding: 'utf8', env: gitEnvironment(), timeout, windowsHide: true };
   return new Promise((resolvePromise, reject) => {
     execFile('git', ['-C', directory, ...args], options, (error, stdout, stderr) => {
       if (error) reject(Object.assign(error, { stdout, stderr, isGitError: true }));
@@ -128,9 +131,12 @@ export async function check(input, { guardFile = fileURLToPath(import.meta.url),
   if (!TOOLS.has(input.tool_name)) return null;
   if (typeof input.tool_input?.file_path !== 'string') throw Object.assign(new Error(), { name: 'MissingFilePath' });
   const { directory, target } = resolveTarget(input.tool_input.file_path, input.cwd);
+  const pendingBranch = branch(directory, run);
+  // A branch error counts only once the repository is known; until then it must not surface as an unhandled rejection.
+  pendingBranch.catch(() => {});
   const repo = await repository(directory, run);
   if (!repo) return null;
-  const currentBranch = await branch(directory, run);
+  const currentBranch = await pendingBranch;
   if (currentBranch && ISSUE_BRANCH.test(currentBranch)) return null;
   const ownCommon = realpathSync.native(await run(dirname(guardFile), ['rev-parse', '--path-format=absolute', '--git-common-dir']));
   if (relative(repo.common, ownCommon) !== '') return null;

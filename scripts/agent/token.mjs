@@ -1,13 +1,14 @@
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { createSign } from 'node:crypto';
 import { accessSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { GitHubError, apiPath, createClient } from '../lib/github.mjs';
+import { GitHubError, apiPath, createClient, repoFromEnv } from '../lib/github.mjs';
 import { loadConfig, repoRoot } from '../lib/config.mjs';
 
 /** @typedef {import('../lib/github.mjs').GitHubClient} GitHubClient */
+/** @typedef {import('../lib/github.mjs').RepoRef} RepoRef */
 /** @typedef {{ env: Record<string, string|undefined>, platform: string, slug: string,
  *   readText: (file: string) => Promise<string>, decryptDpapi: (file: string) => Promise<string> }} KeySources */
 
@@ -21,6 +22,17 @@ const DPAPI_SCRIPT = '$s = Get-Content $env:GROUNDWORK_DPAPI_FILE | ConvertTo-Se
 const USAGE = 'usage: token.mjs exec -- <command> [args...] | token.mjs credential <get|store|erase>';
 
 const MIN_NODE_MAJOR = 24;
+const NOT_INSTALLED_STATUSES = [403, 404];
+const OWNER_PATTERN = /^[A-Za-z0-9-]+$/;
+const REPO_PATTERN = /^[A-Za-z0-9._-]+$/;
+const ORIGIN_PATTERNS = [
+  /^https:\/\/(?:[^\\/?#@]*@)?github\.com(?::443)?\/([^/]+)\/([^/]+?)(?:\.git)?\/?$/i,
+  /^git@github\.com:([^/]+)\/([^/]+?)(?:\.git)?\/?$/i,
+  /^ssh:\/\/git@(?:github\.com(?::22)?|ssh\.github\.com:443)\/([^/]+)\/([^/]+?)(?:\.git)?\/?$/i,
+];
+// Git or the caller can set these, and they would point the exec parent and the credential helper at different repositories.
+const GIT_REDIRECT_VARIABLES = ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_CONFIG_PARAMETERS', 'GIT_CONFIG_COUNT'];
+const REPOSITORY_OVERRIDE = 'set GITHUB_REPOSITORY=<owner>/<repo>';
 
 /**
  * Every agent script ends with `if (import.meta.main)`, which an old Node leaves undefined, so the script would
@@ -112,16 +124,65 @@ export function createAppJwt({ clientId, privateKey, now = new Date() }) {
   }
 }
 
+// "." and ".." pass the character set, but fetch would normalise them into another endpoint.
+const isRepository = ({ owner, repo }) => OWNER_PATTERN.test(owner) && REPO_PATTERN.test(repo) && repo !== '.' && repo !== '..';
+
+function repositoryFromEnv(env) {
+  const malformed = 'token: GITHUB_REPOSITORY must be <owner>/<repo>; correct or unset it';
+  let repository;
+  try {
+    repository = repoFromEnv(env);
+  } catch {
+    throw new GitHubError(malformed);
+  }
+  if (!isRepository(repository)) throw new GitHubError(malformed);
+  return repository;
+}
+
+function readOrigin({ env, root }) {
+  const gitEnv = Object.fromEntries(Object.entries(env).filter(([name]) => !GIT_REDIRECT_VARIABLES.includes(name.toUpperCase())));
+  return new Promise((resolve, reject) => {
+    const unreadable = () => new GitHubError(`token: cannot read the origin remote; add it, or ${REPOSITORY_OVERRIDE}`);
+    execFile('git', ['-C', root, 'remote', 'get-url', 'origin'], { env: gitEnv, windowsHide: true },
+      (error, stdout) => (error ? reject(unreadable()) : resolve(stdout.trim())));
+  });
+}
+
+/** @returns {Promise<RepoRef>} `GITHUB_REPOSITORY` when set, else the github.com repository of the origin of `root` */
+export async function resolveRepository({ env, root }) {
+  if (env.GITHUB_REPOSITORY) return repositoryFromEnv(env);
+  const url = await readOrigin({ env, root });
+  const match = ORIGIN_PATTERNS.map((pattern) => pattern.exec(url)).find(Boolean);
+  const repository = match && { owner: match[1], repo: match[2] };
+  // The URL stays out of the message: it can hold a credential.
+  if (!repository || !isRepository(repository)) {
+    throw new GitHubError(`token: origin is not a github.com repository URL; fix it, or ${REPOSITORY_OVERRIDE}`);
+  }
+  return repository;
+}
+
+function installationError({ owner, repo }, response, problem) {
+  const detail = [response.status, response.data?.message].filter(Boolean).join(' ');
+  return new GitHubError(`token: ${owner}/${repo}: ${problem} (HTTP ${detail}); install the agent App on ${owner} with access to ${repo}, then rerun`);
+}
+
 /**
  * @param {GitHubClient} client authenticated with the App JWT
- * @param {string} org
+ * @param {RepoRef} repository
  * @returns {Promise<string>} installation token covering every repository of the installation
  */
-export async function mintInstallationToken(client, org) {
-  const installation = await client.request('GET', apiPath('/orgs/{org}/installation', { org }));
-  if (typeof installation.data?.id !== 'number') throw new GitHubError(`token: ${org} has no installation of this App`);
-  const response = await client.request('POST', apiPath('/app/installations/{id}/access_tokens', { id: installation.data.id }));
-  if (!response.data?.token) throw new GitHubError('token: access_tokens response has no token');
+export async function mintInstallationToken(client, repository) {
+  const options = { okStatuses: NOT_INSTALLED_STATUSES };
+  const installation = await client.request('GET', apiPath('/repos/{owner}/{repo}/installation', repository), options);
+  const id = installation.data?.id;
+  if (typeof id !== 'number') throw installationError(repository, installation, 'no installation of this App');
+  // A transferred repository redirects to the new owner, whose installation must not be used.
+  if (installation.data.account?.login?.toLowerCase() !== repository.owner.toLowerCase()) {
+    throw new GitHubError(`token: ${repository.owner}/${repository.repo}: the installation belongs to another account; `
+      + 'update the origin remote or GITHUB_REPOSITORY');
+  }
+  const response = await client.request('POST', apiPath('/app/installations/{id}/access_tokens', { id }), options);
+  if (!response.data?.token) throw installationError(repository, response, 'no installation token');
   return response.data.token;
 }
 
@@ -197,7 +258,8 @@ async function main(argv) {
   const isCredential = mode === 'credential';
   if (isCredential && rest[0] !== 'get') return 0;
   if (!isCredential && (mode !== 'exec' || rest[0] !== '--' || rest.length < 2)) throw new GitHubError(USAGE);
-  const config = await loadConfig({ root: repoRoot(import.meta.url) });
+  const root = repoRoot(import.meta.url);
+  const config = await loadConfig({ root });
   const slug = config.apps.agent;
   if (!slug) throw new GitHubError('token: config.json has no apps.agent');
   const sources = {
@@ -205,11 +267,14 @@ async function main(argv) {
     readText: (file) => readFile(file, 'utf8'), decryptDpapi: decryptWithPowershell,
   };
   if (!isCredential && isAutomaticCheckpoint(rest) && !credentialSourcesConfigured(sources)) {
-    process.stdout.write(`token: automatic checkpoint skipped; set ${CLIENT_ID_VARIABLE} and ${KEY_FILE_VARIABLE}; see docs/setup.md\n`);
+    // Projects made from the template have no docs/setup.md of their own.
+    const setupPage = `https://github.com/${config.org}/${config.controlRepo}/blob/main/docs/setup.md`;
+    process.stdout.write(`token: automatic checkpoint skipped; set ${CLIENT_ID_VARIABLE} and ${KEY_FILE_VARIABLE}; see ${setupPage}\n`);
     return 0;
   }
   const jwt = createAppJwt({ clientId: await resolveClientId(sources), privateKey: await resolvePrivateKey(sources) });
-  const token = await mintInstallationToken(createClient({ env: process.env, token: jwt }), config.org);
+  const repository = await resolveRepository({ env: process.env, root });
+  const token = await mintInstallationToken(createClient({ env: process.env, token: jwt }), repository);
   if (isCredential) {
     process.stdout.write(credentialOutput('get', token));
     return 0;

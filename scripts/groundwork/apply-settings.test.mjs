@@ -70,7 +70,7 @@ function readRoutes(repo, { kitInstalled = true, setupState = 'configured', live
     const rules = summary.name === 'main' ? mainRules : [];
     routes[`GET ${base}/rulesets/${summary.id}`] = { status: 200, data: { ...summary, rules } };
   }
-  for (const name of ['release', 'production', 'admin']) {
+  for (const name of ['release', 'production', 'admin', 'main']) {
     const refs = policies[name] ?? [];
     routes[`GET ${base}/environments/${name}/deployment-branch-policies?per_page=100`] = { status: 200, data: { branch_policies: refs } };
   }
@@ -232,6 +232,8 @@ test('control repo: full apply in spec order with rulesets last and controlRepos
     `POST ${base}/environments/release/deployment-branch-policies`,
     `PUT ${base}/environments/admin`,
     `POST ${base}/environments/admin/deployment-branch-policies`,
+    `PUT ${base}/environments/main`,
+    `POST ${base}/environments/main/deployment-branch-policies`,
     `gh secret set RELEASE_APP_KEY --env release --repo wimdotgg/${CONTROL}`,
     `gh variable set RELEASE_APP_CLIENT_ID --env release --repo wimdotgg/${CONTROL}`,
     `POST ${base}/labels`,
@@ -554,6 +556,7 @@ test('no log line or summary holds a secret value', async () => {
     `POST ${base}/actions/variables`,
     `PUT ${base}/environments/release`, `POST ${base}/environments/release/deployment-branch-policies`,
     `PUT ${base}/environments/admin`, `POST ${base}/environments/admin/deployment-branch-policies`,
+    `PUT ${base}/environments/main`, `POST ${base}/environments/main/deployment-branch-policies`,
     `POST ${base}/labels`, `POST ${base}/rulesets`,
   ]);
   const outcome = succeeded(await runOp({ root, reads: readRoutes(CONTROL), writes }));

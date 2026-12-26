@@ -1,7 +1,8 @@
 import { parseArgs } from 'node:util';
+import { UNADOPTED, loadAdoption } from '../lib/adoption.mjs';
 import { GitHubError, apiPath, createClient, currentRepo, repoFromEnv } from '../lib/github.mjs';
 import { loadConfig, repoRoot } from '../lib/config.mjs';
-import { DEFAULT_BASE, deriveStatus, footerRefusal, isValidSessionId, loadIssueFacts, parseFooter } from '../lib/issue-model.mjs';
+import { DEFAULT_BASE, deriveStatus, footerRefusal, isValidSessionId, loadIssueFacts, normalizeIssueBody, parseFooter } from '../lib/issue-model.mjs';
 import { hasMarker, parseSections, parseStateSection, removeMarker } from '../lib/markdown.mjs';
 import { isTrustedAuthor, sameLogin, untrustedBlock } from '../lib/trust.mjs';
 import './token.mjs'; // exits on an unsupported Node before the script runs
@@ -44,7 +45,7 @@ function issueSection({ facts }, config) {
 
 function epicSection({ epic }, config) {
   if (!epic) return section('Epic');
-  const { byName } = parseSections(epic.body);
+  const { byName } = parseSections(normalizeIssueBody('Epic', epic.body));
   const parts = ['Goal', 'Decisions'].map((name) => `## ${name}\n${byName[name]?.trim() ?? '(missing)'}`);
   return section('Epic', textBlock(`Epic #${epic.number} ${epic.title}\n\n${parts.join('\n\n')}`, { login: epic.author, kind: 'issue' }, config));
 }
@@ -226,15 +227,15 @@ async function loadPullData(client, repoRef, pull) {
 /**
  * @param {import('../lib/github.mjs').GitHubClient} client
  * @param {{ owner: string, repo: string, number: number, session: string|null }} target
- * @param {{ config: object, now?: Date }} context
+ * @param {{ config: object, now?: Date, adoption?: import('../lib/adoption.mjs').Adoption }} context
  * @returns {Promise<{ exitCode: number, result: object }>}   exit 3 when the PR footer names another session
  */
-export async function resume(client, { owner, repo, number, session }, { config, now = new Date() }) {
+export async function resume(client, { owner, repo, number, session }, { config, now = new Date(), adoption = UNADOPTED }) {
   if (config.limits.resumeLines < MIN_RESUME_LINES) {
     throw new GitHubError(`limits.resumeLines is ${config.limits.resumeLines}, below the ${MIN_RESUME_LINES} lines the briefing format needs`);
   }
   const repoRef = { owner, repo };
-  const facts = await loadIssueFacts(client, { ...repoRef, number }, { config });
+  const facts = await loadIssueFacts(client, { ...repoRef, number }, { config, adoption });
   const pullPath = facts.pr ? apiPath(`${REPO_PATH}/pulls/{number}`, { ...repoRef, number: facts.pr.number }) : null;
   const pull = pullPath ? (await client.request('GET', pullPath)).data : null;
   const heldBy = parseFooter(pull?.body)?.session ?? null;
@@ -274,7 +275,8 @@ async function main(argv) {
   const { number, session, json } = parseCliArguments(argv, process.env);
   const config = await loadConfig({ root: repoRoot(import.meta.url) });
   const repoRef = process.env.GITHUB_REPOSITORY ? repoFromEnv(process.env) : await currentRepo();
-  const outcome = await resume(createClient({ env: process.env }), { ...repoRef, number, session }, { config });
+  const client = createClient({ env: process.env });
+  const outcome = await resume(client, { ...repoRef, number, session }, { config, adoption: await loadAdoption(client, repoRef) });
   return report(outcome, json);
 }
 

@@ -1,0 +1,15 @@
+{
+  "prUrl": "https://github.com/wimdotgg/groundwork/pull/7", "headSha": "6017cf795003aa9e9ad831adc5f0bb4fa71930f7",
+  "exception": { "grantedBy": "wianvdm", "commitId": "6017cf795003aa9e9ad831adc5f0bb4fa71930f7", "headSha": "6017cf795003aa9e9ad831adc5f0bb4fa71930f7", "prNumber": 7 },
+  "rejectedExceptions": [{ "grantedBy": "wimdotgg-agent[bot]" }, { "commitId": "763238b95b40aad083e43f7d9ad00c2e8faecd52" }, { "headSha": "763238b95b40aad083e43f7d9ad00c2e8faecd52" }, { "prNumber": 8 }, { "items": [] }, { "items": null }, { "grantedBy": ["wianvdm"] }, { "items": ["something else"] }],
+  "sizeFacts": {
+    "eventName": "pull_request", "author": "wimdotgg-agent[bot]", "changedFiles": 3, "validLabels": ["size-exception"], "pr": { "number": 7, "headSha": "6017cf795003aa9e9ad831adc5f0bb4fa71930f7" },
+    "files": [{ "filename": "src/a.js", "previousFilename": null, "status": "modified", "additions": 300, "deletions": 0, "patch": null },
+      { "filename": "src/b.js", "previousFilename": null, "status": "modified", "additions": 100, "deletions": 50, "patch": null },
+      { "filename": "package-lock.json", "previousFilename": null, "status": "modified", "additions": 900, "deletions": 0, "patch": null }] }, "sizeItems": ["450/2"],
+  "integrityFacts": {
+    "eventName": "pull_request", "validLabels": ["integrity-exception"], "changedFiles": 3, "pr": { "number": 7, "headSha": "6017cf795003aa9e9ad831adc5f0bb4fa71930f7" },
+    "files": [{ "filename": "scripts/a.test.mjs", "previousFilename": null, "status": "removed", "additions": 0, "deletions": 9, "patch": null },
+      { "filename": "src/b.js", "previousFilename": null, "status": "modified", "additions": 1, "deletions": 0, "patch": "+run(); // e\u0073lint-disable-line" },
+      { "filename": "src/c.js", "previousFilename": null, "status": "modified", "additions": 1, "deletions": 0, "patch": "+run();" }] }, "integrityItems": ["src/b.js", "scripts/a.test.mjs"]
+}

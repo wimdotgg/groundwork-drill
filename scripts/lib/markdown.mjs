@@ -8,7 +8,14 @@ const STATE_FIELD = /^([A-Za-z][A-Za-z ]*):[ \t]*(.*)$/;
 const STATE_GROUP = /\(([^()]*)\)\s*$/;
 const HEADER_SEPARATOR = '·';
 const PLACEHOLDER = /<[^<>\s!/][^<>\n]*>/g;
-const INLINE_CODE = /(`+)(?:[^`]|(?!\1)`+)*?\1(?!`)/g;
+// Lines that end a paragraph, so a code span cannot reach over them. A paragraph line that only looks
+// like a list item or a table row ends it early.
+const PARAGRAPH_BREAK = /^[ \t]*(?:$|\||(?:[-+*]|\d{1,9}[.)])[ \t]+\S)|^ {0,3}(?:`{3,}|~{3,}|#{1,6}(?:[ \t]|$)|>|<!--|[=-]+[ \t]*$|([*_-])(?:[ \t]*\1){2,}[ \t]*$)/;
+const ATX_HEADING = /^ {0,3}#{1,6}(?:[ \t]|$)/;
+const QUOTE_PREFIX = /^(?: {0,3}> ?)+/;
+const HTML_BLOCK = /^ {0,3}<\/?(?:details|summary|div|section|hr|table|thead|tbody|tr|td|th|p|pre|ul|ol|li|h[1-6]|center|blockquote)(?=[\s/>]|$)/i;
+const NESTED_FENCE_INDENT = /^(?:[ \t]|>|[-+*][ \t]|\d{1,9}[.)][ \t])*$/;
+const TABLE_ROW = /^ {0,3}\|/;
 const LINE_START_INDENT = /^ {0,3}$/;
 const SHORT_COMMENT = /^<!---?>/;
 const CLOSING_REF = new RegExp(
@@ -63,15 +70,54 @@ function isHiddenCommentStart(text, index) {
   return LINE_START_INDENT.test(text.slice(lineStart, index)) && !SHORT_COMMENT.test(text.slice(index, index + 6));
 }
 
+/** Start of the line that ends the paragraph holding `from`, or the text length. */
+function paragraphEnd(text, from) {
+  const firstEnd = lineEndAt(text, from);
+  const firstLine = text.slice(text.lastIndexOf('\n', from) + 1, firstEnd);
+  if (ATX_HEADING.test(firstLine)) return firstEnd;
+  const cell = TABLE_ROW.test(firstLine) ? text.slice(from, firstEnd).search(/(?<!\\)\|/) : -1;
+  if (cell !== -1) return from + cell;
+  const quoted = QUOTE_PREFIX.test(firstLine);
+  let lineStart = firstEnd + 1;
+  while (lineStart < text.length) {
+    const lineEnd = lineEndAt(text, lineStart);
+    const line = text.slice(lineStart, lineEnd);
+    if (PARAGRAPH_BREAK.test(quoted ? line.replace(QUOTE_PREFIX, '') : line) || HTML_BLOCK.test(line)) return lineStart;
+    lineStart = lineEnd + 1;
+  }
+  return text.length;
+}
+
+/** Start offsets of every backtick run, by run length; `next` only moves forward, which keeps the scan linear. */
+function backtickRuns(text) {
+  const runs = new Map();
+  for (const { 0: run, index } of text.matchAll(/`+/g)) {
+    const entry = runs.get(run.length) ?? runs.set(run.length, { starts: [], next: 0 }).get(run.length);
+    entry.starts.push(index);
+  }
+  return runs;
+}
+
+function nextRunStart(runs, length, from) {
+  const entry = runs.get(length) ?? { starts: [], next: 0 };
+  while (entry.next < entry.starts.length && entry.starts[entry.next] < from) entry.next += 1;
+  return entry.starts[entry.next] ?? -1;
+}
+
 /**
- * One in-order scan: whichever of a fence (at a line start) or a comment opens first wins,
- * and the other construct inside it is inert. An unclosed comment indented by zero to three
- * spaces hides the rest of the text; an unclosed fence runs to the end. Input must be LF.
+ * One in-order scan: whichever of a fence (at a line start), a comment or a code span opens first
+ * wins, and the others inside it are inert. A span closes at the next backtick run of its length in
+ * its paragraph, else its backticks are text. An unclosed comment indented by zero to three spaces
+ * hides the rest of the text; an unclosed fence runs to the end. Input must be LF.
  * @param {string} text
- * @returns {{ dead: Uint8Array, hiddenTail: number }} dead marks comments and fences; hiddenTail is a line start or -1
+ * @returns {{ dead: Uint8Array, code: Uint8Array, hiddenTail: number }} dead marks comments and fences, code marks spans; hiddenTail is a line start or -1
  */
 function scanDead(text) {
   const dead = new Uint8Array(text.length);
+  const code = new Uint8Array(text.length);
+  const runs = backtickRuns(text);
+  let paragraphStop = -1;
+  let rawEnd = -1;
   let hiddenTail = -1;
   let index = 0;
   while (index < text.length) {
@@ -81,6 +127,24 @@ function scanDead(text) {
       const end = fenceEnd(text, index, fence[1]);
       dead.fill(1, index, end);
       index = end;
+      continue;
+    }
+    if (atLineStart && index >= rawEnd && HTML_BLOCK.test(text.slice(index, lineEndAt(text, index)))) {
+      const blank = text.slice(index).search(/\n[ \t]*(?:\n|$)/);
+      rawEnd = blank === -1 ? text.length : index + blank;
+    }
+    if (index >= rawEnd && text[index] === '\\' && (text[index + 1] === '`' || text[index + 1] === '\\')) {
+      index += 2;
+      continue;
+    }
+    if (index >= rawEnd && text[index] === '`') {
+      let length = 1;
+      while (text[index + length] === '`') length += 1;
+      if (paragraphStop <= index) paragraphStop = paragraphEnd(text, index);
+      const closer = nextRunStart(runs, length, index + length);
+      const isSpan = closer !== -1 && (closer < paragraphStop || (length > 2 && NESTED_FENCE_INDENT.test(text.slice(text.lastIndexOf('\n', index) + 1, index))));
+      if (isSpan) code.fill(1, index, closer + length);
+      index = isSpan ? closer + length : index + length;
       continue;
     }
     const short = SHORT_COMMENT.exec(text.slice(index, index + 6));
@@ -102,11 +166,19 @@ function scanDead(text) {
     dead.fill(1, index, commentEnd + 3);
     index = commentEnd + 3;
   }
-  return { dead, hiddenTail };
+  return { dead, code, hiddenTail };
 }
 
 function deadMask(text) {
   return scanDead(text).dead;
+}
+
+function withoutMarked(text, ...masks) {
+  let result = '';
+  for (let index = 0; index < text.length; index += 1) {
+    if (!masks.some((mask) => mask[index])) result += text[index];
+  }
+  return result;
 }
 
 /**
@@ -116,12 +188,7 @@ function deadMask(text) {
  */
 export function stripCommentsAndFences(text) {
   const normalized = normalizeNewlines(text);
-  const dead = deadMask(normalized);
-  let result = '';
-  for (let index = 0; index < normalized.length; index += 1) {
-    if (!dead[index]) result += normalized[index];
-  }
-  return result;
+  return withoutMarked(normalized, deadMask(normalized));
 }
 
 const MARKER_LINE = /^<!-- groundwork:\S+ -->$/;
@@ -183,7 +250,9 @@ export function parseSections(body) {
  * @returns {Array<{ keyword: string, owner: string|null, repo: string|null, number: number }>}
  */
 export function findClosingRefs(body) {
-  const text = stripCommentsAndFences(body).replace(INLINE_CODE, '');
+  const normalized = normalizeNewlines(body);
+  const { dead, code } = scanDead(normalized);
+  const text = withoutMarked(normalized, dead, code);
   return [...text.matchAll(CLOSING_REF)].map((match) => ({
     keyword: match[1].toLowerCase(),
     owner: match[2] ?? match[5] ?? null,

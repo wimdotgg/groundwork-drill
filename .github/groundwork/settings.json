@@ -94,6 +94,15 @@
       "deployment_refs": [ { "name": "main", "type": "branch" } ],
       "secrets": ["ADMIN_APP_KEY", "RELEASE_APP_KEY"],
       "variables": ["ADMIN_APP_CLIENT_ID", "RELEASE_APP_CLIENT_ID"]
+    },
+    "main": {
+      "repos": "control",
+      "reviewers": [],
+      "prevent_self_review": false,
+      "can_admins_bypass": true,
+      "deployment_refs": [ { "name": "main", "type": "branch" } ],
+      "secrets": ["KEEPER_APP_KEY"],
+      "variables": ["KEEPER_APP_CLIENT_ID"]
     }
   }
 }
