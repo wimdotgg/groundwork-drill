@@ -29,7 +29,7 @@ jobs:
       - id: plan
         env:
           GITHUB_TOKEN: ${{ github.token }}
-          GATE_MODE: shadow
+          GATE_MODE: active
         run: node scripts/gate/sweep.mjs plan
 
   # A called workflow, because judge and post are separate jobs that need one concurrency group per head: the group
