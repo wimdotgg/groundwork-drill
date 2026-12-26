@@ -1,36 +1,26 @@
 import { parseArgs } from 'node:util';
 import { GitHubError, apiPath, createClient, currentRepo, repoFromEnv } from '../lib/github.mjs';
 import { loadConfig, repoRoot } from '../lib/config.mjs';
-import { parseFooter } from '../lib/issue-model.mjs';
-import { sameLogin } from '../lib/trust.mjs';
+import { footerRefusal } from '../lib/issue-model.mjs';
+import { normalizeLabel, resolveActor, sameLogin } from '../lib/trust.mjs';
+import { findCleanUpdates as findGateCleanUpdates } from '../gate/clean-update.mjs';
+import { isSha } from '../gate/facts.mjs';
+import { footerState, newestBaseChange } from '../gate/read-pr.mjs';
+import { evaluateReview } from '../gate/review.mjs';
 import { dependabotCommitsAreTrusted, dependabotUpdateType, loadCommitFacts } from '../ci/pr-metadata.mjs';
 import './token.mjs'; // exits on an unsupported Node before the script runs
 
-/** @typedef {{ number: number, title: string, session: string|null }} ReviewEntry   session: the PR footer's, null without a footer */
-/** @typedef {{ number: number, title: string }} DependabotEntry */
+/** @typedef {{ number: number, title: string, session: string|null, reason?: string, head?: string, checks?: 'green'|'not green' }} ReviewEntry   session: the PR footer's, null when none is readable; head and checks: Dependabot PRs only */
+/** @typedef {{ number: number, title: string, reason?: string }} DependabotEntry */
 
 const REPO_PATH = '/repos/{owner}/{repo}';
 const USAGE = 'usage: review-queue.mjs [--json]';
 const DEPENDABOT_LOGIN = 'dependabot[bot]';
 const PASSING_CONCLUSIONS = ['success', 'skipped', 'neutral'];
-const IGNORED_REVIEW_STATES = ['PENDING', 'DISMISSED'];
-const REVIEWER_LINE = /^Reviewer: \S+ · session ([A-Za-z0-9._-]+)$/;
-
-function edgeLines(text) {
-  const lines = String(text ?? '').replace(/\r\n?/g, '\n').split('\n').map((line) => line.trim()).filter(Boolean);
-  return [lines.at(0), lines.at(-1)];
-}
-
-/**
- * The session named by a review's `Reviewer:` line, first or last non-empty line. Only a review of the PR's
- * current head by the agent account counts, so a later push puts the PR back in the queue.
- */
-function reviewerSession(review, { config, headSha }) {
-  if (IGNORED_REVIEW_STATES.includes(review.state) || review.commit_id !== headSha) return null;
-  if (!sameLogin(review.user?.login, config.accounts.agent)) return null;
-  const line = edgeLines(review.body).find((candidate) => REVIEWER_LINE.test(candidate));
-  return line ? REVIEWER_LINE.exec(line)[1] : null;
-}
+const RELEASE_ACTOR = 'app:release';
+const RELEASE_LABEL_PREFIX = 'autorelease:';
+const OWNER_PROTECTED_FOLDER = '.github/';
+const OWNER_APPROVAL_REASON = 'changes .github/: enqueue only after the owner approved the current head';
 
 /** Minor and patch trailers only; unclear or conflicting evidence stays out of the queue. */
 export function isMinorOrPatchBump(title, body, commitMessages) {
@@ -59,48 +49,118 @@ function targetsDefaultBranch(pull) {
   return pull.base.ref === pull.base.repo.default_branch;
 }
 
-async function awaitsReview(client, repoRef, { pull, config }) {
-  const session = parseFooter(pull.body)?.session ?? null;
-  const reviews = await client.paginate(apiPath(`${REPO_PATH}/pulls/{number}/reviews`, { ...repoRef, number: pull.number }));
-  const reviewedElsewhere = reviews.some((review) => {
-    const reviewer = reviewerSession(review, { config, headSha: pull.head.sha });
-    return reviewer !== null && reviewer !== session;
-  });
-  return reviewedElsewhere ? null : { number: pull.number, title: pull.title, session };
+/** Both signs are needed: a PR that only carries the label stays in the queue. */
+function isReleasePull(pull, config) {
+  const isLabeled = (pull.labels ?? []).some((label) => normalizeLabel(label.name).startsWith(RELEASE_LABEL_PREFIX));
+  return isLabeled && sameLogin(pull.user?.login, resolveActor(RELEASE_ACTOR, config));
 }
 
+const isDependabotPull = (pull) => sameLogin(pull.user?.login, DEPENDABOT_LOGIN);
+
+async function loadReviewFacts({ client, repoRef, config }, pull) {
+  const reviews = await client.paginate(apiPath(`${REPO_PATH}/pulls/{number}/reviews`, { ...repoRef, number: pull.number }));
+  return {
+    prKind: isDependabotPull(pull) ? 'dependabot' : 'main', prUrl: pull.html_url, headSha: pull.head.sha, agent: config.accounts.agent,
+    reviews: reviews.map((review) => ({
+      author: review.user?.login, body: review.body, state: review.state, commitId: review.commit_id, submittedAt: review.submitted_at ?? null,
+    })),
+    ...footerState(pull.body), cleanBaseUpdateFrom: [], cleanUpdateStop: null, baseChangedAt: null,
+  };
+}
+
+/** Time of the newest base change, null when there was none, undefined when it cannot be read. */
+async function loadBaseChangedAt({ client, repoRef }, { number }) {
+  const load = (list) => client.paginate(apiPath(`${REPO_PATH}/issues/{number}/${list}`, { ...repoRef, number }));
+  // GitHub documents some base changes as issue events only, so both lists are read.
+  return newestBaseChange([...await load('timeline'), ...await load('events')]);
+}
+
+const failureOf = (facts) => evaluateReview(facts).failures[0] ?? null;
+
+/** Computing updates is slow, so it runs only when a review would count if every reviewed commit were kept. */
+async function failureAfterUpdates(facts, loadUpdates) {
+  if (failureOf(facts) === null) return null;
+  const reviewedCommits = facts.reviews.map((review) => review.commitId).filter(isSha);
+  const bestCase = failureOf({ ...facts, cleanBaseUpdateFrom: reviewedCommits });
+  if (bestCase !== null) return bestCase;
+  const { from, stop } = await loadUpdates();
+  return failureOf({ ...facts, cleanBaseUpdateFrom: from, cleanUpdateStop: stop });
+}
+
+async function reviewFailure(context, pull) {
+  let updates;
+  const loadUpdates = () => (updates ??= context.findCleanUpdates({
+    remoteUrl: pull.base.repo.clone_url, headSha: pull.head.sha, baseRef: pull.base.ref, token: context.token,
+  }));
+  const facts = await loadReviewFacts(context, pull);
+  const failure = await failureAfterUpdates(facts, loadUpdates);
+  if (failure !== null) return failure;
+  const baseChangedAt = await loadBaseChangedAt(context, pull);
+  return baseChangedAt === null ? null : failureAfterUpdates({ ...facts, baseChangedAt }, loadUpdates);
+}
+
+function reasonFor({ kind, what, why, next }, pull) {
+  if (kind === 'review-missing') return {};
+  if (kind === 'review-footer') return { reason: footerRefusal(pull.body, pull.number) };
+  return { reason: `${what}. ${why} ${next}`.replace(/\s+/g, ' ') };
+}
+
+async function reviewEntry({ client, repoRef }, pull, failure) {
+  const entry = { number: pull.number, title: pull.title, session: footerState(pull.body).session, ...reasonFor(failure, pull) };
+  if (!isDependabotPull(pull)) return entry;
+  const checks = await checksAreGreen(client, repoRef, pull.head.sha) ? 'green' : 'not green';
+  return { ...entry, head: pull.head.sha, checks };
+}
+
+async function changesProtectedFolder(client, params) {
+  const files = await client.paginate(apiPath(`${REPO_PATH}/pulls/{number}/files`, params));
+  return files.some((file) => [file.filename, file.previous_filename].some((name) => name?.startsWith(OWNER_PROTECTED_FOLDER)));
+}
+
+/** Expects a PR whose second-agent review counts. */
 async function readyDependabotPull(client, repoRef, { pull, config }) {
   if (pull.auto_merge) return null;
   const { commitAuthors, commitMessages } = await loadCommitFacts(client, { ...repoRef, number: pull.number });
   if (!dependabotCommitsAreTrusted(commitAuthors, config)) return null;
   if (!isMinorOrPatchBump(pull.title, pull.body, commitMessages)) return null;
   if (!await checksAreGreen(client, repoRef, pull.head.sha)) return null;
-  return { number: pull.number, title: pull.title };
+  const entry = { number: pull.number, title: pull.title };
+  return await changesProtectedFolder(client, { ...repoRef, number: pull.number }) ? { ...entry, reason: OWNER_APPROVAL_REASON } : entry;
 }
 
 /**
- * Ready PRs without a review from another session, and Dependabot minor or patch PRs with green checks that are
- * not queued yet. Draft PRs are in neither list.
+ * Ready PRs to the default branch whose second-agent review does not count under Gate's rule, and reviewed Dependabot
+ * minor or patch PRs with green checks that are not queued yet. Drafts and release PRs are in neither list.
  * @param {import('../lib/github.mjs').GitHubClient} client
  * @param {{ owner: string, repo: string }} repoRef
- * @param {{ config: object }} context
+ * @param {{ config: object, findCleanUpdates?: typeof findGateCleanUpdates, token?: string }} options   token: for the Git fetch
  * @returns {Promise<{ review: ReviewEntry[], dependabot: DependabotEntry[] }>}
  */
-export async function reviewQueue(client, repoRef, { config }) {
+export async function reviewQueue(client, repoRef, { config, findCleanUpdates = findGateCleanUpdates, token }) {
+  const context = { client, repoRef, config, findCleanUpdates, token };
   const pulls = await client.paginate(apiPath(`${REPO_PATH}/pulls`, repoRef), { query: { state: 'open' } });
   const queue = { review: [], dependabot: [] };
-  const candidates = pulls.filter((candidate) => !candidate.draft && targetsDefaultBranch(candidate));
+  const candidates = pulls.filter((candidate) => !candidate.draft && targetsDefaultBranch(candidate) && !isReleasePull(candidate, config));
   // One request at a time: concurrent calls per PR are what trips GitHub's secondary rate limits.
   for (const pull of candidates) {
-    if (sameLogin(pull.user?.login, DEPENDABOT_LOGIN)) {
-      const entry = await readyDependabotPull(client, repoRef, { pull, config });
-      if (entry) queue.dependabot.push(entry);
+    const failure = await reviewFailure(context, pull);
+    if (failure !== null) {
+      queue.review.push(await reviewEntry(context, pull, failure));
       continue;
     }
-    const entry = await awaitsReview(client, repoRef, { pull, config });
-    if (entry) queue.review.push(entry);
+    const entry = isDependabotPull(pull) ? await readyDependabotPull(client, repoRef, { pull, config }) : null;
+    if (entry) queue.dependabot.push(entry);
   }
   return queue;
+}
+
+const reasonSuffix = ({ reason }) => (reason ? ` (${reason})` : '');
+
+function reviewLine(entry) {
+  const session = entry.session ? ` [session ${entry.session}]` : '';
+  const advice = entry.checks === 'not green' ? ': review once they are green' : '';
+  const head = entry.head ? ` [head ${entry.head}, checks ${entry.checks}${advice}]` : '';
+  return `review #${entry.number}: ${entry.title}${session}${head}${reasonSuffix(entry)}`;
 }
 
 /**
@@ -111,8 +171,8 @@ export async function reviewQueue(client, repoRef, { config }) {
 export function formatOutput({ review, dependabot }, { json }) {
   if (json) return JSON.stringify({ ok: true, review, dependabot });
   const lines = [
-    ...review.map((entry) => `review #${entry.number}: ${entry.title}${entry.session ? ` [session ${entry.session}]` : ''}`),
-    ...dependabot.map((entry) => `enqueue #${entry.number}: ${entry.title}`),
+    ...review.map(reviewLine),
+    ...dependabot.map((entry) => `enqueue #${entry.number}: ${entry.title}${reasonSuffix(entry)}`),
   ];
   return lines.length > 0 ? lines.join('\n') : 'nothing to review';
 }
@@ -127,7 +187,7 @@ async function main(argv) {
   const { json } = parseCliArguments(argv);
   const config = await loadConfig({ root: repoRoot(import.meta.url) });
   const repoRef = process.env.GITHUB_REPOSITORY ? repoFromEnv(process.env) : await currentRepo();
-  const queue = await reviewQueue(createClient({ env: process.env }), repoRef, { config });
+  const queue = await reviewQueue(createClient({ env: process.env }), repoRef, { config, token: process.env.GH_TOKEN || process.env.GITHUB_TOKEN });
   console.log(formatOutput(queue, { json }));
 }
 

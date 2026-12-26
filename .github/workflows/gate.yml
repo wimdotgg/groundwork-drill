@@ -1,0 +1,97 @@
+name: gate
+
+on:
+  # Runs from the default branch. No code, artifact or log of the run that started it is used, and no PR code
+  # is checked out: the scripts read the live facts of its head SHA through the API.
+  workflow_run: # zizmor: ignore[dangerous-triggers]
+    workflows: [gate-signal, ci]
+    types: [completed]
+
+permissions: {}
+
+# Keyed by SHA, not branch, which a fork can reuse. A run that will not judge, such as that of a push workflow
+# named ci, gets its own group: GitHub keeps one waiting run per group, and it must not push out a judgement.
+concurrency:
+  group: gate-${{ github.event.workflow_run.head_sha }}-${{ contains(fromJSON('["pull_request","pull_request_review","merge_group"]'), github.event.workflow_run.event) && 'judged' || 'unjudged' }}
+  cancel-in-progress: false
+
+jobs:
+  # The only reader of GATE_MODE. In post, a variable of the environment main would override the repository variable.
+  mode:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      mode: ${{ steps.mode.outputs.mode }}
+    steps:
+      - id: mode
+        env:
+          GATE_MODE: ${{ vars.GATE_MODE }}
+        run: |
+          case "${GATE_MODE}" in
+            '') echo "Gate is off." ;;
+            shadow | active) echo "mode=${GATE_MODE}" >> "${GITHUB_OUTPUT}" ;;
+            *)
+              echo "::error::WHAT: GATE_MODE holds an unknown value. WHY: Gate runs only in a known mode. NEXT: the owner sets the repository variable GATE_MODE to shadow or active, or deletes it to turn Gate off, at ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/settings/variables/actions"
+              exit 1 ;;
+          esac
+
+  judge:
+    needs: mode
+    if: needs.mode.outputs.mode != '' && contains(fromJSON('["pull_request","pull_request_review","merge_group"]'), github.event.workflow_run.event)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      actions: read
+      contents: read
+      issues: read
+      pull-requests: read
+    outputs:
+      verdict: ${{ steps.judge.outputs.verdict }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - id: judge
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GATE_MODE: ${{ needs.mode.outputs.mode }}
+        run: node scripts/gate/main.mjs
+
+  # always(): a judge that failed or was cancelled must end in a refusal, not in silence. The only job with the key.
+  post:
+    needs: [mode, judge]
+    if: >-
+      always() && needs.mode.outputs.mode != '' && needs.judge.outputs.verdict != 'none' &&
+      contains(fromJSON('["pull_request","pull_request_review","merge_group"]'), github.event.workflow_run.event)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: main
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - id: keeper
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          client-id: ${{ vars.KEEPER_APP_CLIENT_ID }}
+          private-key: ${{ secrets.KEEPER_APP_KEY }}
+          permission-checks: write
+          permission-pull-requests: write
+      - name: Post the result
+        env:
+          KEEPER_TOKEN: ${{ steps.keeper.outputs.token }}
+          VERDICT: ${{ needs.judge.outputs.verdict }}
+          GATE_MODE: ${{ needs.mode.outputs.mode }}
+        run: node scripts/gate/post.mjs

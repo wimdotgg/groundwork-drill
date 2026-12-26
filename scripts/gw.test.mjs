@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { createFixtureClient } from './lib/github.mjs';
 import { loadConfig } from './lib/config.mjs';
 import { checkIssue, claimCommand, main, processOptions } from './gw.mjs';
+import { FLAG, fixture, issue, repoRef } from './human/fixtures/status-world.mjs';
 
 const ROOT = fileURLToPath(new URL('../', import.meta.url));
 const TEMP = await mkdtemp(path.join(os.tmpdir(), 'gw-start-'));
@@ -16,6 +17,7 @@ const config = await loadConfig({ root: path.join(ROOT, 'scripts/lib/fixtures/co
 const repo = { owner: 'o', repo: 'r' };
 const BASE = '/repos/o/r';
 const CLAIM_5 = 'node scripts/agent/token.mjs exec -- node scripts/agent/claim.mjs 5 --session SESSION_ID --agent MODEL/HARNESS';
+const BASELINE_5 = '{"schemaVersion":1,"adoptedAt":"2026-02-01T00:00:00Z","issues":[{"number":5}]}';
 let sequence = 0;
 after(() => rm(TEMP, { recursive: true, force: true }));
 
@@ -152,6 +154,9 @@ function issueRoutes(spec = {}) {
     [`GET ${BASE}/git/ref/heads/issue/${number}`]: { status: ref ? 200 : 404, data: ref ?? {} },
     [`GET ${own}/comments?per_page=100`]: { status: 200, data: [] },
     [`GET ${BASE}/pulls?head=o%3Aissue%2F5&per_page=100&state=all`]: { status: 200, data: [] },
+    [`GET ${BASE}/contents/.github%2Fgroundwork%2Fadoption.json`]: spec.baselined
+      ? { status: 200, data: { encoding: 'base64', content: Buffer.from(BASELINE_5).toString('base64') } }
+      : { status: 404, data: {} },
     ...(ref ? { [`GET ${BASE}/git/commits/claim-sha`]: { status: 200, data: { message: 'chore(claim): #5 [session s]', committer: { date: NOW } } } } : {}),
   };
 }
@@ -180,4 +185,67 @@ test('start create and reuse use the expected child commands and environment', a
   assert.deepEqual(result.calls[0].slice(0, 4), [path.join(ROOT, 'scripts/agent/token.mjs'), 'exec', '--', process.execPath]);
   assert.deepEqual(result.calls[0].slice(-5), ['check-issue', '--issue', '5', '--type', 'Feature']);
   assert.equal(result.out, `${claimCommand(5)}\n`);
+});
+
+test('#413: check-issue compares --type with a label-mapped type and refuses a conflict', async () => {
+  const used = { ...config, issueTypeLabels: { 'type:feature': 'Feature', 'type:chore': 'Chore' } };
+  const routes = issueRoutes();
+  const check = (type, ...names) => {
+    Object.assign(routes[`GET ${BASE}/issues/5`].data, { type: null, labels: ['size:S', ...names].map((name) => ({ name })) });
+    return checkIssue({ client: createFixtureClient(routes), repo, config: used, number: 5, type, now: NOW });
+  };
+  assert.equal(await check('Feature', 'type:feature'), null);
+  assert.match(await check('Feature', 'type:chore'), /^#5 is Chore, not Feature; /);
+  assert.match(await check(undefined, 'type:feature', 'type:chore'), /^#5: issue #5 has type labels type:feature, type:chore; /);
+});
+
+const listLocalBranches = async () => [{ name: 'issue/7', committedAt: '2026-01-01T10:00:00Z' }];
+
+test('#403: status reads directly with the wrapper token, redacts tokens and exits 1 when GitHub fails', async () => {
+  const context = (client) => ({ env: { GH_TOKEN: 'secret-value' }, client, repo: repoRef, config, now: NOW, listLocalBranches });
+  const healthy = await invoke(['status'], undefined, context(fixture({ issues: [issue(20, { title: 'leak ghs_abc123', labels: [FLAG] })] }).client));
+  assert.deepEqual([healthy.code, healthy.calls.length], [0, 0]);
+  assert.match(healthy.out, /^Waiting on the owner \(1\)\n[\s\S]*#20 leak \[redacted\]\n/);
+  const failed = await invoke(['status', '--json'], undefined, context(createFixtureClient({})));
+  const report = JSON.parse(failed.out);
+  assert.deepEqual([failed.code, report.ok, report.local[0].branch], [1, false, 'issue/7']);
+});
+
+test('#403: status runs itself once through the wrapper and reports an outage when that prints nothing', async () => {
+  const context = { env: {}, now: NOW, listLocalBranches };
+  const passed = await invoke(['status', '--json'], { code: 1, stdout: 'report ghs_abc123\n', stderr: '' }, context);
+  const command = [process.execPath, path.join(ROOT, 'scripts/gw.mjs'), 'status', '--json'];
+  const wrapped = [path.join(ROOT, 'scripts/agent/token.mjs'), 'exec', '--', ...command];
+  assert.deepEqual([passed.code, passed.out, passed.calls], [1, 'report [redacted]\n', [wrapped]]);
+  const outage = await invoke(['status'], { code: 1, stdout: '', stderr: 'token: no key ghs_abc123\nmore\n' }, context);
+  assert.match(outage.out, /^Notices\n  github-unreachable: token: no key \[redacted\]; see docs\/setup\.md\n[\s\S]*issue\/7; last commit 2h ago/);
+  const refused = await invoke(['status', '--yaml'], undefined, context);
+  assert.deepEqual([outage.code, refused.code, refused.calls.length, refused.err], [1, 1, 0, 'usage: gw.mjs status [--json]\n']);
+});
+
+test('#414 AC7: check-issue names the pick-up step for a baselined issue, before it resolves its type', async () => {
+  const used = { ...config, issueTypeLabels: { 'type:feature': 'Feature' } };
+  const client = createFixtureClient(issueRoutes({ baselined: true, type: 'Task' }));
+  assert.match(await checkIssue({ client, repo, config: used, number: 5, type: 'Feature', now: NOW }), /^#5 is in the adoption baseline.*pick-up --issue 5/);
+});
+
+test('#566 AC3: gw pick-up wraps itself without a token and previews with one, with the criteria check of gw', async () => {
+  const wrapped = await invoke(['pick-up', '--issue', '5'], { code: 0, stdout: 'preview\n', stderr: '' }, { env: {} });
+  assert.deepEqual([wrapped.code, wrapped.out, wrapped.calls[0].slice(1, 3), wrapped.calls[0].slice(-3)], [0, 'preview\n', ['exec', '--'], ['pick-up', '--issue', '5']]);
+  const routes = issueRoutes({ baselined: true });
+  routes[`GET ${BASE}/issues/5`].data.body = 'old text';
+  const argv = ['pick-up', '--issue', '5', '--sections', await bodyFile('Feature', 'works correctly')];
+  const inside = await invoke(argv, undefined, { env: { GH_TOKEN: 'a-test-token' }, client: createFixtureClient(routes), repo, config });
+  assert.deepEqual([inside.code, inside.calls], [0, []], inside.err);
+  assert.match(inside.out, /AC1 is not observable/);
+  for (const argv of [['pick-up'], ['pick-up', '--issue', 'x'], ['pick-up', '--issue', '5', '--write'], ['pick-up', '--issue', '5', '--size', 'L']]) {
+    const refused = await invoke(argv, undefined, { env: {} });
+    assert.deepEqual([refused.code, refused.calls], [1, []], argv.join(' '));
+  }
+});
+
+test('#552 AC6: install refuses in a project, which has no installer', async () => {
+  const project = await invoke(['install', 'o/r', '--clone', 'x', '--issue', '5'], undefined, { root: TEMP, env: {} });
+  assert.deepEqual([project.code, project.calls.length], [1, 0]);
+  assert.match(project.err, /^install runs from a groundwork checkout.*not from a project.*\n$/);
 });

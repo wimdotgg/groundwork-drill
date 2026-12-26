@@ -2,18 +2,19 @@ import { execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { cp, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { createFixtureClient } from '../lib/github.mjs';
 import { loadConfig, repoRoot } from '../lib/config.mjs';
+import { evaluateMetadata } from '../gate/metadata.mjs';
 import { collect, dependabotUpdateType, evaluate, landingSquashMessage, measureSyncMerge, mergeMethod } from './pr-metadata.mjs';
 
 const root = repoRoot(import.meta.url);
 const configRoot = fileURLToPath(new URL('../lib/fixtures/config-root/', import.meta.url));
 const cases = JSON.parse(await readFile(new URL('./fixtures/pr-metadata.json', import.meta.url), 'utf8'));
-const config = await loadConfig({ root: configRoot });
+const config = { ...await loadConfig({ root: configRoot }), legacyEpics: [3] };
 const REPO = { owner: 'wimdotgg', repo: 'groundwork' };
 const ok = (data) => ({ status: 200, data, headers: {} });
 const PASS = { conclusion: 'pass', errorsInclude: [], actions: [] }, epicBody = '## Goal\ng\n## Success criteria\n- [ ] E1 x\n## Constraints\nc\n## Plan\np\n## Decisions\nd\n## Open questions\nq';
@@ -39,12 +40,12 @@ const sync21 = structuredClone(sync20);
 sync21.facts.pair.sync.conflicted.push('f20');
 sync21.facts.pair.sync.changed.push({ path: 'f20', lines: 0 });
 sync21.facts.pr.body += '\n- `f20`';
-const BASES = { child: { facts: child, expected: structuredClone(PASS) }, branchless: { facts: branchless, expected: structuredClone(PASS) },
+export const BASES = { child: { facts: child, expected: structuredClone(PASS) }, branchless: { facts: branchless, expected: structuredClone(PASS) },
   hotfix: { facts: cases.find((entry) => entry.description === 'standalone: p0 hotfix with size:S and base dev -> fail').facts, expected: structuredClone(PASS) },
   standalone: { facts: cases.find((entry) => entry.description === 'standalone: valid size:S task targeting main -> pass').facts, expected: structuredClone(PASS) },
   plan: pair('plan'), sync: pair('sync'), landing: pair('landing'), sync20, sync21 };
 
-function merge(base, overrides) {
+export function merge(base, overrides) {
   for (const [key, value] of Object.entries(overrides ?? {})) {
     base[key] = value && typeof value === 'object' && !Array.isArray(value) ? merge(base[key] ?? {}, value) : value;
   }
@@ -57,7 +58,7 @@ function fixtureCommitMessage(type) {
   return trailerMessage([entry]);
 }
 
-function withDefaults(facts, commitTypes) {
+export function withDefaults(facts, commitTypes) {
   if (facts.pr && facts.pr.baseRef === undefined) facts.pr.baseRef = 'main';
   facts.commitMessages = commitTypes?.map(fixtureCommitMessage) ?? facts.commitMessages ?? [];
   if (!facts.issue) return facts;
@@ -68,7 +69,7 @@ function withDefaults(facts, commitTypes) {
   return { ...facts, expectedBase, issue: { ...facts.issue, ancestors } };
 }
 
-async function factsFor(testCase, calls) {
+export async function factsFor(testCase, calls, used = config) {
   if (testCase.facts) return withDefaults(testCase.facts, testCase.commitTypes);
   const routes = structuredClone(testCase.routes);
   for (const response of Object.values(routes ?? {})) {
@@ -92,7 +93,7 @@ async function factsFor(testCase, calls) {
   }
   const client = routes ? createFixtureClient(routes, { onCall: (call) => calls?.push(call.path) }) : undefined;
   const { eventName, payload, env } = testCase;
-  return collect({ eventName, payload, env, repo: REPO, client, config, root });
+  return collect({ eventName, payload, env, repo: REPO, client, config: used, root });
 }
 
 for (const entry of cases) {
@@ -115,7 +116,7 @@ for (const entry of cases) {
     assert.deepEqual(result.actions, testCase.expected.actions);
   });
 }
-async function pairCollect(kind, mode = 'same', extraRoutes = {}) {
+async function pairCollect(kind, mode = 'same', extraRoutes = {}, at = root) {
   const calls = [], rightBase = kind === 'landing' ? 'main' : 'epic/3';
   const baseRef = mode === 'wrong' ? (rightBase === 'main' ? 'epic/3' : 'main') : rightBase;
   const headRef = `${kind === 'landing' ? 'epic' : kind}/3`;
@@ -132,7 +133,7 @@ async function pairCollect(kind, mode = 'same', extraRoutes = {}) {
   Object.assign(routes, extraRoutes);
   const client = createFixtureClient(routes, { onCall: (call) => calls.push(call.path) });
   const pull_request = { number: 7, user: { login: 'wimdotgg-agent[bot]' }, head: { ref: headRef, sha: 'abc', repo: { full_name: mode === 'fork' ? 'fork/groundwork' : 'wimdotgg/groundwork' } } };
-  return { facts: await collect({ eventName: 'pull_request', payload: { pull_request }, env: {}, repo: REPO, client, config, root }), calls };
+  return { facts: await collect({ eventName: 'pull_request', payload: { pull_request }, env: {}, repo: REPO, client, config, root: at }), calls };
 }
 test('landing title ranks feat over fix and other child types', () => {
   for (const [title, children, conclusion, correction] of [
@@ -251,12 +252,12 @@ for (const [description, title, body, expected] of UPDATE_TYPE_CASES) {
   });
 }
 
-function trailerMessage(entries) {
+export function trailerMessage(entries) {
   const lines = entries.flatMap((entry) => Object.entries(entry).map(([key, value], index) => `${index === 0 ? '- ' : '  '}${key}: ${value}`));
   return ['---', 'updated-dependencies:', ...lines, '...', '', 'Signed-off-by: dependabot[bot] <support@github.com>'].join('\n');
 }
 
-test('#333-shaped quoted majors do not override minor trailers', () => {
+export function quotedMajorCase() {
   const title = 'build: bump the minor-and-patch group across 1 directory with 5 updates';
   const body = [
     '| Package | From | To |', '| --- | --- | --- |',
@@ -271,18 +272,22 @@ test('#333-shaped quoted majors do not override minor trailers', () => {
     { 'dependency-name': 'example/minor', 'dependency-version': '0.9.2', 'dependency-type': 'direct:production', 'update-type': 'version-update:semver-minor', 'dependency-group': 'minor-and-patch' },
     { 'dependency-name': 'example/other-patch', 'dependency-version': '5.0.1', 'dependency-type': 'direct:production', 'update-type': 'version-update:semver-patch', 'dependency-group': 'minor-and-patch' },
   ];
-  assert.equal(dependabotUpdateType(title, body, [`${title}\n\n${body}\n\n${trailerMessage(entries)}`]), 'minor');
-});
+  return ['#333 quoted majors', title, body, [`${title}\n\n${body}\n\n${trailerMessage(entries)}`], 'minor'];
+}
+const checkCase = ([, title, body, messages, expected]) => assert.equal(dependabotUpdateType(title, body, messages), expected);
+test('#333-shaped quoted majors do not override minor trailers', () => checkCase(quotedMajorCase()));
 
-test('SHA-only update without update-type fails closed', () => {
+export function shaOnlyCase() {
   const title = 'build: bump actions/checkout from 3d3c42e to a1b0c9d', body = '<details><summary>Release notes</summary><p>bump actions/checkout from 1.2.0 to 1.3.0</p></details>';
-  const entries = [{ 'dependency-name': 'actions/checkout', 'dependency-version': 'a1b0c9d', 'dependency-type': 'direct:production' }]; assert.equal(dependabotUpdateType(title, body, [trailerMessage(entries)]), 'major');
-});
+  const entries = [{ 'dependency-name': 'actions/checkout', 'dependency-version': 'a1b0c9d', 'dependency-type': 'direct:production' }];
+  return ['SHA-only update', title, body, [trailerMessage(entries)], 'major'];
+}
+test('SHA-only update without update-type fails closed', () => checkCase(shaOnlyCase()));
 
 const execute = promisify(execFile);
 
 const validTrailer = (type = 'minor', name = 'x') => trailerMessage([{ 'dependency-name': name, 'update-type': `version-update:semver-${type}` }]);
-const trailerCases = [
+export const trailerCases = [
   ['#322 group without a table', 'bump the minor-and-patch group', '', [validTrailer()], 'minor'],
   ['mixed entry without update-type', 'bump x', '', [trailerMessage([{ 'dependency-name': 'x', 'update-type': 'version-update:semver-minor' }, { 'dependency-name': 'y' }])], 'major'],
   ['absent trailer', 'bump x', '', ['no trailer'], 'major'],
@@ -534,4 +539,40 @@ test('sync real Git: missing ref throws', async (t) => {
 });
 test('sync real Git: multiple merge-bases throw', async (t) => {
   const { dir, headSha } = await syncRepository(t, 'multiple'); await assert.rejects(measureSyncMerge({ remoteUrl: dir, epic: 3, headSha }), /merge-base epic returned 2/);
+});
+
+test('#413 AC1: a child of a label-marked Epic is expected on the Epic branch', async () => {
+  const testCase = structuredClone(cases.find((entry) => entry.description.startsWith('end-to-end: ready PR')));
+  for (const { data } of Object.values(testCase.routes)) {
+    if (data?.type) Object.assign(data, { type: null, labels: [...data.labels, { name: `type:${data.type.name.toLowerCase()}` }] });
+  }
+  testCase.routes['GET /repos/wimdotgg/groundwork/git/ref/heads/epic/3'] = ok({ object: { sha: 'epic-sha' } });
+  assert.equal((await factsFor(testCase, undefined, { ...config, issueTypeLabels: { 'type:epic': 'Epic', 'type:feature': 'Feature' } })).expectedBase, 'epic/3');
+});
+
+test('#537 AC2, AC5: collect reads the baseline from its own checkout, refuses a listed closing reference and rejects a broken one', async (t) => {
+  const at = await mkdtemp(path.join(os.tmpdir(), 'adoption-pr-'));
+  t.after(() => rm(at, { recursive: true, force: true }));
+  await cp(path.join(root, '.github', 'groundwork'), path.join(at, '.github', 'groundwork'), { recursive: true });
+  const manifest = path.join(at, '.github', 'groundwork', 'adoption.json');
+  const listing = (number) => writeFile(manifest, `{"schemaVersion":1,"adoptedAt":"2026-02-01T00:00:00Z","issues":[{"number":${number}}]}`);
+  await listing(3);
+  assert.equal((await pairCollect('plan', 'same', {}, at)).facts.pair.issue.adoption, 'baselined');
+  // Two closing references load no issue, so an exempt PR is judged on the listed numbers.
+  const repo = '/repos/wimdotgg/groundwork', user = { login: 'dependabot[bot]' };
+  const routes = {
+    [`GET ${repo}/pulls/7`]: ok({ head: { sha: 'abc' }, base: { ref: 'main' } }),
+    [`GET ${repo}/issues/7`]: ok({ title: 'build(deps): bump x from 1.2.3 to 1.3.0', body: 'Closes #5\nCloses #6', labels: [{ name: 'dependencies' }] }),
+    [`GET ${repo}/issues/7/timeline?per_page=100`]: ok([{ event: 'labeled', label: { name: 'dependencies' }, actor: user }]), [`GET ${repo}/pulls/7/commits?per_page=100`]: ok([{ author: user, commit: { message: validTrailer() } }]),
+  };
+  const pull_request = { number: 7, user, head: { ref: 'dependabot/x', sha: 'abc', repo: { full_name: 'wimdotgg/groundwork' } } };
+  const judge = async (number) => {
+    await listing(number);
+    const facts = await collect({ eventName: 'pull_request', payload: { pull_request }, env: {}, repo: REPO, client: createFixtureClient(routes), config, root: at });
+    return evaluateMetadata({ ...facts, gate: { prUrl: 'https://github.com/wimdotgg/groundwork/pull/7' } }, config);
+  };
+  assert.deepEqual((await judge(6)).failures.map((failure) => failure.what), ['Issue #6 is in the adoption baseline']);
+  assert.equal((await judge(9)).conclusion, 'pass');
+  await writeFile(manifest, '{');
+  await assert.rejects(pairCollect('plan', 'same', {}, at), /adoption\.json is not valid JSON/);
 });

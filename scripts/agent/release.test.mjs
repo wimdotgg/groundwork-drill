@@ -4,7 +4,7 @@ import { spawnSync } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { createFixtureClient } from '../lib/github.mjs';
-import { deriveStatus, parseFooter } from '../lib/issue-model.mjs';
+import { IssueTypeError, deriveStatus, parseFooter } from '../lib/issue-model.mjs';
 import { hasMarker, hasMarkerLine } from '../lib/markdown.mjs';
 import { parseArguments, release, ReleaseRefusal } from './release.mjs';
 
@@ -59,8 +59,8 @@ function recordingClient(routes) {
   return { client, writes };
 }
 
-const context = (client) => ({ client, repo: REPO, config, handoverTemplate });
-const run = (client, mode) => release(context(client), { number: 89, mode, session: SESSION });
+const context = (client, used = config) => ({ client, repo: REPO, config: used, handoverTemplate });
+const run = (client, mode, used) => release(context(client, used), { number: 89, mode, session: SESSION });
 const decisionClient = (routes) => recordingClient({
   'GET /repos/o/r/issues/89': ok({ labels: [{ name: 'needs-decision' }] }), ...routes,
 });
@@ -358,10 +358,10 @@ test('merged epic child: failed parent and comments reads happen before any writ
 
 test('merged epic close: deriveStatus makes a dependent issue ready', () => {
   const facts = (state) => ({
-    state: 'open', type: 'Feature', validLabels: [], ancestors: [{ type: 'Epic', validLabels: ['accepted'] }],
+    state: 'open', type: 'Feature', validLabels: [], ancestors: [{ number: 1, type: 'Epic', validLabels: ['accepted'] }],
     blockedBy: [{ number: 89, state }], branch: { exists: false }, pr: null,
   });
-  const options = { config: {}, now: '2026-11-21T09:00:00Z' };
+  const options = { config: { legacyEpics: [1] }, now: '2026-11-21T09:00:00Z' };
   assert.equal(deriveStatus(facts('open'), options).status, 'blocked');
   assert.equal(deriveStatus(facts('closed'), options).status, 'ready');
 });
@@ -398,7 +398,7 @@ const landingRoutes = ({ pull = landing(), issue = {}, comments = [] } = {}) => 
   [ISSUE_COMMENTS]: ok(comments), 'POST /repos/o/r/issues/89/comments': created,
 });
 
-test('merged epic landing posts once without closing it, and Epic state leaves children unchanged', async () => {
+test('merged epic landing posts once without closing it, and a closed Epic leaves its children proposed', async () => {
   for (const state of ['open', 'closed']) {
     const { client, writes } = recordingClient(landingRoutes({ issue: { state } }));
     assert.equal((await run(client, 'merged')).changed, true);
@@ -406,10 +406,10 @@ test('merged epic landing posts once without closing it, and Epic state leaves c
     const text = writes[0].body.body;
     assert.match(text, /Done: landed as squash abc123 on main/); assert.match(text, /Gotchas: none/);
     assert.match(text, state === 'open' ? /owner posts or checks the acceptance comment and closes the Epic as completed/ : /Epic is already closed/);
-    const child = { state: 'open', type: 'Feature', validLabels: [], ancestors: [{ type: 'Epic', state, validLabels: ['accepted'] }], blockedBy: [], branch: { exists: false }, pr: null };
+    const child = { state: 'open', type: 'Feature', validLabels: [], ancestors: [{ number: 1, type: 'Epic', state, validLabels: ['accepted'] }], blockedBy: [], branch: { exists: false }, pr: null };
     const dependent = { ...child, blockedBy: [{ number: 51, state: 'open' }] };
-    const options = { config: {}, now: '2026-11-21T09:00:00Z' };
-    assert.equal(deriveStatus(child, options).status, 'ready'); assert.equal(deriveStatus(dependent, options).status, 'blocked');
+    const options = { config: { legacyEpics: [1] }, now: '2026-11-21T09:00:00Z' };
+    assert.equal(deriveStatus(child, options).status, state === 'open' ? 'ready' : 'proposed'); assert.equal(deriveStatus(dependent, options).status, state === 'open' ? 'blocked' : 'proposed');
   }
 });
 
@@ -473,3 +473,94 @@ test('parseArguments: rejects an unknown flag and a --session value that is a fl
   assert.throws(() => parseArguments(['89', '--decision', '--session', '--json'], {}), /--session needs a value/);
   assert.throws(() => parseArguments(['89', '--decision', '--session'], {}), /--session needs a value/);
 });
+
+test('decision: an unreadable footer exits 1 with its repair before the issue read or any write', async () => {
+  const { client, writes } = recordingClient({ [PULLS]: ok([pull({ body: `${prBody()}\n${FOOTER}\n` })]) });
+  await assert.rejects(run(client, 'decision'), (error) => refusalWith(1, /2 visible Agent footers.*gh pr edit 7/)(error) && error.session === undefined);
+  assert.deepEqual(writes, []);
+});
+
+test('decision: the PR of a fork is ignored, also beside a PR of this repository', async () => {
+  for (const repo of [{ full_name: 'o/fork' }, null]) {
+    const fork = pull({ number: 8, created_at: '2026-11-22T09:00:00Z', head: { ref: 'issue/89', repo } });
+    const alone = decisionClient({ [PULLS]: ok([fork]) });
+    await assert.rejects(run(alone.client, 'decision'), refusalWith(1, /^no pull request for issue\/89$/));
+    assert.deepEqual(alone.writes, []);
+    const beside = decisionClient({ [PULLS]: ok([fork, pull()]), [PATCH_PULL]: ok({}) });
+    await run(beside.client, 'decision');
+    assert.deepEqual(beside.writes.map((write) => write.path), ['/repos/o/r/pulls/7']);
+  }
+});
+
+test('merged: a PR of a fork into main is refused, and a newer one does not win over this repository', async () => {
+  const fork = mergedPull({ number: 8, created_at: '2026-11-22T09:00:00Z', head: { ref: 'issue/89', repo: { full_name: 'o/fork' } } });
+  const alone = recordingClient({ [PULLS]: ok([fork]), 'GET /repos/o/r/issues/89': featureIssue });
+  await assert.rejects(run(alone.client, 'merged'), refusalWith(1, /PR #8 head repository o\/fork is not o\/r; nothing was changed/));
+  assert.deepEqual(alone.writes, []);
+  const beside = recordingClient({
+    [PULLS]: ok([fork, mergedPull()]), 'GET /repos/o/r/issues/89': ok({ number: 89, type: { name: 'Feature' } }),
+    [ISSUE_COMMENTS]: ok([]), 'POST /repos/o/r/issues/89/comments': created,
+  });
+  await run(beside.client, 'merged');
+  assert.match(beside.writes[0].body.body, /#7\b/);
+});
+
+test('merged: a fork issue PR yields to an Epic landing but is refused for a task', async () => {
+  const fork = pull({ number: 8, head: { ref: 'issue/89', repo: { full_name: 'o/fork' } } });
+  const { client, writes } = recordingClient({ ...landingRoutes(), [PULLS]: ok([fork]) });
+  assert.equal((await run(client, 'merged')).changed, true);
+  assert.match(writes[0].body.body, /PR #70/);
+  const task = recordingClient({ [PULLS]: ok([fork]), 'GET /repos/o/r/issues/89': featureIssue });
+  await assert.rejects(run(task.client, 'merged'), refusalWith(1, /PR #8 head repository o\/fork is not o\/r/));
+  assert.deepEqual(task.writes, []);
+});
+
+const TYPE_LABELS = Object.fromEntries(['Epic', 'Feature', 'Bug', 'Chore', 'Spike'].map((type) => [`type:${type.toLowerCase()}`, type]));
+const labelConfig = { ...config, issueTypeLabels: TYPE_LABELS };
+const native = (name) => ({ type: { name } });
+const marked = (name) => ({ type: null, labels: [{ name: `type:${name.toLowerCase()}` }] });
+const TWO_LABELS = { type: null, labels: [{ name: 'type:epic' }, { name: 'type:spike' }] };
+// [config, form of the issue, form of its parent]; the first is the behaviour before label types.
+const FORMS = [[config, native, native], [labelConfig, native, native], [labelConfig, marked, marked],
+  [labelConfig, native, marked], [labelConfig, marked, native]];
+const spikeOf = (issue, parentIssue) => ({ ...spikeRoutes(parentIssue), 'GET /repos/o/r/issues/89': ok({ number: 89, state: 'open', ...issue }) });
+
+const EQUIVALENTS = [
+  ['a child close and handover', (of, parentOf) => epicRoutes({ issue: of('Feature'), parent: epic(EPIC_BODY, parentOf('Epic')) }), ['PATCH', 'POST']],
+  ['a Spike decision', (of, parentOf) => spikeOf(of('Spike'), epic(EPIC_BODY, parentOf('Epic'))), ['POST', 'PATCH']],
+  ['an Epic landing', (of) => landingRoutes({ issue: of('Epic') }), ['POST']],
+  ['an Epic landing beside a fork PR', (of) => ({ ...landingRoutes({ issue: of('Epic') }), [PULLS]: ok([pull({ head: { ref: 'issue/89', repo: { full_name: 'o/fork' } } })]) }), ['POST']],
+  ['a non-Epic parent', (of, parentOf) => ({ ...epicRoutes({ issue: of('Feature'), parent: epic(EPIC_BODY, parentOf('Feature')) }), 'GET /repos/o/r/issues/74/parent': notFound }), /does not match expected main/],
+  ['closing an Epic', (of, parentOf) => epicRoutes({ issue: of('Epic'), parent: epic(EPIC_BODY, parentOf('Epic')) }), /issue #89 is an Epic/],
+  ['a non-Epic without a PR', (of) => landingRoutes({ pull: null, issue: of('Feature') }), /no pull request for issue\/89/],
+];
+for (const [name, routesFor, expected] of EQUIVALENTS) {
+  test(`#413 AC3: label-marked types release like native ones for ${name}`, async () => {
+    const runs = [];
+    for (const [used, of, parentOf] of FORMS) {
+      const { client, writes } = recordingClient(routesFor(of, parentOf));
+      const outcome = await run(client, 'merged', used).catch((error) => [error.name, error.message]);
+      runs.push({ outcome, writes });
+    }
+    for (const other of runs.slice(1)) assert.deepEqual(other, runs[0]);
+    const { outcome, writes } = runs[0];
+    if (Array.isArray(expected)) return assert.deepEqual([outcome.changed, writes.map((write) => write.method)], [true, expected]);
+    assert.match(outcome[1], expected);
+    assert.deepEqual([outcome[0], writes], ['ReleaseRefusal', []]);
+  });
+}
+
+for (const [name, routes] of [
+  ['the issue of a child', epicRoutes({ issue: TWO_LABELS })],
+  ['the parent of a child', epicRoutes({ issue: marked('Feature'), parent: epic(EPIC_BODY, TWO_LABELS) })],
+  ['the issue of a merge to main', spikeOf(TWO_LABELS, notFound)],
+  ['the parent of a Spike', spikeOf(marked('Spike'), epic(EPIC_BODY, TWO_LABELS))],
+  ['a landing', landingRoutes({ issue: TWO_LABELS })],
+  ['a native type outside the five', epicRoutes({ issue: native('Initiative') })],
+]) {
+  test(`#413 AC3: a type conflict on ${name} is refused before any write`, async () => {
+    const { client, writes } = recordingClient(routes);
+    await assert.rejects(run(client, 'merged', labelConfig), (error) => error instanceof IssueTypeError && error.exitCode === undefined);
+    assert.deepEqual(writes, []);
+  });
+}

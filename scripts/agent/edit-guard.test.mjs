@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFile, execFileSync, spawnSync } from 'node:child_process';
 import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -8,6 +8,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const source = fileURLToPath(new URL('./edit-guard.mjs', import.meta.url));
 const session = 'session.test-1';
+const HOOK_TIMEOUT_MS = 15000;
 const copyGuard = (root) => {
   const script = join(root, 'scripts', 'agent', 'edit-guard.mjs');
   mkdirSync(dirname(script), { recursive: true });
@@ -40,14 +41,25 @@ function invoke(repo, changes = {}, options = {}) {
   const input = { session_id: session, cwd: repo.root, tool_name: 'Edit', tool_input: { file_path: repo.file }, ...changes };
   const env = { ...childEnv(options.path), ...options.env };
   if (options.unsetSetup) delete env.GROUNDWORK_SETUP_STATE_FILE;
-  return spawnSync(process.execPath, [repo.script], { input: options.raw ?? JSON.stringify(input), encoding: 'utf8', timeout: 10000, env });
+  return spawnSync(process.execPath, [repo.script], { input: options.raw ?? JSON.stringify(input), encoding: 'utf8', timeout: HOOK_TIMEOUT_MS, env });
+}
+function invokeWithGit(repo, fakeGit, changes = {}) {
+  const code = `import { main, runGit } from ${JSON.stringify(pathToFileURL(repo.script).href)}; await main({ runGit: ${fakeGit} });`;
+  const input = { session_id: session, cwd: repo.root, tool_name: 'Edit', tool_input: { file_path: repo.file }, ...changes };
+  const options = { encoding: 'utf8', timeout: HOOK_TIMEOUT_MS, env: childEnv() };
+  return new Promise((resolvePromise) => {
+    const child = execFile(process.execPath, ['--input-type=module', '--eval', code], options,
+      (error, stdout, stderr) => resolvePromise({ status: error ? error.code : 0, stdout, stderr }));
+    child.stdin.end(JSON.stringify(input));
+  });
 }
 function allowed(result) {
   assert.deepEqual([result.status, result.stdout, result.stderr], [0, '', '']);
 }
 function denied(result, branch, { gw = 'node scripts/gw.mjs start', sessionId = session } = {}) {
   assert.deepEqual([result.status, result.stderr], [0, '']);
-  const decision = JSON.parse(result.stdout).hookSpecificOutput;
+  const decision = JSON.parse(result.stdout || '{}').hookSpecificOutput;
+  assert.ok(decision, `no decision; the guard said: ${result.stdout || 'nothing'}`);
   assert.deepEqual([decision.hookEventName, decision.permissionDecision], ['PreToolUse', 'deny']);
   const reason = decision.permissionDecisionReason;
   const location = branch ? `on branch '${branch}'` : 'on a detached HEAD';
@@ -216,7 +228,37 @@ test('fail open warnings cover bad input, missing file_path, missing git and inj
   ]) {
     const code = `import { main } from ${JSON.stringify(url)}; await main({ runGit: async () => { throw ${expression}; } });`;
     const input = JSON.stringify({ session_id: session, cwd: repo.root, tool_name: 'Edit', tool_input: { file_path: repo.file } });
-    const result = spawnSync(process.execPath, ['--input-type=module', '--eval', code], { input, encoding: 'utf8', timeout: 10000, env: childEnv() });
+    const result = spawnSync(process.execPath, ['--input-type=module', '--eval', code], { input, encoding: 'utf8', timeout: HOOK_TIMEOUT_MS, env: childEnv() });
     failOpen(result, problem);
   }
+});
+test('a slow Git call is still judged and an endless one warns before the hook times out', async (t) => {
+  const repo = fixture(t);
+  const slowGit = `(directory, args) => runGit(directory, args.includes('--show-toplevel')
+    ? ['-c', 'alias.wait=!sleep 3 && git ' + args.join(' '), 'wait'] : args)`;
+  // Runs outside the fixture: the sleep outlives the killed Git and would block removing the folder on Windows.
+  const endlessGit = `() => runGit(${JSON.stringify(tmpdir())}, ['-c', 'alias.wait=!sleep 30', 'wait'])`;
+  const start = performance.now();
+  const endless = invokeWithGit(repo, endlessGit).then((result) => ({ result, elapsed: performance.now() - start }));
+  const [slow, { result, elapsed }] = await Promise.all([invokeWithGit(repo, slowGit), endless]);
+  assert.equal(denied(slow, 'main'), denied(invoke(repo), 'main'));
+  failOpen(result, 'Git timed out');
+  assert.ok(elapsed < HOOK_TIMEOUT_MS, `${elapsed} ms`);
+});
+test('a failed branch call neither blocks a file outside any repository nor hides the repository error', async (t) => {
+  const repo = fixture(t);
+  const outside = join(repo.parent, 'outside');
+  mkdirSync(outside);
+  const branchFailsFirst = (repositoryError) => `async (directory, args) => {
+    if (args[0] === 'symbolic-ref') throw new Error('fake secret');
+    await new Promise((resolvePromise) => setTimeout(resolvePromise, 100));
+    throw Object.assign(new Error(), { isGitError: true }, ${JSON.stringify(repositoryError)});
+  }`;
+  const [external, timedOut] = await Promise.all([
+    invokeWithGit(repo, branchFailsFirst({ code: 128, stderr: 'fatal: not a git repository' }),
+      { cwd: outside, tool_input: { file_path: join(outside, 'file.txt') } }),
+    invokeWithGit(repo, branchFailsFirst({ killed: true, code: null })),
+  ]);
+  allowed(external);
+  failOpen(timedOut, 'Git timed out');
 });

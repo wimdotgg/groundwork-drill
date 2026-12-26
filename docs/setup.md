@@ -82,7 +82,7 @@ git rev-list origin/main..HEAD    # must print nothing: no local commits
 git remote rename origin upstream
 ```
 
-Edit `.github/groundwork/config.json`: `org` `<org>`, `accounts.owner` `<owner>`, `accounts.agent` `<app>[bot]`, `apps.agent` `<app>`, `apps.admin` `<admin-app>`, `apps.release` `<release-app>`. In `.github/CODEOWNERS`, replace every owner with `@<owner>`. Reset the release files so the first release is `v0.1.0`:
+Edit `.github/groundwork/config.json`: `org` `<org>`, `accounts.owner` `<owner>`, `accounts.agent` `<app>[bot]`, `apps.agent` `<app>`, `apps.admin` `<admin-app>`, `apps.release` `<release-app>`. Delete `legacyEpics` and `checks`, groundwork's own settings. In `.github/CODEOWNERS`, replace every owner with `@<owner>`. Reset the release files so the first release is `v0.1.0`:
 
 ```sh
 # Git Bash, macOS, Linux
@@ -137,6 +137,8 @@ Set-Content "$dir\<app>.json" '{"appId":"<App ID>","slug":"<app>","clientId":"<c
 ```
 
 Elsewhere: move the PEM outside every repository, `chmod 600` it, and add `export GROUNDWORK_AGENT_KEY_FILE=<path>` and `export GROUNDWORK_AGENT_CLIENT_ID=<client ID>` to your shell profile. On Windows, delete the downloaded `.pem` once the DPAPI file exists.
+
+Without these variables or the Windows store, the automatic checkpoint exits 0 with a setup hint and saves nothing; every explicit command fails. Set the credentials, then rerun:
 
 - Verify: `node scripts/agent/token.mjs exec -- gh repo view <org>/groundwork --json nameWithOwner` prints `<org>/groundwork`.
 
@@ -207,6 +209,23 @@ The agent runs `node scripts/agent/token.mjs exec -- gh workflow run release-ple
 - Field: "Review changes". Value: Approve (you are the code owner of the version files). Then "Merge when ready". Agents never merge release PRs.
 - Verify: https://github.com/<org>/groundwork/tags lists `v0.1.0`. Setup and consent end here; bootstrap refuses to run without a release tag.
 
+## Gate sweep: owner only
+
+`gate-sweep` judges every open PR to `main` and `epic/*` each hour (spec 7.2) and does nothing until step 4. Keep this order: GitHub creates a missing environment without protection as soon as a job names it. Agents have no route to write any of these values. On this repository you do this in #389.
+
+1. Keeper permission, on `<release-app>`: https://github.com/organizations/<org>/settings/apps/<release-app>/permissions
+   - Field: Repository permissions, Checks. Value: Read and write; leave the others. Save. Then: https://github.com/organizations/<org>/settings/installations, `<release-app>`, Configure: accept the new permission.
+2. Environment, before step 4: https://github.com/<org>/groundwork/settings/environments/new
+   - Field: Name. Value: `main`. No required reviewers. Field: Deployment branches and tags. Value: "Selected branches and tags", one rule: branch `main`.
+3. On the page of environment `main`:
+   - Environment secret `KEEPER_APP_KEY`: a new `.pem`, because the one from setup may be deleted already. Open https://github.com/organizations/<org>/settings/apps/<release-app>, Private keys, "Generate a private key"; the old key stays valid. Paste the full file, BEGIN and END lines included, then delete it.
+   - Environment variable `KEEPER_APP_CLIENT_ID`: the `<release-app>` client ID.
+4. Last: https://github.com/<org>/groundwork/settings/variables/actions
+   - New repository variable `GATE_MODE`. Value: `shadow`. It belongs neither in the environment nor in `settings.json`.
+   - Verify: with a PR open, Actions, `gate-sweep`, "Run workflow" on `main`. This first shadow run proves that the key arrives: without it the App token step fails and the run is red.
+
+To switch off: delete `GATE_MODE`, or open Actions, `gate-sweep`, "Disable workflow" (`gate` then still judges events).
+
 ## Part 2: each project
 
 Pass 1, the probe and pass 2 run through `request.mjs`; every `admin` run waits for your approval in the browser. The path is spec 14.2. To turn a repository you already have into a project in place, follow [adopt.md](adopt.md) for pass 1, then continue here at step 2.
@@ -219,6 +238,8 @@ Pass 1, the probe and pass 2 run through `request.mjs`; every `admin` run waits 
 Available now for existing repos: `apply-settings --repo <name> [--ref <sha>]` (after a settings PR merges; you also approve the PR as CODEOWNER), `check --repo <name>` (read-only drift check), `script --repo <name> --script <admin-ops file> [--ref <sha>] [--args <json>]` (one reviewed script from `admin-ops/`; the delegated approval needs `ref` equal to the `main` head) and `selftest` (bootstraps a throwaway `selftest-<run id>` repository, runs `check` and four probes, archives it; deleting it stays yours).
 
 To move a project to a newer release, an agent claims a Chore issue and runs `node scripts/agent/token.mjs exec -- node scripts/kit-update.mjs <vX.Y.Z>` on its `issue/N` branch. A project older than `v0.7.0` has no script yet: copy `scripts/kit-update.mjs` from the tag by hand first. The first update is large and may need your `size-exception`. `kit-update` adds `.github/workflows/deploy.yml` when the project has none, so a project that deploys from a differently named workflow renames it to `deploy.yml` first, or it deploys twice.
+
+If `.github/groundwork/hotspots.json` holds a path with `*`, `?`, `{` or `}`, `next` and `plan-lint` fail with `ConfigError` after the update and the PR goes red. Replace each glob with a directory prefix or exact paths on the same issue branch. Brackets such as `[id]` stay valid.
 
 A project's first update to a release that ships `rulesets/epic-branches.json` runs its old `kit-update.mjs`, which skips that file. Copy `scripts/kit-update.mjs` from the tag and commit it on the issue branch first; otherwise the ruleset arrives only with the next release.
 

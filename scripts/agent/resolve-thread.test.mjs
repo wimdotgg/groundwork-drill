@@ -76,7 +76,7 @@ test('AC1: invalid epic landings and other heads are refused without a mutation'
     [landingPull({ body: landingFooter('s1').replace('Epic: #5', 'Epic: #5\nEpic: #6') }), /exactly one Epic: #5 line/],
     [landingPull({ body: landingFooter('s1').replace('Epic: #5', '<!-- Epic: #5 -->') }), /exactly one Epic: #5 line/],
     [landingPull({ body: landingFooter('s1').replace('Epic: #5', '```\nEpic: #5\n```') }), /exactly one Epic: #5 line/],
-    ...['plan/5', 'sync/5'].map((headRefName) => [landingPull({ headRefName }), /base main is not epic\/5; retarget with gh pr edit 7 --base epic\/5/]),
+    ...['plan/5', 'sync/5'].map((headRefName) => [landingPull({ headRefName }), /base main is not epic\/5; retarget with node scripts\/agent\/token\.mjs exec -- gh pr edit 7 --base epic\/5/]),
     ...['epic/x', 'epic/0', 'x/epic/5'].map((headRefName) => [landingPull({ headRefName }), /not issue\/N or epic\/E/]),
   ];
   for (const [pull, reason] of cases) {
@@ -91,7 +91,7 @@ test('AC1: invalid epic landings and other heads are refused without a mutation'
 
 test('AC1: landing guards retain session, repository and state refusals', async () => {
   const cases = [
-    [landingPull({ body: landingFooter('s2') }), 3, /session s2, not s1/],
+    [landingPull({ body: landingFooter('s2') }), 3, /session s2, not s1; leave it to that session; .*ask the owner/],
     [landingPull({ body: 'Epic: #5' }), 1, /no Agent footer/],
     [landingPull({ isCrossRepository: true, headRepository: { nameWithOwner: 'fork/app' } }), 1, /not in acme\/app/],
     [landingPull({ state: 'CLOSED' }), 1, /not open/],
@@ -141,9 +141,9 @@ test('AC2: plan and sync check their base before the existing footer rule', asyn
     const wrongBase = stubClient(pullRequest({ headRefName, baseRefName: 'main' }));
     const refused = await resolveThread(wrongBase, { ...TARGET, threadId: 'T1' });
     assert.equal(refused.exitCode, 1);
-    assert.equal(refused.result.reason, 'PR #7 base main is not epic/50; retarget with gh pr edit 7 --base epic/50');
+    assert.equal(refused.result.reason, 'PR #7 base main is not epic/50; retarget with node scripts/agent/token.mjs exec -- gh pr edit 7 --base epic/50');
     assert.equal(wrongBase.mutations().length, 0);
-    for (const [body, expectedExit, reason] of [[footer('s2'), 3, /session s2, not s1/], ['Closes #5', 1, /no Agent footer/]]) {
+    for (const [body, expectedExit, reason] of [[footer('s2'), 3, /session s2, not s1; leave it to that session; .*ask the owner/], ['Closes #5', 1, /no Agent footer/]]) {
       const client = stubClient(pullRequest({ headRefName, baseRefName: 'epic/50', body }));
       const result = await listThreads(client, TARGET, { config });
       assert.equal(result.exitCode, expectedExit);
@@ -158,7 +158,8 @@ test('resolve-thread wrong-session failures write matching JSON and stderr in --
   const stub = `
     const pull = ${JSON.stringify(pull)};
     globalThis.fetch = async () => new Response(JSON.stringify({ data: { repository: { pullRequest: pull } } }));`;
-  const reason = 'PR #7 footer names session s2, not s1';
+  const claim = 'node scripts/agent/token.mjs exec -- node scripts/agent/claim.mjs 5 --session <id> --agent <model>/<harness>';
+  const reason = `PR #7 footer names session s2, not s1; that session goes on with it; if its lease has expired, take it over with ${claim} and rerun`;
   for (const json of [true, false]) {
     const result = spawnSync(process.execPath, [
       '--import', `data:text/javascript,${encodeURIComponent(stub)}`, SCRIPT, '7', 'T1', '--session', 's1', ...(json ? ['--json'] : []),

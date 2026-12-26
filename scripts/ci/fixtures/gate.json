@@ -1,0 +1,27 @@
+{
+  "prUrl": "https://github.com/wimdotgg/groundwork/pull/7",
+  "headSha": "6017cf795003aa9e9ad831adc5f0bb4fa71930f7",
+  "config": { "checks": { "required": ["test", "lint"] } },
+  "run": { "name": "test", "headSha": "6017cf795003aa9e9ad831adc5f0bb4fa71930f7", "event": "pull_request", "status": "completed", "conclusion": "success", "url": "https://github.com/wimdotgg/groundwork/actions/runs/1", "startedAt": "2026-12-25T10:00:00Z" },
+  "checkCases": [
+    { "description": "every configured check passes", "runs": [{}, { "name": "lint" }] },
+    { "description": "one of two checks is missing", "runs": [{}], "kind": "check-missing", "text": "`lint` has no run" },
+    { "description": "merge-group evidence does not count", "runs": [{ "name": "lint" }, { "event": "merge_group" }], "kind": "check-missing", "text": "pull_request run" },
+    { "description": "push evidence does not count", "runs": [{ "name": "lint" }, { "event": "push" }], "kind": "check-missing", "text": "pull_request run" },
+    { "description": "a run of another head does not count", "runs": [{ "name": "lint" }, { "headSha": "763238b95b40aad083e43f7d9ad00c2e8faecd52" }], "kind": "check-missing", "text": "6017cf795003aa9e9ad831adc5f0bb4fa71930f7" },
+    { "description": "a failure says to fix the failing step", "runs": [{ "name": "lint" }, { "conclusion": "failure" }], "kind": "check-failed", "text": "fix the failing step and push" },
+    { "description": "a failure without a command names the run", "runs": [{ "name": "lint" }, { "conclusion": "failure" }], "kind": "check-failed", "text": "actions/runs/1" },
+    { "description": "neutral is not a pass", "runs": [{ "name": "lint" }, { "conclusion": "neutral" }], "kind": "check-failed", "text": "`neutral`" },
+    { "description": "skipped is not a pass", "runs": [{ "name": "lint" }, { "conclusion": "skipped" }], "kind": "check-failed", "text": "`skipped`" },
+    { "description": "an unfinished run is not a pass", "runs": [{ "name": "lint" }, { "status": "in_progress", "conclusion": null }], "kind": "check-pending", "text": "not completed" },
+    { "description": "an unfinished run with a success is not a pass", "runs": [{ "name": "lint" }, { "status": "in_progress" }], "kind": "check-pending", "text": "not completed" },
+    { "description": "a failure without a URL names the Checks tab", "runs": [{ "name": "lint" }, { "conclusion": "failure", "url": "" }], "kind": "check-failed", "text": "Open the `test` run in the Checks tab" },
+    { "description": "a failure with a null URL names the Checks tab", "runs": [{ "name": "lint" }, { "conclusion": "failure", "url": null }], "kind": "check-failed", "text": "Open the `test` run in the Checks tab" },
+    { "description": "an unfinished run without a URL names the Checks tab", "runs": [{ "name": "lint" }, { "status": "queued", "url": null }], "kind": "check-pending", "text": "complete: the `test` run in the Checks tab" },
+    { "description": "a newer failure beats an older success", "runs": [{ "name": "lint" }, {}, { "conclusion": "failure", "startedAt": "2026-12-25T11:00:00Z" }], "kind": "check-failed", "text": "`failure`" },
+    { "description": "a newer success beats an older failure", "runs": [{ "name": "lint" }, { "startedAt": "2026-12-25T11:00:00Z" }, { "conclusion": "failure" }] },
+    { "description": "a run without a start time is the newest", "runs": [{ "name": "lint" }, {}, { "status": "queued", "conclusion": null, "startedAt": null }], "kind": "check-pending", "text": "not completed" },
+    { "description": "epoch 0 is a time, not a missing one", "runs": [{ "name": "lint" }, {}, { "conclusion": "failure", "startedAt": "1970-01-01T00:00:00Z" }] },
+    { "description": "runs started together must all pass", "runs": [{ "name": "lint" }, {}, { "conclusion": "failure" }], "kind": "check-failed", "text": "`failure`" }
+  ]
+}

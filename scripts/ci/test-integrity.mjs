@@ -21,6 +21,7 @@ const ADDED_STATUS = 'added';
 const HTTP_OK = 200;
 const CONTENT_UNAVAILABLE_STATUSES = [403, 404];
 const GUARDED_KINDS = [{ label: 'test', matches: 'isTestPath' }, { label: 'threshold', matches: 'isThresholdPath' }];
+const OMITTED_PATCH_HELP = `GitHub leaves the diff out when a file's change or the whole PR is too large, so the check cannot see which lines changed. Split the change over smaller PRs until GitHub shows the diff, or ask the owner for the ${EXCEPTION_LABEL} label.`;
 
 function emptyFacts(eventName) {
   return { eventName, validLabels: [], files: [] };
@@ -258,12 +259,21 @@ function patchProblems(file, patch, rules) {
   return problems;
 }
 
+// A guarded file also needs its removed lines checked.
+function needsPatch(file, rules) {
+  if (file.status === REMOVED_STATUS) return false;
+  if (file.additions > 0) return true;
+  return file.deletions > 0 && GUARDED_KINDS.some(({ matches }) => rules[matches](file.filename));
+}
+
+const omittedPatchProblem = (file) => `${file.filename}: patch omitted by GitHub, cannot verify (+${file.additions} -${file.deletions}). ${OMITTED_PATCH_HELP}`;
+
 function fileProblems(file, rules) {
   const deletion = deletionProblem(file, rules);
   if (deletion) return [deletion];
   const problems = [renameProblem(file, rules)].filter(Boolean);
   if (file.patch !== null) return [...problems, ...patchProblems(file, file.patch, rules)];
-  if (file.additions > 0 && file.status !== REMOVED_STATUS) problems.push(`${file.filename}: patch omitted by GitHub, cannot verify`);
+  if (needsPatch(file, rules)) problems.push(omittedPatchProblem(file));
   return problems;
 }
 

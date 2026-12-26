@@ -3,6 +3,7 @@ import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { adoptionStateOf, readAdoption } from '../lib/adoption.mjs';
 import { runValidator } from '../lib/ci.mjs';
 import { CONFIG_DIR } from '../lib/config.mjs';
 import { GitHubError, apiPath } from '../lib/github.mjs';
@@ -123,7 +124,7 @@ function emptyFacts(eventName) {
   };
 }
 
-function hasLabel(labels, label) {
+export function hasLabel(labels, label) {
   return labels.some((candidate) => normalizeLabel(candidate) === label);
 }
 
@@ -146,7 +147,7 @@ async function loadClosedIssue(ctx, closingRefs) {
   const repoName = `${ctx.repo.owner}/${ctx.repo.repo}`;
   if (closingRefs.length !== 1 || !isSameRepository(closingRefs[0], repoName)) return null;
   try {
-    return await loadIssueFacts(ctx.client, { ...ctx.repo, number: closingRefs[0].number }, { config: ctx.config });
+    return await loadIssueFacts(ctx.client, { ...ctx.repo, number: closingRefs[0].number }, { config: ctx.config, adoption: ctx.adoption });
   } catch (error) {
     // A reference to a missing issue is a content problem for evaluate, not a crash.
     if (error instanceof GitHubError && error.status === NOT_FOUND) return null;
@@ -222,7 +223,7 @@ async function loadMergedChildren(ctx, epic) {
 async function loadPair(ctx, pair, pr, params) {
   let epic = null;
   try {
-    epic = await loadIssueFacts(ctx.client, { ...ctx.repo, number: pair.epic }, { config: ctx.config });
+    epic = await loadIssueFacts(ctx.client, { ...ctx.repo, number: pair.epic }, { config: ctx.config, adoption: ctx.adoption });
   } catch (error) {
     if (!(error instanceof GitHubError && error.status === NOT_FOUND)) throw error;
   }
@@ -284,10 +285,11 @@ export async function collect(ctx) {
   };
   const closingRefs = findClosingRefs(pr.body);
   const pair = pairFor(pr.headRef);
-  const pairFacts = pair ? await loadPair(ctx, pair, pr, params) : null;
-  const issue = pair ? null : await loadClosedIssue(ctx, closingRefs);
+  const adopted = { ...ctx, adoption: await readAdoption({ root: ctx.root }) };
+  const pairFacts = pair ? await loadPair(adopted, pair, pr, params) : null;
+  const issue = pair ? null : await loadClosedIssue(adopted, closingRefs);
   const epicNumber = issue?.ancestors.some((ancestor) => ancestor.type === 'Epic')
-    ? await findNearestEpic(ctx.client, ctx.repo, issue) : null;
+    ? await findNearestEpic(ctx.client, ctx.repo, issue, ctx.config) : null;
   const expectedBase = epicNumber === null ? null : (await resolveBase(ctx.client, ctx.repo, epicNumber)).name;
   const hasNoIssue = hasLabel(labels, NO_ISSUE_LABEL);
   const commitFacts = isDependabotAuthor(author, ctx.config)
@@ -298,6 +300,9 @@ export async function collect(ctx) {
     repo: `${ctx.repo.owner}/${ctx.repo.repo}`,
     pr,
     closingRefs,
+    // Several references load no issue, yet the merge closes them all. Without a date a listed number counts as baselined.
+    baselinedRefs: closingRefs.filter((ref) => isSameRepository(ref, `${ctx.repo.owner}/${ctx.repo.repo}`) && ref.number !== issue?.number
+      && adoptionStateOf(adopted.adoption, ref) === 'baselined').map((ref) => ref.number),
     issue,
     pair: pairFacts?.pair ?? null,
     expectedBase,
@@ -564,7 +569,32 @@ function bodyErrors(issue) {
   return validation.errors.map((error) => `Issue #${issue.number} body is invalid: ${inlineCode(error)}`);
 }
 
-function issueErrors(issue, config) {
+export function noAcceptedAncestorError(issue) {
+  return `Issue #${issue.number} has no ancestor epic with a valid accepted label and is not a hotfix or standalone task with exactly one of size:S or size:M, no size:L and no sub-issues`;
+}
+
+export const LEGACY_POLICY = {
+  issueAcceptanceErrors(issue, _facts, config) {
+    return isAccepted(issue, config) ? [] : [noAcceptedAncestorError(issue)];
+  },
+  pairAcceptanceErrors(epic) {
+    return hasLabel(epic.validLabels, ACCEPTED_LABEL)
+      ? [] : [`Epic #${epic.number} needs its own valid accepted label, applied by the owner`];
+  },
+  epicBaseErrors(facts) {
+    const { issue, expectedBase, pr } = facts;
+    if (!expectedBase || pr.baseRef === expectedBase) return [];
+    return [`Issue #${issue.number} belongs to an Epic; base must be ${inlineCode(expectedBase)}, not ${inlineCode(pr.baseRef)}. Retarget with gh pr edit ${pr.number} --base ${expectedBase}`];
+  },
+  openEpicPrErrors() {
+    return [];
+  },
+  groupingIssueErrors() {
+    return [];
+  },
+};
+
+function issueErrors(issue, facts, config, policy) {
   const ref = `Issue #${issue.number}`;
   const errors = [];
   if (issue.state !== 'open') errors.push(`${ref} is not open`);
@@ -573,16 +603,14 @@ function issueErrors(issue, config) {
   if (hasLabel(issue.labels, NEEDS_FORMAT_LABEL)) errors.push(`${ref} is marked needs-format`);
   errors.push(...bodyErrors(issue));
   if (!isTrustedAuthor({ login: issue.author, kind: 'issue' }, config)) errors.push(`${ref} was authored by ${inlineCode(issue.author)}, not a trusted account`);
-  if (!isAccepted(issue, config)) {
-    errors.push(`${ref} has no ancestor epic with a valid accepted label and is not a hotfix or standalone task with exactly one of size:S or size:M, no size:L and no sub-issues`);
-  }
+  errors.push(...policy.issueAcceptanceErrors(issue, facts, config));
   const openBlockers = issue.blockedBy.filter((blocker) => blocker.state === 'open');
   if (openBlockers.length > 0) errors.push(`${ref} is blocked by open ${openBlockers.map((blocker) => `#${blocker.number}`).join(', ')}`);
   return errors;
 }
 
-function taskBaseErrors(facts) {
-  const { issue, expectedBase, pr } = facts;
+function taskBaseErrors(facts, config, policy) {
+  const { issue, pr } = facts;
   if (!issue) return [];
   if (issue.ancestors.length === 0) {
     if (pr.baseRef === 'main') return [];
@@ -591,8 +619,7 @@ function taskBaseErrors(facts) {
     }
     return [`Issue #${issue.number} has no Epic ancestor; the PR base must be main; retarget with gh pr edit ${pr.number} --base main`];
   }
-  if (!expectedBase || pr.baseRef === expectedBase) return [];
-  return [`Issue #${issue.number} belongs to an Epic; base must be ${inlineCode(expectedBase)}, not ${inlineCode(pr.baseRef)}. Retarget with gh pr edit ${pr.number} --base ${expectedBase}`];
+  return policy.epicBaseErrors(facts, config);
 }
 
 function dependabotIssueErrors(issue) {
@@ -808,7 +835,7 @@ function landingMessageErrors(pr) {
   return errors;
 }
 
-function pairErrors(facts, config) {
+function pairErrors(facts, config, policy) {
   const { pair, pr } = facts;
   const epic = pair.issue;
   const expectedBase = pair.kind === 'landing' ? 'main' : `epic/${pair.epic}`, errors = [...headRepoErrors(facts), ...titleErrors(pr.title, null)];
@@ -818,7 +845,7 @@ function pairErrors(facts, config) {
   if (epic.state !== 'open') errors.push(`Epic #${epic.number} is not open; reopen it before merging this pair`);
   if (epic.type !== 'Epic') errors.push(`Issue #${epic.number} must have type Epic; correct its type`);
   if (!isTrustedAuthor({ login: epic.author, kind: 'issue' }, config)) errors.push(`Epic #${epic.number} was authored by ${inlineCode(epic.author)}, not a trusted account; recreate it from a trusted report`);
-  if (pair.kind !== 'plan' && !hasLabel(epic.validLabels, ACCEPTED_LABEL)) errors.push(`Epic #${epic.number} needs its own valid accepted label, applied by the owner`);
+  if (pair.kind !== 'plan') errors.push(...policy.pairAcceptanceErrors(epic, facts, config));
   if (pair.kind === 'plan') {
     errors.push(...validateIssueBody(epic).errors.map((error) => `Epic #${epic.number} body is invalid: ${inlineCode(error)}; fix the Epic body`));
   }
@@ -835,7 +862,7 @@ function pairErrors(facts, config) {
   if (pair.kind === 'landing' && pair.planExists !== true) errors.push(`Landing requires ${PLAN_PATH(pair.epic)} as a file at the head SHA; add it through the plan PR`);
   if (pair.kind === 'landing' && !Array.isArray(pair.children)) errors.push('Landing merged child PRs were not read; rerun the check');
   if (pair.kind === 'landing') errors.push(...landingMessageErrors(pr));
-  return [...errors, ...syncErrors(facts, config)];
+  return [...errors, ...policy.openEpicPrErrors(facts, config), ...syncErrors(facts, config)];
 }
 
 function result(conclusion, { errors = [], warnings = [], details = '' } = {}) {
@@ -865,7 +892,8 @@ function pairDetails(facts) {
  * @param {import('../lib/config.mjs').Config} config
  * @returns {ValidatorResult}
  */
-export function evaluate(facts, config) {
+export function evaluateWithPolicy(facts, config, policy) {
+  if (!policy) throw new TypeError('evaluateWithPolicy requires a policy');
   if (facts.eventName === MERGE_GROUP_EVENT) return result('skip');
   if (!facts.pr) return result('fail', { errors: ['The event carries no pull request'] });
   const classification = isDependabotAuthor(facts.pr.author, config)
@@ -876,14 +904,16 @@ export function evaluate(facts, config) {
   const isDependabot = isDependabotAuthor(facts.pr.author, config);
   if (facts.pair) {
     const titleProblems = facts.pair.kind === 'landing' ? landingTitleProblems(facts.pair, facts.pr.title) : { errors: [], warnings: [] };
-    const errors = [...staleNoIssueError(facts), ...pairErrors(facts, config), ...titleProblems.errors];
+    const errors = [...staleNoIssueError(facts), ...pairErrors(facts, config, policy), ...titleProblems.errors];
     return result(errors.length === 0 ? 'pass' : 'fail', { errors, warnings: titleProblems.warnings, details: pairDetails(facts) });
   }
   const evidence = evidenceTable(facts.pr.body);
   const refusals = dependabot.refusal && facts.issue?.type !== DEPENDABOT_REQUIRED_ISSUE_TYPE ? [dependabot.refusal] : [];
   const errors = [...staleNoIssueError(facts), ...refusals, ...closingRefErrors(facts)];
-  if (facts.issue) errors.push(...issueErrors(facts.issue, config));
-  if (facts.issue && (!isDependabot || facts.issue.ancestors.length === 0)) errors.push(...taskBaseErrors(facts));
+  if (facts.issue) errors.push(...issueErrors(facts.issue, facts, config, policy));
+  if (facts.issue) errors.push(...policy.groupingIssueErrors(facts, config));
+  if (facts.issue && (!isDependabot || facts.issue.ancestors.length === 0)) errors.push(...taskBaseErrors(facts, config, policy));
+  errors.push(...policy.openEpicPrErrors(facts, config));
   if (isDependabot) errors.push(...dependabotIssueErrors(facts.issue));
   if (!isDependabot) errors.push(...branchErrors(facts));
   errors.push(...headRepoErrors(facts));
@@ -897,6 +927,15 @@ export function evaluate(facts, config) {
   const method = mergeMethod({ headRef: facts.pr.headRef, baseRef: facts.pr.baseRef });
   if (method && facts.pr.baseRef !== 'main') details += ` Merge method: ${MERGE_METHOD_TEXT[method]}`;
   return result(conclusion, { errors, warnings, details });
+}
+
+/**
+ * @param {PrMetadataFacts} facts
+ * @param {import('../lib/config.mjs').Config} config
+ * @returns {ValidatorResult}
+ */
+export function evaluate(facts, config) {
+  return evaluateWithPolicy(facts, config, LEGACY_POLICY);
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1]).href) {

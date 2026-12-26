@@ -3,6 +3,8 @@
 /scripts/verify*                @wianvdm
 /scripts/ci/                    @wianvdm
 /scripts/lib/                   @wianvdm
+/scripts/gate/                  @wianvdm
+/scripts/agent/token*           @wianvdm
 /scripts/groundwork/            @wianvdm
 /scripts/owner/                 @wianvdm
 /admin-ops/                     @wianvdm

@@ -1,7 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { GitHubError, createFixtureClient } from '../lib/github.mjs';
-import { SettingsError } from '../lib/settings.mjs';
+import { SettingsError, rulesetNameLiteral } from '../lib/settings.mjs';
+import { rulesetNameLiteral as legacyRulesetNameLiteral } from './apply-settings.mjs';
 import {
   readBlobContents,
   commitBootstrapTree,
@@ -13,7 +14,9 @@ import {
   readBlobTexts,
   readKitVersion,
   readReleaseTree,
+  requireReplacedRulesets,
   resolveTagCommit,
+  rulesetRows,
 } from './bootstrap-repo.mjs';
 
 const ORG = 'acme';
@@ -377,4 +380,59 @@ test('#309 AC2 the protected main row names only active rulesets', async () => {
   assert.doesNotMatch(evaluateOnly, /trial/);
   const mixed = await protectionRow([{ name: 'trial', enforcement: 'evaluate' }, { name: 'guard', enforcement: 'active' }]);
   assert.equal(mixed, 'set by a ruleset: "guard"; disable it and name it in replaceRulesets');
+});
+
+// --- #421 ruleset name literals and the issue-format count ----------------------------------------------------------
+
+const SPECIAL_NAMES = ['main', 'a "b" \\ c', 'règles 📌', 'a`b', '<a>|b', 'n'.repeat(300)];
+const ESCAPED_NAME = 'règles <📌>|`';
+const ESCAPED_LITERAL = String.raw`"r\u00e8gles \u003c\ud83d\udccc\u003e\u007c\u0060"`;
+
+test('#421 AC1 the library literal equals the legacy apply-settings literal', () => {
+  for (const name of SPECIAL_NAMES) assert.equal(rulesetNameLiteral(name), legacyRulesetNameLiteral(name));
+});
+
+test('#421 AC1 ruleset rows print exact literals and split a long one into parts that parse back', () => {
+  const row = (name) => ({ name, enforcement: 'active', target: 'branch' });
+  assert.deepEqual(rulesetRows([row(ESCAPED_NAME)], 'sync'), [
+    { name: 'sync', detail: `enforcement active, target branch, name ${ESCAPED_LITERAL}` },
+  ]);
+  const long = ESCAPED_NAME.repeat(8);
+  const [head, ...parts] = rulesetRows([row(long)], 'sync');
+  assert.equal(head.detail, 'enforcement active, target branch, name in parts below');
+  assert.ok(parts.length > 1);
+  assert.equal(JSON.parse(parts.map(({ detail }) => detail.slice(1, -1)).join('')), long);
+});
+
+test('#421 AC1 replaceRulesets refusals and the protected main row print exact literals', async () => {
+  const client = createFixtureClient(gapRoutes([{ id: 1, name: ESCAPED_NAME, source_type: 'Repository' }]));
+  for (const [names, ending] of [
+    [undefined, `: ${ESCAPED_LITERAL}`],
+    [['a`b'], `named but absent: ${String.raw`"a\u0060b"`}; not named: ${ESCAPED_LITERAL}`],
+  ]) {
+    await assert.rejects(requireReplacedRulesets({ client, org: ORG, repo: REPO, names }), (error) => error.message.endsWith(ending));
+  }
+  assert.equal(
+    await protectionRow([{ name: ESCAPED_NAME, enforcement: 'active' }]),
+    `set by a ruleset: ${ESCAPED_LITERAL}; disable it and name it in replaceRulesets`,
+  );
+});
+
+const EMPTY_SERVES_BODY = ['Outcome', 'Serves', 'Scope', 'Touches', 'Acceptance criteria', 'Verification plan', 'Risk', 'Context']
+  .map((heading) => `## ${heading}\n\n${heading === 'Serves' ? '' : '- [ ] AC1: x'}\n`).join('\n');
+
+test('#421 open issues are counted with issue-format syntax validation', async () => {
+  const issue = { type: { name: 'Chore' }, body: EMPTY_SERVES_BODY };
+  const parentUrl = 'https://api.github.com/repos/acme/shop/issues/1';
+  const invalidBody = EMPTY_SERVES_BODY.replace('## Serves\n\n', '## Serves\n\nnot-an-E\n');
+  for (const [body, parent, count] of [
+    [EMPTY_SERVES_BODY, {}, '0'],
+    [EMPTY_SERVES_BODY, { parent_issue_url: null }, '0'],
+    [EMPTY_SERVES_BODY, { parent_issue_url: parentUrl }, '0'],
+    [invalidBody, {}, '1'],
+  ]) {
+    const routes = { ...reportRoutes([]), [`GET ${REPO_PATH}/issues?per_page=100&state=open`]: reply(200, [{ ...issue, body, ...parent }]) };
+    const rows = await readAdoptionReport({ client: createFixtureClient(routes), org: ORG, repo: REPO, kitLabels: [], empty: false, tree: [], rulesets: [] });
+    assert.equal(rows.find((row) => row.name === 'open issues failing issue-format').detail, count);
+  }
 });

@@ -8,15 +8,23 @@ Owner gates are the dark boxes.
 
 ```mermaid
 flowchart TD
-  G([Owner delegates a goal]):::gate --> P[Planner opens epic and sub-issues]
-  P --> A{{Owner applies accepted}}:::gate
-  A --> N[Workers: next.mjs, then claim.mjs]
+  G([Owner delegates a goal]):::gate --> P[Planner opens epic, sub-issues and plan PR]
+  P --> A{{Owner approves the plan/E PR}}:::gate
+  A --> PM[Squash plan/E into epic/E]
+  PM --> L[Planner opens draft epic/E landing PR]
+  L --> N[Workers: next.mjs, then claim.mjs]
   N --> D[Draft PR on issue/N]
   D --> C[Checkpoints, checks and advisory review]
   C --> R[Ready for review]
-  R --> PP{{Protected paths? Owner approves}}:::gate
+  R -->|main with protected paths| PP{{Owner approves}}:::gate
   PP --> Q[Merge queue]
-  R --> Q
+  R -->|main without protected paths| Q
+  R -->|epic/E child| CM[Green checks; squash]
+  CM --> CH[release --merged: close task and hand over]
+  CH -->|more children| N
+  CH -->|all children merged| SY[Sync main into epic/E; mark landing ready]
+  SY --> LR[Second-agent review of the landing head]
+  LR --> PP
   Q --> S[Squash merge]
   S --> H[Handover: State section, issue closes]
   S --> RP[release-please PR]
@@ -58,9 +66,9 @@ Claude Code alone has the `PreToolUse` edit guard: it refuses tracked-file edits
 | Brief | `resume N --session <id>` | Bounded briefing for a takeover or a revived worker; no writes |
 | Save | `checkpoint --session <id>` | Push, rewrite the PR `## State`, post the journal comment. The `Stop` and `PreCompact` hooks run `checkpoint --auto`, which pushes, and also rewrites State and posts the journal when `.artifacts/checkpoint.json` exists |
 | Hand back | `release N --decision --session <id>` | Comment the question and options on the issue, apply `needs-decision` to the issue, then release: draft again, released marker. The command exits 1 and changes nothing without the issue label; a PR label does not count |
-| Close out | `release N --merged --session <id>` | Handover comment on the issue after the merge |
+| Close out | `release N --merged --session <id>` | After a merge to `main`, posts the handover. Chained after a child squash into `epic/E`, closes the task as completed and posts the handover |
 
-Marking ready and enqueueing (`gh pr ready`, `gh pr merge N --auto --squash`) also run through the wrapper. The session id is the harness session id, so the hooks match the PR footer. Subagents share their parent's id and fire no hooks; parallel workers are separate top-level sessions. Exit 3 from `resume`, `checkpoint` or `release --decision` means the PR footer names another session: stop. Exit 3 from `claim` means held or not ready: run `next` again. Details in [6.3, 6.4](spec.md) and [13](spec.md).
+Marking ready, enqueueing to `main` (`gh pr ready`, `gh pr merge N --auto --squash`) and merging a child to `epic/E` (the spec 7.1 chain) all run through the wrapper. The session id is the harness session id, so the hooks match the PR footer. Subagents share their parent's id and fire no hooks; parallel workers are separate top-level sessions. Exit 3 from `resume`, `checkpoint` or `release --decision` means the PR footer names another session: stop. When `release --decision` prints an Agent-footer repair command instead, repair the PR body as directed and rerun. Exit 3 from `claim` means held or not ready: run `next` again. Details in [6.3, 6.4](spec.md) and [13](spec.md).
 
 Planner and reviewer sessions use two more scripts, driven by the `groundwork-planner` and `groundwork-reviewer` skills:
 
@@ -74,15 +82,17 @@ Sections: planning [6.2](spec.md), worker loop [6.3](spec.md), PR contract [7](s
 
 ## Your touchpoints
 
-- Accept epics: apply the `accepted` label once the plan reads right. This authorizes their children; standalone tasks need no accepted Epic.
+- Approve Epic plans: read the open `plan/E` PR and approve it once it reads right. Its merge authorizes the children; standalone tasks need no plan. Until #389, also apply the `accepted` label to the Epic, because `PR metadata` still asks for it.
 - Answer `needs-decision` issues. The agent stops and waits (6.6).
-- Approve PRs that touch protected paths (CODEOWNERS, 9.4).
+- Approve PRs to `main` that touch protected paths (CODEOWNERS, 9.4), and review those changes at each Epic landing.
 - Approve admin runs in the browser or the GitHub mobile app (section 12).
 - Merge release PRs (section 11). They touch the manifest, so they need your approval too.
 - Approve each production deploy (the `production` environment, 10.1). A failed smoke rolls back to the previous release and the run still fails; the release notes carry the deploy record.
 - Approve kit updates: `kit-update` PRs touch `.github/`, so they need your approval.
 
-Everything else merges on green checks through the queue.
+Other PRs to `main` merge on green checks through the queue. Children into `epic/E` merge on green checks alone, with review threads resolved.
+
+Gate, one check that will replace `Check`, `PR metadata` and `pr-size`, is being built and is inert unless `GATE_MODE` is `shadow` or `active`: [spec 7.2](spec.md#72-gate).
 
 ## Your inbox
 
@@ -101,4 +111,4 @@ Detail in [section 12](spec.md).
 
 ## What agents never do
 
-Force-push or rebase, push to `main`, bypass checks, change rulesets or secrets, or merge their own protected-path changes. The full list is in [AGENTS.md](../AGENTS.md); the enforcement is in [sections 9 and 17](spec.md).
+Force-push or rebase, push to `main`, bypass checks, change rulesets or secrets, or merge their own protected-path changes to `main` without your approval. The full list is in [AGENTS.md](../AGENTS.md); the enforcement is in [sections 9 and 17](spec.md).

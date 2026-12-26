@@ -407,3 +407,12 @@ test('#290: no CONTROL_PATHS entry is a kit path, and every KIT_EXCLUDED_PATHS e
   const leaking = CONTROL_PATHS.filter((entry) => isKitPath(entry.endsWith('/') ? `${entry}probe` : entry));
   assert.deepEqual(leaking, []);
 });
+
+test('a new or adopted project gets config.json without groundwork legacyEpics and checks', () => {
+  const released = { ...FIXTURE_CONFIG, legacyEpics: [334], checks: { required: ['scripts'] } };
+  const tree = buildBootstrapTree({ ...ownerFixture(JSON.stringify(released)), ...OPTIONS });
+  const adopted = adoptTreeEntries({ treeEntries: tree, contents: {}, target: { tree: [] } });
+  for (const entries of [tree, adopted]) {
+    assert.deepEqual(JSON.parse(find(entries, '.github/groundwork/config.json').content), FIXTURE_CONFIG);
+  }
+});

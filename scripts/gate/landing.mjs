@@ -1,0 +1,147 @@
+// The landing rules of #481: no open task (AC1), no hidden text in or above Release notes (AC2), reasons (AC3).
+// Known limit: above the section link titles, image texts, tag attributes and folded text pass; none of it reaches the commit.
+import { normalizeIssueBody } from '../lib/issue-model.mjs';
+import { parseSections } from '../lib/markdown.mjs';
+import { gateResult } from './evaluate.mjs';
+import { RERUN_STEP, createFailure, quote } from './guidance.mjs';
+import { CODE, HIDDEN, PARTIAL, SEEN, viewLines } from './visibility.mjs';
+
+const NAME = 'landing';
+const COMPLETED = 'completed';
+const RELEASE_NOTES = 'Release notes';
+const URL_TEXT = /^https:\/\/\S+$/;
+// Anywhere on the line, since comments or instructions may come first; a backtick marks a prose mention.
+const RAW_HEADING = /(?<![`#])##[ \t]+Release notes\b/i;
+const SECTION_HEADING = /^##[ \t]+Release notes[ \t]*(?:\([^()]*\))?[ \t]*$/;
+// Every heading that parseSections may take for the section.
+const LIVE_HEADING = /^##[ \t]+Release notes\s*(?:\([^()]*\))?\s*$/;
+const NEXT_HEADING = /^##[ \t]+\S/;
+const TEMPLATE_COMMENT = /<!--.*?-->/g;
+const MARKER = /^<!-- groundwork:[\w.:-]+ -->$/;
+// Copied, like the issue match in givesReason, from scripts/agent/plan-lint.mjs: Gate and plan-lint --close agree.
+const NOT_PLANNED_REASON = /not planned|dropped|won'?t|superseded|duplicate|obsolete|no longer|cancel/i;
+const REASON_WORDS = '"not planned", "dropped", "won\'t", "superseded", "duplicate", "obsolete", "no longer" or "cancel"';
+
+function unreadable(subject, item) {
+  return createFailure({
+    kind: 'landing-unreadable',
+    what: `Could not read ${subject}`,
+    why: 'a landing rule cannot pass on a fact that was not read',
+    next: RERUN_STEP,
+    item,
+  });
+}
+
+const withoutTargets = (line) => line.replace(/\]\([^)]*\)/g, ']');
+/** What a SEEN line shows, without marks; '' for one with an autolink or a number that marks split, which gives no reason. */
+const plainText = (line) => (/<https?:|[#\d][[\]*_~`]+\d/i.test(withoutTargets(line)) ? '' : withoutTargets(line).replace(/[[\]*_~`]/g, ''));
+
+/** The Decisions lines as plan-lint reads them, each with `seen`: the same line of the body when a reader surely sees it, else ''. */
+function readDecisions(epicBody) {
+  const views = viewLines(normalizeIssueBody('Epic', epicBody));
+  const headingUnseen = views.some(({ line, view }) => /^##[ \t]+Decisions\b/.test(line) && view !== SEEN && view !== CODE);
+  const isTagged = ({ line, view }) => !headingUnseen && view === SEEN && /#\d/.test(line) && !NEXT_HEADING.test(line);
+  const tagged = views.map((view, index) => view.line.replaceAll('\0', '') + (isTagged(view) ? `\0${index}` : ''));
+  const entries = (parseSections(tagged.join('\n')).byName.Decisions ?? '').split('\n').map((entry) => entry.split('\0'));
+  return entries.map(([text, index]) => ({ text, seen: views[index]?.line ?? '' }));
+}
+
+const givesReason = (line, number) => new RegExp(`(?<![\\w/])#${number}(?!\\d)`).test(line) && NOT_PLANNED_REASON.test(line);
+
+function isSettled(task, decisions) {
+  if (task.state !== 'closed') return false;
+  const isReason = ({ text, seen }) => [text, withoutTargets(seen), plainText(seen)].every((line) => givesReason(line, task.number));
+  return task.stateReason === COMPLETED || decisions.some(isReason);
+}
+
+function unsettledTaskFailure(task, { epic, decisions }) {
+  const reasonLine = `a line in ## Decisions of #${epic} that names #${task.number} and says why with ${REASON_WORDS}`;
+  const closed = task.state === 'closed';
+  const status = closed ? `closed, not completed, and has no reason in ## Decisions of #${epic}` : 'still open';
+  // Closed and unsettled: no seen line counts, so a line plan-lint --close accepts is one the reader does not see.
+  const hidden = closed && decisions.find(({ text }) => givesReason(text, task.number))?.text;
+  return createFailure({
+    kind: 'landing-open-task',
+    what: `Task #${task.number} ${quote(task.title)} is ${status}`,
+    why: `main must never hold half of Epic #${epic}`,
+    next: closed
+      ? `Add ${reasonLine}`
+      : `Finish #${task.number} and merge it into epic/${epic}, or close it as not planned and add ${reasonLine}`,
+    item: task.url,
+    ...(hidden && {
+      why: `${quote(hidden)} in ## Decisions of #${epic} gives a reason, but a reader does not see it`,
+      next: `Write the reason as a visible line in ## Decisions of #${epic} that names #${task.number}: plain text, inline code and links [text](url), no HTML, image, table or escape`,
+    }),
+  });
+}
+
+function issueFailures(issue, { epic, decisions }) {
+  if (!Number.isInteger(issue.subIssueCount)) return [unreadable(`the sub-issue count of #${issue.number}`, issue.url)];
+  // An issue with sub-issues is not a task: only the tasks under it count.
+  if (issue.subIssueCount > 0 || isSettled(issue, decisions)) return [];
+  return [unsettledTaskFailure(issue, { epic, decisions })];
+}
+
+function taskFailures({ landing, prUrl, epicBody, descendants, readError }) {
+  if (!Number.isInteger(landing?.epic)) return [unreadable('which Epic this landing is for', prUrl)];
+  const { epic, task } = landing;
+  if (readError !== null) return [unreadable(`the sub-issues of #${epic}: ${quote(String(readError))}`, prUrl)];
+  // An empty list, or one without the landing's own task, is a partial read.
+  const complete = Array.isArray(descendants) && descendants.length > 0
+    && (task === null || descendants.some((issue) => issue.number === task));
+  if (!complete) return [unreadable(`the sub-issues of #${epic}: the list is missing, empty or incomplete`, prUrl)];
+  if (typeof epicBody !== 'string') return [unreadable(`the body of #${epic}`, prUrl)];
+  const decisions = readDecisions(epicBody);
+  return descendants.filter((issue) => issue.number !== task)
+    .map((issue) => ({ ...issue, url: URL_TEXT.test(issue.url) ? issue.url : prUrl }))
+    .flatMap((issue) => issueFailures(issue, { epic, decisions }));
+}
+
+/** The first line in or above the section that holds hidden text or that the squash drops, and whether the section was reached. */
+function findHiddenLine(views, allowed) {
+  let inSection = false;
+  for (const [index, { line, view }] of views.entries()) {
+    if (inSection && view !== HIDDEN && NEXT_HEADING.test(line)) break;
+    const isAllowed = MARKER.test(line.trim()) || (!inSection && allowed.has(line.trim()));
+    const badHeading = LIVE_HEADING.test(line) && view !== CODE && !(view === SEEN && SECTION_HEADING.test(line));
+    // The squash body loses a fence and keeps the marks of any other line that is not plain. Above the section both may stand.
+    if (!isAllowed && (view === HIDDEN || badHeading || (inSection && view !== SEEN))) return { index, inSection };
+    inSection ||= view === SEEN && SECTION_HEADING.test(line);
+  }
+  return { index: -1, inSection };
+}
+
+function sectionFailure({ index, line, view, inSection, isHeading }, prUrl) {
+  // Nothing is hidden here: the heading only stands where Markdown takes it for no heading, or for a folded one.
+  const isMisplaced = !inSection && (view === SEEN || view === PARTIAL);
+  const problem = isHeading || isMisplaced ? 'is a Release notes heading that opens no section' : 'holds or may hide text a reader does not see';
+  const fix = isMisplaced
+    ? 'start `## Release notes` at the beginning of a line, outside any <details> or HTML block, and close such a block before it'
+    : 'remove the hidden text, or close the comment or fence; in Release notes write an image, HTML or a table as text, inline code or a plain link [text](url)';
+  return createFailure({
+    kind: 'landing-hidden-text',
+    what: `Line ${index + 1} of the PR body ${problem}: ${quote(line)}`,
+    why: 'the squash commit on main must hold exactly what a reader of the rendered PR sees',
+    next: `Edit line ${index + 1} of the PR body: ${fix}`,
+    item: prUrl,
+  });
+}
+
+function releaseNotesFailures({ pr, prUrl, template }) {
+  if (typeof pr?.body !== 'string') return [unreadable('the PR body', prUrl)];
+  const views = viewLines(pr.body);
+  const heading = views.findIndex(({ line }) => RAW_HEADING.test(line));
+  const live = parseSections(pr.body).byName[RELEASE_NOTES] !== undefined;
+  if (heading === -1 && !live) return [];
+  if (typeof template !== 'string') return [unreadable('the pull request template', prUrl)];
+  const { index, inSection } = findHiddenLine(views, new Set(template.match(TEMPLATE_COMMENT)));
+  if (index === -1 && live && inSection) return [];
+  const at = index === -1 ? heading : index;
+  return [sectionFailure({ index: at, ...views[at], inSection, isHeading: index === -1 }, prUrl)];
+}
+
+export function evaluateLanding(facts) {
+  if (facts.landing === null) return { name: NAME, conclusion: 'skip', failures: [], warnings: [], details: 'not a landing' };
+  if (typeof facts.prUrl !== 'string' || !URL_TEXT.test(facts.prUrl)) throw new TypeError('evaluateLanding requires prUrl');
+  return gateResult(NAME, { failures: [...taskFailures(facts), ...releaseNotesFailures(facts)] });
+}

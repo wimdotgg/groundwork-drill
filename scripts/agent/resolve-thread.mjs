@@ -46,7 +46,7 @@ function headRefusal(pull, number) {
   if (planOrSync) {
     const base = `epic/${planOrSync[1]}`;
     if (pull.baseRefName === base) return null;
-    return refusal(EXIT_ERROR, `PR #${number} base ${pull.baseRefName} is not ${base}; retarget with gh pr edit ${number} --base ${base}`);
+    return refusal(EXIT_ERROR, `PR #${number} base ${pull.baseRefName} is not ${base}; retarget with node scripts/agent/token.mjs exec -- gh pr edit ${number} --base ${base}`);
   }
   const epic = EPIC_BRANCH.exec(pull.headRefName);
   if (!epic) return refusal(EXIT_ERROR, `PR #${number} head ${pull.headRefName} is not issue/N or epic/E, plan/E or sync/E; use a supported PR this session holds`);
@@ -56,6 +56,12 @@ function headRefusal(pull, number) {
   const lines = stripCommentsAndFences(pull.body ?? '').split('\n').map((line) => line.trim()).filter((line) => EPIC_LINE.test(line));
   if (lines.length === 1 && lines[0] === `Epic: #${epic[1]}`) return null;
   return refusal(EXIT_ERROR, `PR #${number} must have exactly one Epic: #${epic[1]} line outside comments and fences; fix the landing PR body`);
+}
+
+function nextStep(headRefName) {
+  if (!ISSUE_BRANCH.test(headRefName)) return 'leave it to that session; if that session has ended, ask the owner which session goes on';
+  const claim = `node scripts/agent/token.mjs exec -- node scripts/agent/claim.mjs ${headRefName.split('/')[1]} --session <id> --agent <model>/<harness>`;
+  return `that session goes on with it; if its lease has expired, take it over with ${claim} and rerun`;
 }
 
 /** Refusal for a PR this session may not touch, or null when it holds the PR (the footer rule `resume` uses). */
@@ -69,7 +75,7 @@ function holdRefusal(pull, { owner, repo, number, session }) {
   if (refusedHead) return refusedHead;
   const heldBy = parseFooter(pull.body)?.session ?? null;
   if (heldBy === null) return refusal(EXIT_ERROR, footerRefusal(pull.body, number));
-  if (heldBy !== session) return refusal(EXIT_OTHER_SESSION, `PR #${number} footer names session ${heldBy}, not ${session}`);
+  if (heldBy !== session) return refusal(EXIT_OTHER_SESSION, `PR #${number} footer names session ${heldBy}, not ${session}; ${nextStep(pull.headRefName)}`);
   return null;
 }
 

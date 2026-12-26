@@ -146,13 +146,26 @@ function isPlaceholderActor(actor) {
   return typeof actor?.actor_id === 'string' && PLACEHOLDER_PATTERN.test(actor.actor_id);
 }
 
+/** @returns {object[]|null} the live actors no desired actor claims, or null when a desired one has no exact live twin */
+function unclaimedActors(liveActors, desiredActors) {
+  const unused = [...liveActors];
+  for (const actor of desiredActors) {
+    const index = unused.findIndex((candidate) => normalizeActor(candidate) === normalizeActor(actor));
+    if (index === -1) return null;
+    unused.splice(index, 1);
+  }
+  return unused;
+}
+
+const shapesWithoutId = (actors) => JSON.stringify(actors.map((actor) => normalizeActor({ ...actor, actor_id: null })).sort());
+
 /** Plan-only only when the placeholder actors are the whole difference: everything else already matches. */
 function isPlanOnlyBypassRow(row) {
   if (row.result !== 'differ' || !row.key.endsWith(BYPASS_ACTORS_SUFFIX)) return false;
   if (!Array.isArray(row.desired) || !Array.isArray(row.live) || !row.desired.some(isPlaceholderActor)) return false;
-  const desiredRest = row.desired.filter((actor) => !isPlaceholderActor(actor)).map(normalizeActor).sort();
-  const liveRest = row.live.filter((actor) => actor?.actor_type !== INTEGRATION_ACTOR).map(normalizeActor).sort();
-  return JSON.stringify(desiredRest) === JSON.stringify(liveRest);
+  const leftover = unclaimedActors(row.live, row.desired.filter((actor) => !isPlaceholderActor(actor)));
+  if (leftover === null || !leftover.every((actor) => actor?.actor_type === INTEGRATION_ACTOR)) return false;
+  return shapesWithoutId(leftover) === shapesWithoutId(row.desired.filter(isPlaceholderActor));
 }
 
 function resultLabel(row) {

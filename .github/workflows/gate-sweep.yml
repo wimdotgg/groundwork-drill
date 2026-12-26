@@ -1,0 +1,58 @@
+name: gate-sweep
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  # With GATE_MODE unset no job starts, so nothing is read. A scheduled run always takes the default branch.
+  plan:
+    if: github.event_name == 'schedule' || github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      heads: ${{ steps.plan.outputs.heads }}
+      mode: ${{ steps.plan.outputs.mode }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - id: plan
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GATE_MODE: shadow
+        run: node scripts/gate/sweep.mjs plan
+
+  # A called workflow, because judge and post are separate jobs that need one concurrency group per head: the group
+  # of gate.yml, so that the sweep and an event never judge one head side by side.
+  sweep:
+    name: "PR ${{ join(matrix.head.pulls, ', ') }}"
+    needs: plan
+    if: needs.plan.outputs.heads != ''
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        head: ${{ fromJSON(needs.plan.outputs.heads) }}
+    concurrency:
+      group: gate-${{ matrix.head.sha }}-judged
+      cancel-in-progress: false
+    permissions:
+      actions: read
+      contents: read
+      issues: read
+      pull-requests: write
+      checks: write
+    uses: ./.github/workflows/gate-sweep-pr.yml # zizmor: ignore[self-repository] called at the commit of this file, as in ci.yml
+    with:
+      head_sha: ${{ matrix.head.sha }}
+      mode: ${{ needs.plan.outputs.mode }}
