@@ -16,7 +16,7 @@ const SECTION_HEADING = /^##[ \t]+Release notes[ \t]*(?:\([^()]*\))?[ \t]*$/;
 // Every heading that parseSections may take for the section.
 const LIVE_HEADING = /^##[ \t]+Release notes\s*(?:\([^()]*\))?\s*$/;
 const NEXT_HEADING = /^##[ \t]+\S/;
-const TEMPLATE_COMMENT = /<!--.*?-->/g;
+const isCommentLine = (line) => line.startsWith('<!--') && line.endsWith('-->');
 const MARKER = /^<!-- groundwork:[\w.:-]+ -->$/;
 // Copied, like the issue match in givesReason, from scripts/agent/plan-lint.mjs: Gate and plan-lint --close agree.
 const NOT_PLANNED_REASON = /not planned|dropped|won'?t|superseded|duplicate|obsolete|no longer|cancel/i;
@@ -134,7 +134,7 @@ function releaseNotesFailures({ pr, prUrl, template }) {
   const live = parseSections(pr.body).byName[RELEASE_NOTES] !== undefined;
   if (heading === -1 && !live) return [];
   if (typeof template !== 'string') return [unreadable('the pull request template', prUrl)];
-  const { index, inSection } = findHiddenLine(views, new Set(template.match(TEMPLATE_COMMENT)));
+  const { index, inSection } = findHiddenLine(views, new Set(template.split('\n').map((line) => line.trim()).filter(isCommentLine)));
   if (index === -1 && live && inSection) return [];
   const at = index === -1 ? heading : index;
   return [sectionFailure({ index: at, ...views[at], inSection, isHeading: index === -1 }, prUrl)];

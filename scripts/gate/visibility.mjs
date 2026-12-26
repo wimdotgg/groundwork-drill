@@ -28,7 +28,7 @@ const DESTINATION = String.raw`[\w:/.#?&=%~+,-]+`;
 const PLAIN_LINK = new RegExp(String.raw`(?<!!)\[([^[\]\\]*)\]\(${DESTINATION}\)`, 'g');
 const AUTOLINK = new RegExp(`<https?://${DESTINATION}>`, 'gi');
 // What no plain line holds: HTML, table, escape or math; image, link or footnote syntax; an entity; a quote; an invisible character.
-const NOT_PLAIN = /[<|\\$]|!\[|\[\^|\]\(|\]\[|\]:|&(?=#|\w+;)|^[\s\d.)*+-]*>|(?!\ufe0f)\p{DI}|(?!\t)\p{C}/iu;
+const NOT_PLAIN = /[<|\\$]|!\[|\[\^|\]\(|\]\[|\]:|&(?=#|\w+;)|^[\s\d.)*+!-]*>|(?!\ufe0f)\p{DI}|(?!\t)\p{C}/iu;
 // The rest of a tag that CommonMark and a browser surely end at the same place; in an HTML block any other is unsure.
 const PLAIN_REST = String.raw`(?:\s+(?!hidden\b)[a-z][\w-]*(?:=(?:"[^"<>\\]*"|[\w.:/#%-]+))?)*\s*/?>`;
 const UNSURE_TAG = new RegExp(String.raw`</?(?=[a-z])(?![a-z][\w-]*${PLAIN_REST})`, 'i');

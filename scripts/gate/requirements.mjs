@@ -19,11 +19,10 @@ const MINOR_UPDATES = ['patch', 'minor'];
 const FIXED_PATHS = ['/.github/', '/.groundwork/', '/docs/plans/', 'AGENTS.md', 'CODEOWNERS'];
 const SEGMENT = String.raw`(?!\.{1,2}(?:/|$))(?:[^/*?\[\]{}\\!]|\*(?!\*))+`;
 const SUPPORTED_PATTERN = new RegExp(`^/?${SEGMENT}(?:/${SEGMENT})*/?$`);
-const REGEX_SPECIAL = /[.+^$()|]/g;
+const REGEX_SPECIAL = /[\\.+^$()|]/g;
 const EVERY_PATH = /(?:)/;
 const EXCEPTION_LINES = { size: /^size-exception: (\d+\/\d+)[ \t]*$/, integrity: /^integrity-exception: (\S(?:.*\S)?)[ \t]*$/ };
 const RAW_TAG = /<\/?[a-z]/i;
-const COMMENTS = /<!--.*?-->/g;
 const UNDECIDED_STATES = ['COMMENTED', 'PENDING'];
 
 export function pullKind({ author, headRef, headRepo, baseRef, repo }, config) {
@@ -158,13 +157,19 @@ function newestDecisions(reviews, owner) {
   return decisions.filter((review) => Date.parse(review.submittedAt) === newest);
 }
 
+/** Keeps the text of a nested or unclosed comment, so a tag in it still counts. */
+function withoutComments(line) {
+  const [before, ...parts] = line.split('<!--');
+  return before + parts.map((part) => (part.includes('-->') ? part.slice(part.indexOf('-->') + 3) : part)).join('');
+}
+
 /** The lines a reader sees whole, as the reviewer's own plain text. */
 function ownLines(body) {
   const lines = [];
   for (const { line, view } of viewLines(body)) {
     if (view === SEEN) lines.push(line);
     // What follows a raw HTML tag may stand in a quote or be struck through, which the views do not tell.
-    else if (view !== CODE && RAW_TAG.test(line.replace(COMMENTS, ''))) break;
+    else if (view !== CODE && RAW_TAG.test(withoutComments(line))) break;
   }
   return lines;
 }
