@@ -1,9 +1,13 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
+import path from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { loadConfig } from '../lib/config.mjs';
 import { createFixtureClient } from '../lib/github.mjs';
+import { assertVoice } from './assert-voice.mjs';
 import { judgePull } from './judge.mjs';
 import { readVerdict, textHash } from './post.mjs';
 
@@ -24,7 +28,7 @@ const taskBody = (serves) => ['Outcome', 'Serves', 'Scope', 'Touches', 'Acceptan
   .map((name) => `## ${name}\n${{ Serves: serves, 'Acceptance criteria': '- [ ] AC1 done' }[name] ?? 'text'}`).join('\n\n');
 const livePull = (changes) => ({ number: 7, state: 'open', title: 'chore: tidy notes', body: BODY, draft: false, user: { login: AGENT },
   base: { ref: 'main', sha: BASE }, head: headOf('issue/5'), changed_files: 1, created_at: OPENED, ...changes });
-const review = (login, state, body) => ({ user: { login }, state, commit_id: HEAD, submitted_at: LATER, body });
+const review = (login, state, body) => ({ user: { login }, state, commit_id: HEAD, submitted_at: LATER, body, node_id: 'R1' });
 const reviewed = review(AGENT, 'COMMENTED', 'Reviewer: model/harness · session s-2');
 const file = (changes) => ({ filename: 'docs/notes.md', status: 'modified', additions: 1, deletions: 0, patch: '@@ -1 +1,2 @@\n a\n+b', sha: BASE, ...changes });
 const jobs = (status, conclusion) => ok({ jobs: [{ name: 'scripts', status, conclusion, html_url: null }] });
@@ -33,18 +37,21 @@ const issue = (number, changes) => ({ number, title: 'Task', state: 'open', user
 const epic = issue(3, { type: { name: 'Epic' }, labels: [], body: '## Success criteria\n- [ ] E1 done', sub_issues_summary: { total: 1 },
   repository_url: `https://api.github.com/repos/${REPO}` });
 
+// One answer for the merge-queue query and for the edits of a review.
+const graphqlAnswer = (lastEditedAt) => ok({ data: { repository: { pullRequest: { isInMergeQueue: false } }, nodes: [{ id: 'R1', lastEditedAt }] } });
+
 function mainRoutes(pull = livePull()) {
   return {
     [OPEN]: ok([pull]), [PULL]: ok(pull), [REVIEWS]: ok([reviewed]), [FILES]: ok([file()]), [list('issues/7/events')]: ok([]),
     [list('issues/7/timeline')]: ok([]), [list('pulls/7/commits')]: ok([{ author: { login: AGENT }, commit: { message: 'chore: x' } }]),
-    [list('actions/runs', `event=pull_request&head_sha=${HEAD}&`)]: ok({ workflow_runs: [{ id: 1, event: 'pull_request', head_sha: HEAD,
+    [list('actions/runs', `event=pull_request&head_sha=${HEAD}&`)]: ok({ workflow_runs: [{ id: 1, workflow_id: 5, run_number: 3, status: 'completed', conclusion: null, event: 'pull_request', head_sha: HEAD,
       created_at: LATER, head_branch: pull.head.ref, head_repository: { full_name: REPO } }] }),
     [JOBS]: jobs('completed', 'success'), [list('pulls', `head=wimdotgg:${pull.head.ref}&state=closed&`)]: ok([]),
     [one('issues/7')]: ok({ labels: [], title: pull.title, body: pull.body }), [list('issues/7/comments')]: ok([]), [one('issues/5')]: ok(issue(5)),
     [list('issues/5/timeline')]: ok([]), [one('issues/5/parent')]: { status: 404 }, [list('issues/5/dependencies/blocked_by')]: ok([]),
     [one('git/ref/heads/issue/5')]: ok({ object: { sha: HEAD } }), [one(`git/commits/${HEAD}`)]: ok({ message: 'x' }),
     [list('issues/5/comments')]: ok([]), [list('pulls', 'head=wimdotgg:issue/5&state=all&')]: ok([pull]),
-    'POST /graphql': ok({ data: { repository: { pullRequest: { isInMergeQueue: false } } } }),
+    'POST /graphql': graphqlAnswer(null),
   };
 }
 
@@ -55,6 +62,7 @@ function childRoutes(pull = livePull({ base: { ref: 'epic/3', sha: BASE } })) {
     ...mainRoutes(pull), [OPEN]: ok([pull, { number: 9, head: headOf('epic/3', OTHER), base: { ref: 'main' } }]),
     [one('issues/5')]: ok(issue(5, { body: taskBody('E1') })), [one('issues/5/parent')]: ok(epic), [one('issues/3/parent')]: { status: 404 },
     [list('issues/3/timeline')]: ok([]), [one('git/ref/heads/epic/3')]: ok({ object: { sha: BASE } }), [one('issues/3')]: ok(epic),
+    [list('activity', 'ref=refs/heads/plan/3&')]: ok([{ activity_type: 'push', after: HEAD, timestamp: OPENED }]),
     [list('pulls', 'head=wimdotgg:plan/3&state=all&')]: ok([plan]), [list('pulls/8/reviews')]: ok([review('wianvdm', 'APPROVED', '')]),
     [one(`contents/docs%2Fplans%2F3.md?ref=${HEAD}`)]: planFile, [one('contents/docs%2Fplans%2F3.md?ref=epic%2F3')]: planFile,
   };
@@ -69,12 +77,13 @@ const landingRoutes = () => ({
 
 const findCleanUpdates = async () => ({ from: [], stop: { commit: HEAD, reason: 'an ordinary commit' } });
 
-async function judged(routes, { queuedBase, evaluators, calls = [], root = ROOT } = {}) {
+async function judged(routes, { queuedBase, evaluators, calls = [], root = ROOT, env = {}, legacyEpics = config.legacyEpics, rules } = {}) {
   const client = createFixtureClient(routes, { onCall: (call) => calls.push(call) });
   const live = routes[PULL].data;
-  const context = { client, repo: { owner: 'wimdotgg', repo: 'groundwork' }, repoUrl: `https://github.com/${REPO}`, config, root, env: {} };
+  const context = { client, repo: { owner: 'wimdotgg', repo: 'groundwork' }, repoUrl: `https://github.com/${REPO}`, config: { ...config, legacyEpics, ...rules }, root, env };
   const subject = queuedBase ? { live, queuedBase } : { live, openPulls: routes[OPEN].data };
   const judgement = await judgePull(context, subject, { findCleanUpdates, ...evaluators });
+  judgement.failures.forEach(assertVoice);
   // What post.mjs accepts, once main.mjs has added its own fields.
   const verdict = { version: 1, mode: 'active', headSha: live.head.sha, moreFailures: 0, ...judgement };
   assert.ok(readVerdict(JSON.stringify(verdict), { mode: 'active' }), JSON.stringify(verdict));
@@ -148,6 +157,30 @@ test('an evaluator that throws is a refusal', async () => {
   assert.match(unreviewed.failures[0].why, /could not compute them; it stopped at `a{40}`: `broken`/);
 });
 
+test('#575 AC1, AC2: a child of an Epic with another base gets one command, to epic/E, and passes after it', async () => {
+  const wrong = await judged(childRoutes(livePull({ base: { ref: 'dev', sha: BASE } })));
+  assert.deepEqual([wrong.result, kinds(wrong)], ['fail', ['base-branch']]);
+  assert.match(wrong.failures[0].next, /^Run `node scripts\/agent\/token\.mjs exec -- gh pr edit 7 --base epic\/3`\. Then close and reopen the PR/);
+  assert.deepEqual(kinds(await judged(childRoutes())), []);
+});
+
+test('#575 AC1: what a re-run would repeat has a repair, and the repair ends the refusal', async () => {
+  const rules = { issueTypeLabels: { bug: 'Bug', chore: 'Chore' } };
+  const labelled = (...names) => ({ [one('issues/5')]: ok(issue(5, { type: null, labels: ['size:S', ...names].map((name) => ({ name })) })) });
+  const commits = (count) => ({ [list('pulls/7/commits')]: ok(Array(count).fill({ author: { login: AGENT }, commit: { message: 'chore: x' } })) });
+  const closed = (time) => ({ [list('pulls', 'head=wimdotgg:issue/5&state=closed&')]: ok([{ number: 6, closed_at: time }]) });
+  for (const [broken, repaired, kind, next] of [
+    [labelled('bug', 'chore'), labelled('chore'), 'metadata-unread', /^Give that issue .*exactly one .* Re-run Gate /],
+    [{ [FILES]: ok(Array(3000).fill(file())), [PULL]: ok(livePull({ changed_files: 3001 })) }, {}, 'size-unread', /^Split the PR: .* new head needs/],
+    [commits(250), commits(249), 'approval-unread', /^Close this PR and open a new one for a new issue.*fewer than 250/],
+    [closed('2026-01-04T00:00:00Z'), closed(OPENED), 'check-missing', /^Close and reopen the PR/],
+  ]) {
+    const refused = await judged({ ...mainRoutes(), ...broken }, { rules });
+    assert.match(refused.failures.find((failure) => failure.kind === kind)?.next, next);
+    assert.deepEqual(kinds(await judged({ ...mainRoutes(), ...repaired }, { rules })), [], kind);
+  }
+});
+
 const mergeBase = { [one(`compare/${BASE}...${HEAD}`)]: ok({ merge_base_commit: { sha: OTHER } }) };
 const blobAt = (name, sha) => ({ ...mergeBase, [one(`contents/${name}?ref=${OTHER}`)]: ok({ sha }) });
 const unshown = (changes) => file({ filename: 'scripts/x.test.mjs', additions: 0, patch: undefined, ...changes });
@@ -161,7 +194,9 @@ test('a PR edited between two reads, a moved queue base and a hidden change of a
   const client = createFixtureClient(drafted);
   const context = { client, repo: { owner: 'wimdotgg', repo: 'groundwork' }, repoUrl: `https://github.com/${REPO}`, config, root: ROOT, env: {} };
   assert.ok(kinds(await judgePull(context, { live: livePull(), openPulls: [] }, { findCleanUpdates })).includes('pull-changed'));
-  assert.deepEqual(kinds(await judged(mainRoutes(), { queuedBase: 'epic/3' })), ['merge-group-base']);
+  const requeue = await judged(mainRoutes(), { queuedBase: 'epic/3' });
+  assert.deepEqual(kinds(requeue), ['merge-group-base']);
+  assert.match(requeue.failures[0].next, /enqueue it again, so that the queue builds on `main`/);
   for (const status of ['modified', 'changed']) {
     const routes = withFile(unshown({ status }), blobAt('scripts/x.test.mjs', HEAD));
     assert.ok(kinds(await judged(routes)).includes('integrity'), status);
@@ -177,19 +212,24 @@ const SUPPRESSION = `// ${['eslint', 'disable'].join('-')}\n`;
 
 test('an added file whose patch GitHub leaves out is judged on its content, and refused when that cannot be read', async () => {
   assert.deepEqual(kinds(await judged(added({ additions: 2 }, contentOf('const a = 1;\nconst b = 2;\n')))), []);
-  for (const additions of [0, 1]) assert.deepEqual(kinds(await judged(added({ additions }, contentOf(SUPPRESSION)))), ['integrity']);
+  // Without a counted line the hidden content is refused as well.
+  for (const [additions, refusals] of [[0, ['integrity', 'integrity']], [1, ['integrity']]]) assert.deepEqual(kinds(await judged(added({ additions }, contentOf(SUPPRESSION)))), refusals);
   const unreadable = ok({ encoding: 'none', content: '' });
-  for (const changes of [{}, { patch: '' }]) assert.deepEqual(kinds(await judged(added(changes, unreadable))), ['integrity-unread']);
-  assert.deepEqual(kinds(await judged(added({}, { status: 403 }))), ['integrity-unread']);
+  for (const changes of [{}, { patch: '' }]) assert.deepEqual(kinds(await judged(added(changes, unreadable))), ['integrity']);
+  assert.deepEqual(kinds(await judged(added({}, { status: 403 }))), ['integrity']);
+  assert.deepEqual(kinds(await judged(added({}, contentOf('')))), []);
+  assert.deepEqual(kinds(await judged(added({}, contentOf('// early \0 byte\n')))), ['integrity']);
 });
 
 test('an unread blob ID is a warning, and the file still counts as changed', async () => {
-  const pure = { status: 'renamed', previous_filename: 'docs/old.md', additions: 0, patch: undefined };
+  const pure = { status: 'renamed', filename: 'docs/new.png', previous_filename: 'docs/old.png', additions: 0, patch: undefined };
   const notes = await judged(withFile(file(pure), {}));
   assert.deepEqual([notes.result, notes.failures], ['pass', []]);
   assert.match(notes.warnings.join('\n'), /contentUnchanged could not be read: `.*no fixture/);
-  const guarded = await judged(withFile(unshown({ status: 'renamed', previous_filename: 'scripts/old.test.mjs' }), {}));
-  assert.deepEqual([guarded.result, kinds(guarded)], ['fail', ['integrity']]);
+  for (const names of [{ previous_filename: 'scripts/old.test.mjs' }, { filename: 'docs/notes.md', previous_filename: 'docs/old.md' }]) {
+    const text = await judged(withFile(unshown({ status: 'renamed', ...names }), {}));
+    assert.deepEqual([text.result, kinds(text)], ['fail', ['integrity']]);
+  }
 });
 
 test('waiting project checks give pending only when nothing else is refused', async () => {
@@ -198,6 +238,48 @@ test('waiting project checks give pending only when nothing else is refused', as
   assert.equal((await judged({ ...waiting, [REVIEWS]: ok([]) })).result, 'fail');
 });
 
+
+test('#588 AC6: unread branch activity refuses only a PR that needs an approval or exception of the owner', async () => {
+  const withApproval = (login, change) => judged({ ...mainRoutes(), [REVIEWS]: ok([reviewed, review(login, 'APPROVED', 'size-exception: 500/1')]), [FILES]: ok([file(change)]) });
+  for (const login of ['stranger', 'wianvdm']) {
+    const plain = await withApproval(login, {});
+    assert.deepEqual([plain.result, plain.failures], ['pass', []], login);
+    assert.match(plain.warnings.join('\n'), /reviewActivity could not be read/);
+  }
+  const guarded = await withApproval('wianvdm', { filename: 'AGENTS.md' });
+  assert.deepEqual(kinds(guarded), ['approval-protected']);
+  assert.match(guarded.failures[0].why, /could not be read from the branch activity/);
+  assert.match(guarded.failures[0].next, /^Re-run Gate/);
+});
+
+test('#588 AC6: a refusal that rests on an exception nobody could weigh asks for a new run, not for the exception again', async () => {
+  const guarded = (login, line, change, extra) => judged({ ...mainRoutes(), [REVIEWS]: ok([reviewed, { ...review(login, 'APPROVED', line), ...extra }]), [FILES]: ok([file(change)]) });
+  const large = { additions: 500 };
+  const hidden = { status: 'modified', additions: 0, patch: undefined };
+  const { filename } = file(hidden);
+  for (const [line, change, kind] of [['size-exception: 500/1', large, 'size'], [`integrity-exception: ${filename}`, hidden, 'integrity']]) {
+    const { failures: [failure, ...rest] } = await guarded('wianvdm', line, change);
+    assert.deepEqual([failure.kind, rest], [kind, []]);
+    assert.match(failure.why, /branch activity could not be read/);
+    assert.match(failure.next, /^Re-run Gate/);
+  }
+  // An exception of a stranger, for other numbers or from an approval without a commit is none, so the ordinary step stands.
+  for (const [login, line, extra] of [['stranger', 'size-exception: 500/1'], ['wianvdm', 'size-exception: 500/1', { commit_id: null }], ['wianvdm', 'size-exception: 499/1'], ['wianvdm', '']]) {
+    const { failures: [failure] } = await guarded(login, line, large, extra);
+    assert.match(failure.next, /^Split the PR/, `${login} ${line}`);
+  }
+});
+
+test('#575 AC1: a landing whose owner exceptions nobody could weigh asks for a new run, not for the exceptions again', async () => {
+  const label = { name: 'accepted' };
+  const landing = (lines) => ({ ...childRoutes(livePull()), [one('issues/5')]: ok(issue(5, { body: taskBody('E1').replace('## Touches\ntext', '## Touches\n- lands epic/3') })),
+    [one('issues/3')]: ok({ ...epic, labels: [label] }), [list('issues/3/timeline')]: ok([{ event: 'labeled', label, actor: { login: 'wianvdm' }, created_at: OPENED }]),
+    [list('issues/3/sub_issues')]: ok([issue(5)]), [REVIEWS]: ok([reviewed, review('wianvdm', 'APPROVED', lines)]) });
+  for (const [lines, next] of [['size-exception: 1/1\nintegrity-exception: none', /^Re-run Gate/], ['', /^Ask the owner to approve/]]) {
+    const { failures } = await judged(landing(lines), { legacyEpics: [3] });
+    assert.match(failures.find((failure) => failure.kind === 'owner-exceptions').next, next, lines);
+  }
+});
 
 // The approval was given on OTHER; GitHub has since moved its commit_id to HEAD.
 function movedApproval(routes) {
@@ -224,12 +306,24 @@ test('an approval that GitHub moved counts, with its exception line, only over c
   }
 });
 
+test('#572 AC5: an edited or unread review keeps its approval, and its exception line does not count', async () => {
+  const routes = movedApproval(mainRoutes());
+  const evaluators = { findCleanUpdates: async () => ({ from: [OTHER], stop: { commit: HEAD, reason: 'an ordinary commit' } }) };
+  assert.deepEqual(kinds(await judged(routes, { evaluators })), []);
+  for (const [lastEditedAt, warning] of [[LATER, /^$/], [undefined, /reviewEdits could not be read/]]) {
+    const { failures, warnings } = await judged({ ...routes, 'POST /graphql': graphqlAnswer(lastEditedAt) }, { evaluators });
+    assert.deepEqual(failures.map(({ kind }) => kind), ['size']);
+    assert.match(failures[0].next, /in a new review with the line `size-exception: 500\/1`\. An edited review does not count\.$/);
+    assert.match(warnings.join('\n'), warning);
+  }
+});
+
 test('a child without an approval is judged without a search for clean updates', async () => {
   const evaluators = { findCleanUpdates: async () => { throw new Error('searched'); } };
   assert.deepEqual(kinds(await judged(childRoutes(), { evaluators })), []);
 });
 
-const [BOT, RELEASER] = ['dependabot[bot]', 'wimdotgg-release[bot]'];
+const [BOT, RELEASER] = ['dependabot[bot]', 'github-actions[bot]'];
 const labeledBy = (login, name, pull) => ({ [one('issues/7')]: ok({ labels: [{ name }], title: pull.title, body: pull.body }),
   [list('issues/7/timeline')]: ok([{ event: 'labeled', label: { name }, actor: { login }, created_at: OPENED }]) });
 const TRAILER = '---\nupdated-dependencies:\n- dependency-name: foo\n  update-type: version-update:semver-minor\n...';
@@ -280,4 +374,106 @@ test('#570 AC4: a PR of the release App counts only as a release PR into main', 
     assert.match(failures.find((failure) => failure.kind === 'base-release').next, /token\.mjs exec -- gh pr close https:/);
     assert.ok(failures.some((failure) => failure.kind === 'closing-ref'));
   }
+});
+
+
+const planText = (text) => ok({ type: 'file', sha: BASE, encoding: 'base64', content: Buffer.from(text).toString('base64') });
+const planned = (text) => ({ [one(`contents/docs%2Fplans%2F3.md?ref=${HEAD}`)]: planText(text), [one('contents/docs%2Fplans%2F3.md?ref=epic%2F3')]: planText(text) });
+const approval = { [REVIEWS]: ok([reviewed, review('wianvdm', 'APPROVED', '')]) };
+const pairPull = (ref, base) => livePull({ title: 'chore: Epic 3', body: 'Epic: #3\n\n---\nAgent: model/harness · session s-1', head: headOf(ref), base: { ref: base, sha: BASE } });
+const pairRoutes = (pull) => ({ ...landingRoutes(), ...childRoutes(pull), ...approval,
+  [list('activity', `ref=refs/heads/${pull.head.ref}&`)]: ok([{ activity_type: 'push', after: HEAD, timestamp: OPENED }]) });
+// A whole landing of Epic #3, whose approved plan names #5.
+const wholeLanding = (changes) => ({ ...pairRoutes(pairPull('epic/3', 'main')), ...planned('- #5 task\n'), ...changes });
+const below = (...issues) => ({ [list('issues/3/sub_issues')]: ok(issues), [one('issues/3')]: ok({ ...epic, sub_issues_summary: { total: issues.length } }) });
+const done = (number) => issue(number, { state: 'closed', state_reason: 'completed' });
+const unapproved = { [list('pulls/8/reviews')]: ok([]) };
+
+test('#571 AC1: a child is refused when the only open PR of its Epic has another base', async () => {
+  for (const [ref, base, expected] of [['epic/3', 'main', []], ['epic/3', 'unrelated', ['open-epic-prs']], ['plan/3', 'main', ['open-epic-prs']]]) {
+    const routes = childRoutes();
+    routes[OPEN] = ok([routes[PULL].data, { number: 9, head: headOf(ref, OTHER), base: { ref: base } }]);
+    assert.deepEqual(kinds(await judged(routes)), expected, `${ref} into ${base}`);
+  }
+});
+
+test('#571 AC2 to AC4: a landing holds exactly the tasks of the approved plan', async () => {
+  assert.deepEqual(kinds(await judged(wholeLanding())), []);
+  // #5 is merged and still open, and was moved out of the Epic.
+  const moved = await judged(wholeLanding({ ...planned('- #5 task\n- #6 task\n'), ...below(done(6)) }));
+  assert.deepEqual(kinds(moved), ['landing-plan-tasks']);
+  assert.match(moved.failures[0].what, /#5/);
+  assert.deepEqual(kinds(await judged(wholeLanding(below(done(5), done(6))))), ['landing-plan-tasks']);
+  assert.deepEqual(kinds(await judged(wholeLanding(planned('No list.\n')))), ['landing-plan-tasks']);
+  const label = { name: 'accepted' };
+  const listed = wholeLanding({ ...planned('No list.\n'), [one('issues/3')]: ok({ ...epic, labels: [label] }),
+    [list('issues/3/timeline')]: ok([{ event: 'labeled', label, actor: { login: 'wianvdm' }, created_at: OPENED }]) });
+  assert.deepEqual(kinds(await judged(listed, { legacyEpics: [3] })), []);
+});
+
+const closedEpic = { [one('issues/3')]: ok({ ...epic, state: 'closed' }), [one('issues/5/parent')]: ok({ ...epic, state: 'closed' }) };
+
+/** sync/3 holds a clean merge of 450 new lines from main. The routes name its real head, which Gate measures with Git. */
+async function syncWorld(t) {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'gate-sync-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const dir = path.join(root, `${REPO}.git`);
+  await mkdir(dir, { recursive: true });
+  const git = (...args) => execFileSync('git', ['-C', dir, '-c', 'user.name=t', '-c', 'user.email=t@t.invalid', '-c', 'commit.gpgsign=false', ...args], { encoding: 'utf8' }).trim();
+  const commit = async (name, text) => {
+    await writeFile(path.join(dir, name), text);
+    git('add', '-A');
+    git('commit', '-qm', name);
+  };
+  git('init', '-qb', 'main');
+  await commit('a.txt', 'a\n');
+  git('switch', '-qc', 'epic/3');
+  await commit('b.txt', 'b\n');
+  git('switch', '-q', 'main');
+  await commit('c.txt', 'c\n'.repeat(450));
+  git('switch', '-qc', 'sync/3', 'epic/3');
+  git('merge', '-q', '--no-edit', 'main');
+  const headSha = git('rev-parse', 'HEAD');
+  return (changes) => {
+    const routes = { ...pairRoutes(pairPull('sync/3', 'epic/3')), [FILES]: ok([file({ additions: 450 })]), ...changes };
+    const evaluators = { findCleanUpdates: async () => ({ from: [], stop: { commit: headSha, reason: 'an ordinary commit' } }) };
+    return judged(JSON.parse(JSON.stringify(routes).replaceAll(HEAD, headSha)), { env: { GITHUB_SERVER_URL: root }, evaluators });
+  };
+}
+
+test('#571 AC5: every PR of a closed Epic is refused, with the owner step that reopens it', async (t) => {
+  const judgeSync = await syncWorld(t);
+  const judgements = [['child', (changes) => judged({ ...childRoutes(), ...changes })], ['sync', judgeSync],
+    ['plan', (changes) => judged({ ...pairRoutes(pairPull('plan/3', 'epic/3')), ...changes })], ['landing', (changes) => judged(wholeLanding(changes))]];
+  for (const [name, judgeWith] of judgements) {
+    assert.ok(!kinds(await judgeWith({})).includes('epic-closed'), name);
+    const { result, failures } = await judgeWith(closedEpic);
+    assert.equal(result, 'fail', name);
+    assert.match(failures.find((failure) => failure.kind === 'epic-closed').next, /^Ask the owner to reopen Epic #3\./, name);
+  }
+});
+
+test('#571 AC6: the approved plan, not the accepted label, lifts the size limit of a landing and a sync', async (t) => {
+  const judgeSync = await syncWorld(t);
+  const judgeLanding = (changes) => judged(wholeLanding({ [FILES]: ok([file({ additions: 450 })]), ...changes }));
+  for (const judgeWith of [judgeSync, judgeLanding]) {
+    assert.deepEqual(kinds(await judgeWith({})), []);
+    const refused = kinds(await judgeWith(unapproved));
+    assert.ok(refused.includes('size') && refused.includes('epic-plan'), String(refused));
+  }
+  // Any other error of the pair still takes the exemption away.
+  const pull = { ...pairPull('epic/3', 'main'), body: 'No Epic line.' };
+  assert.ok(kinds(await judged({ ...wholeLanding(), ...pairRoutes(pull), ...planned('- #5 task\n'), [FILES]: ok([file({ additions: 450 })]) })).includes('size'));
+});
+
+test('#571 AC7: the approval of the owner does not let a task PR change a plan file on main', async () => {
+  const activity = { [list('activity', 'ref=refs/heads/issue/5&')]: ok([{ activity_type: 'push', after: HEAD, timestamp: OPENED }]) };
+  const withPlan = (filename, change) => judged({ ...mainRoutes(), ...approval, ...activity, [FILES]: ok([file({ filename, ...change })]) });
+  assert.deepEqual(kinds(await withPlan('docs/plans/3.md')), ['base-plan']);
+  assert.deepEqual(kinds(await withPlan('docs/plans/README.md')), []);
+  const removed = { status: 'removed', additions: 0, deletions: 1, patch: '@@ -1 +0,0 @@\n-a' };
+  assert.deepEqual(kinds(await withPlan('docs/plans/3.md', removed)), []);
+  // The path stays protected: without the approval the removal is refused.
+  const unapprovedRemoval = { ...mainRoutes(), [FILES]: ok([file({ filename: 'docs/plans/3.md', ...removed })]) };
+  assert.deepEqual(kinds(await judged(unapprovedRemoval)), ['approval-protected']);
 });

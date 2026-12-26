@@ -177,7 +177,7 @@ Answer A, on the `admin` environment page (https://github.com/<org>/groundwork/s
 - Environment secret `RELEASE_APP_KEY`: the full `<release-app>` `.pem`.
 - Environment variable `ADMIN_APP_CLIENT_ID`: the `<admin-app>` client ID.
 - Environment variable `RELEASE_APP_CLIENT_ID`: the `<release-app>` App ID (the client ID works too).
-- Verify: the page lists two secrets and two variables with those names. Then delete both `.pem` files from disk.
+- Verify: the page lists two secrets and two variables with those names. Then delete the `<admin-app>` `.pem` from disk; the `<release-app>` one goes after "Gate sweep: owner only" has stored it too.
 
 ### `issue-types` · app
 
@@ -191,11 +191,24 @@ The agent requests `apply-settings --repo groundwork --ref <main sha>`; you appr
 
 This run creates the `protected-labels-events` Actions policy on the control repository; bootstrap or a targeted `apply-settings` creates it on each generated public repository. It is `active`, targets only `.github/workflows/protected-labels.yml`, allows `issues` and `pull_request_target`, and has no actor allowlist. The page is **Settings -> Actions -> Policies**. Manual creation is only for immediate recovery.
 
-Import `.github/groundwork/rulesets/epic-branches.json` yourself or let `apply-settings` create it. On https://github.com/<org>/groundwork/settings/rules, open `epic-branches` and read: required checks `Check`, `PR metadata` and `pr-size` from GitHub Actions; branches must be up to date; merge methods squash and merge; no code-owner review or merge queue; deletions and force pushes blocked. Children into `epic/E` use squash, `sync/E` uses a merge commit, and `main` stays squash-only through `rulesets/main.json`. The drill read-back is #370; live apply is #389. An existing project sets `repository.allow_merge_commit` in its own settings PR because `kit-update` leaves `settings.json` alone.
+Import `.github/groundwork/rulesets/epic-branches.json` yourself or let `apply-settings` create it. On https://github.com/<org>/groundwork/settings/rules, open `epic-branches` and read: required check `Gate (epic)` from `<release-app>`; branches must be up to date; merge methods squash and merge; no code-owner review or merge queue; deletions and force pushes blocked. Children into `epic/E` use squash, `sync/E` uses a merge commit, and `main` stays squash-only through `rulesets/main.json`. The drill read-back is #370; live apply is #389. An existing project sets `repository.allow_merge_commit` in its own settings PR because `kit-update` leaves `settings.json` alone.
 
 Both shipped ruleset files declare `require_extra_approval_for_unattributed_changes`. An `extra` row ending in that parameter means a project's own or older ruleset file does not declare it. `check`, and the checks ending `apply-settings`, `bootstrap` and `bootstrap-pass2`, stay red until the owner declares that parameter in the file or switches it off in the live ruleset.
 
 **WARNING:** Until #426 lands, `apply-settings` run from `main` deletes the live `epic-branches` ruleset on `groundwork`, because `main` does not declare it.
+
+Both files require Gate alone: `Gate` on `main`, `Gate (epic)` on `epic/*`, from the App with ID 5796650. Nothing can merge under these rules while Gate does not post in `active` mode, the first release PR included.
+
+In a new organization, before the first `apply-settings`: replace that number in both files with the App ID of `<release-app>`, then do "Gate sweep: owner only" below with `GATE_MODE` = `active` in its last step. No PR waits there yet, so nothing needs a shadow run.
+
+Projects do not run Gate yet. Until Gate runs in a project, do not run `bootstrap` for it, nor `apply-settings` on it, from a commit that holds these files: no PR could merge there.
+
+On `groundwork`, where the old checks are live, the switch has one order:
+
+1. #396: both files are imported and drilled in the drill repository.
+2. #426: the files land on `main`. The live rules stay as they are, and `check` reports both rulesets as different until step 3. Do not run `apply-settings` in between.
+3. #389: the owner does "Gate sweep: owner only" below and one sweep in `shadow` runs clean. Then `GATE_MODE` becomes `active` while the old checks still decide; the PR of #389 gets a passing `Gate (epic)` and a PR to `main` a posted `Gate` verdict. Only then you approve one `apply-settings` at #426's commit, and both rulesets are read back. Way back: before the apply, delete `GATE_MODE`; after it, approve one `apply-settings` run that requires the old checks again (#564). The old jobs still run, and neither needs a result of Gate.
+4. #397: the old jobs `Check`, `PR metadata` and `pr-size` are removed.
 
 - Verify: the run is green, https://github.com/<org>/groundwork/settings/rules lists the rulesets, and the probe prints `push probe rejected: main is protected`. A probe saying `main` is NOT protected means the rulesets did not apply: stop.
 

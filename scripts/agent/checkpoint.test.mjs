@@ -142,7 +142,7 @@ test('AC6: an unclosed comment in a State field is refused before any write', as
       assert.equal(existsSync(file), true);
     });
   }
-  const fields = { ...FIELDS, Done: '`<!-- groundwork:x -->`\n```\nhidden\n```' };
+  const fields = { ...FIELDS, Done: 'x <!-- groundwork:x -->\n```\nhidden\n```' };
   await withInput({ fields, journal: 'ok' }, async (file) => {
     assert.equal((await run(setup(), options(file))).checkpoint, 3);
   });
@@ -166,6 +166,17 @@ test('AC2: placeholders and over-limit text are refused before any write', async
       assert.deepEqual(env.calls.filter((call) => !call.startsWith('GET')), [], name);
       assert.equal(existsSync(file), true, name);
     });
+  }
+});
+
+test('#600 AC2: a field that Gate would refuse is refused and named, and one that would split State after a lone carriage return', async () => {
+  for (const [value, reason] of [['-', /finds no letter or digit: Open$/], ['<!-- x -->', /finds no letter or digit: Open$/], ['a < b > c', /between < and >: Open; /], ['fixed </div>', /between < and >: Open; /],
+    ['in `<!-- x -->`', /between < and >: Open; /], ['x\nsee: <y>', /between < and >: Open; /], ['x\u2028y', /finds no letter or digit: Open$/], ['a\r---\rb', /split the State section: Open$/], ['a\r## Review log', /split the State section: Open$/]]) {
+    const env = setup();
+    await withInput({ ...valid, fields: { ...FIELDS, Open: value } }, async (file) => {
+      await assert.rejects(run(env, options(file)), (error) => error instanceof CheckpointError && reason.test(error.message), value);
+    });
+    assert.deepEqual([env.gitCalls.length, env.bodies], [1, []], value);
   }
 });
 
@@ -397,16 +408,16 @@ test('a released marker alone on a line of a State field is refused before any p
     const env = setup();
     await withInput({ ...valid, fields: { ...FIELDS, ...fields } }, async (file) => {
       await assert.rejects(run(env, options(file)), (error) => error.exitCode === 1
-        && new RegExp(`released marker alone on a line.*: ${names}; put it in backticks inside a sentence or remove it$`).test(error.message), value);
+        && new RegExp(`released marker alone on a line.*: ${names}; name it without its angle brackets or remove it$`).test(error.message), value);
       assert.equal(existsSync(file), true);
     });
     assert.deepEqual([env.gitCalls.length, env.bodies], [1, []], value);
   }
 });
 
-test('a released marker in a sentence, in backticks or in a closed fence passes, also on a released PR', async () => {
+test('a released marker in a sentence or in a closed fence passes, also on a released PR', async () => {
   const pr = { number: 5, draft: true, body: PR_BODY.replace(FOOTER, `${RELEASED}\n\n${FOOTER}`) };
-  for (const value of [`see ${RELEASED} here`, `x\n\`${RELEASED}\``, `x\n\`\`\`\n${RELEASED}\n\`\`\``]) {
+  for (const value of [`see ${RELEASED} here`, `x\n\`\`\`\n${RELEASED}\n\`\`\``]) {
     await withInput({ ...valid, fields: { ...FIELDS, Gotchas: value } }, async (file) => {
       assert.equal((await run(setup({ pr }), options(file))).checkpoint, 3, value);
     });

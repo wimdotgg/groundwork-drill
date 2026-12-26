@@ -11,7 +11,7 @@ const outsideBlocks = (markdown) => markdown.replace(/^(`{3,})[^\n]*\n[\s\S]*?\n
 const trigger = { headSha: HEAD, event: 'pull_request', judgeRunId: '99', runUrl: 'https://github.com/o/r/actions/runs/99' };
 const live = { number: 7, state: 'open', head: { sha: HEAD }, base: { ref: 'main' }, draft: false, title: 'T', body: 'B' };
 const pull = { number: 7, url: URL_PR, headSha: HEAD, baseRef: 'main', draft: false, textHash: textHash(live) };
-const failure = { kind: 'size', what: 'Too large', why: 'Limit.', next: 'Split it.', item: URL_PR };
+const failure = { kind: 'size', what: 'Too large.', why: 'Limit.', next: 'Split it.', item: URL_PR };
 const make = (changes) => ({ version: 1, mode: 'active', headSha: HEAD, result: 'fail', pull, commentOn: [7],
   failures: [failure], moreFailures: 0, warnings: [], details: '', ...changes });
 const passing = (changes) => make({ result: 'pass', failures: [], ...changes });
@@ -109,7 +109,7 @@ test('one keeper comment is created for a refusal and reused, and another accoun
   assert.equal((await post(make({ result: 'pending' }))).comments.length, 0);
   const [created, ...rest] = (await post(make())).comments;
   assert.deepEqual([created.method, rest.length], ['POST', 0]);
-  assert.match(created.body.body, /WHAT: Too large\nWHY: Limit\.\nNEXT: Split it\.\n```\nhttps:\/\/github\.com\/o\/r\/pull\/7\n\n<!-- groundwork:gate -->\n$/);
+  assert.match(created.body.body, /WHAT: Too large\.\nWHY: Limit\.\nNEXT: Split it\.\n```\nhttps:\/\/github\.com\/o\/r\/pull\/7\n\n<!-- groundwork:gate -->\n$/);
   const own = (body) => ({ [COMMENTS]: ok([{ id: 1, user: { login: 'keeper[bot]' }, body }]) });
   assert.equal((await post(make(), own(created.body.body.replaceAll('\n', '\r\n')))).comments.length, 0);
   const updated = (await post(passing(), own(created.body.body))).comments;
@@ -183,7 +183,7 @@ test('the command posts with the keeper token and logs each refusal as text and 
   const createClient = ({ token }) => (assert.equal(token, 'k'), createFixtureClient(routes({ 'POST /repos/o/r/issues/7/comments': { status: 403 } })));
   const code = await run({ env, readFile, createClient, stdout: (text) => { log += text; } });
   assert.equal(code, 1, 'a failed comment fails the job after the check is posted');
-  assert.match(log, /^::stop-commands::(\S+)\n[\s\S]*WHAT: Too large[\s\S]*\n::\1::\n::error title=Gate size::WHAT: Too large%0A[\s\S]*posted: Gate [\s\S]*comment on #7: POST .*403/);
+  assert.match(log, /^::stop-commands::(\S+)\n[\s\S]*WHAT: Too large[\s\S]*\n::\1::\n::error title=Gate size::WHAT: Too large\.%0A[\s\S]*posted: Gate [\s\S]*comment on #7: POST .*403/);
   const broken = { env, readFile, createClient: () => createFixtureClient(routes({ 'POST /repos/o/r/check-runs': { status: 422 } })), stdout: (text) => { failed += text; } };
   await assert.rejects(run(broken), /422/);
   assert.match(failed, /::error title=Gate size::WHAT: Too large/);

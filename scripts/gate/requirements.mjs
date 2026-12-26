@@ -4,17 +4,17 @@ import { isTrustedAuthor, resolveActor, sameLogin } from '../lib/trust.mjs';
 import { approvalProblem } from './approvals.mjs';
 import { gateResult } from './evaluate.mjs';
 import { isList, isNullOr, isSha, isText, isTime, requirePrUrl } from './facts.mjs';
-import { RERUN_STEP, createFailure, quote } from './guidance.mjs';
+import { RERUN_STEP, createFailure, quote, retargetStep, thenPushed } from './guidance.mjs';
 import { CODE, SEEN, viewLines } from './visibility.mjs';
 
 const DEPENDABOT = 'dependabot[bot]';
 const EPIC_BASE = /^epic\/([1-9]\d*)$/;
-const PLAN_FOLDER = 'docs/plans/';
+const PLAN_FILE = /^docs\/plans\/([1-9]\d*)\.md$/;
 const PLAN_WRITERS = ['plan', 'sync'];
 const KINDS = ['main', 'dependabot', 'release', 'child'];
 const REVIEWED_KINDS = ['main', 'dependabot'];
 const COMMON_EVALUATORS = ['base', 'metadata', 'approvals', 'checks', 'size', 'integrity'];
-const MAX_LISTED_COMMITS = 250;
+export const MAX_LISTED_COMMITS = 250;
 const MINOR_UPDATES = ['patch', 'minor'];
 const FIXED_PATHS = ['/.github/', '/.groundwork/', '/docs/plans/', 'AGENTS.md', 'CODEOWNERS'];
 const SEGMENT = String.raw`(?!\.{1,2}(?:/|$))(?:[^/*?\[\]{}\\!]|\*(?!\*))+`;
@@ -51,7 +51,7 @@ function dependabotBaseProblems({ kind, pr, prUrl }) {
     kind: 'base-dependabot',
     what: `Dependabot PR targets ${quote(pr.baseRef)}, not main`,
     why: 'Dependency updates go to main, also when they close a Chore of an Epic.',
-    next: `node scripts/agent/token.mjs exec -- gh pr edit ${prUrl} --base main`,
+    next: retargetStep(prUrl, 'main'),
   }];
 }
 
@@ -59,20 +59,31 @@ function writesPlans({ pair, pr }) {
   return PLAN_WRITERS.some((writer) => pair?.kind === writer && pr.headRef === `${writer}/${epicOf(pr.baseRef)}`);
 }
 
+/** Returns the plan files among the changed files that this PR may not change, or null when it may change them all. */
+function planGuard({ kind, pair, pr }) {
+  // docs/plans/README.md is no plan, so any task may edit it.
+  if (kind === 'child') return writesPlans({ pair, pr }) ? null : (files) => files.flatMap(namesOf).filter((name) => PLAN_FILE.test(name));
+  // A landing brings the plan of its Epic.
+  if (kind !== 'main' || EPIC_BASE.test(pr.headRef)) return null;
+  // The exact revert of a landing removes its plan file; the path is protected, so the owner still approves it.
+  return (files) => files.filter((file) => file.status !== 'removed').flatMap(namesOf).filter((name) => PLAN_FILE.test(name));
+}
+
 function planProblems({ kind, pair, pr, files }) {
-  if (kind !== 'child' || writesPlans({ pair, pr })) return [];
+  const barredPlans = planGuard({ kind, pair, pr });
+  if (barredPlans === null) return [];
   if (!isList(files, isChangedFile)) {
     return [{ kind: 'base-unread', what: 'The changed files could not be read', why: 'Gate never passes on missing evidence.', next: RERUN_STEP }];
   }
-  return files.flatMap(namesOf).filter((name) => name.startsWith(PLAN_FOLDER)).map((name) => ({
+  return barredPlans(files).map((name) => ({
     kind: 'base-plan',
-    what: `A PR into an epic branch changes plan file ${quote(name)}`,
+    what: `A PR into ${quote(pr.baseRef)} changes plan file ${quote(name)}`,
     why: 'Only plan/E edits a plan file, and sync/E brings it from main.',
-    next: `Restore that file as ${quote(pr.baseRef)} has it and push, or change the plan through ${quote(`plan/${epicOf(pr.baseRef)}`)}.`,
+    next: thenPushed(`Restore that file as ${quote(pr.baseRef)} has it and push, or change the plan through ${quote(`plan/${epicOf(pr.baseRef) ?? PLAN_FILE.exec(name)[1]}`)}.`),
   }));
 }
 
-function kindProblems({ kind, isReleaseApp: byReleaseApp, pr, prUrl }) {
+function kindProblems({ kind, isRetargeted, isReleaseApp: byReleaseApp, pr, prUrl }) {
   if (KINDS.includes(kind)) return [];
   if (byReleaseApp) return [{
     kind: 'base-release',
@@ -80,11 +91,12 @@ function kindProblems({ kind, isReleaseApp: byReleaseApp, pr, prUrl }) {
     why: 'It is trusted only for release PRs: from a release-please branch of this repository into main.',
     next: `Close it with \`node scripts/agent/token.mjs exec -- gh pr close ${prUrl}\`.`,
   }];
+  if (isRetargeted) return [];
   return [{
     kind: 'base-kind',
     what: `Gate has no rules for a PR into ${quote(pr.baseRef)}`,
     why: 'Only release, Dependabot, epic child and main PRs are accepted.',
-    next: `node scripts/agent/token.mjs exec -- gh pr edit ${prUrl} --base main`,
+    next: retargetStep(prUrl, 'main'),
   }];
 }
 
@@ -182,8 +194,9 @@ function ownLines(body) {
 }
 
 // Every tied review has to name an item, because any of them may be the newest.
+// Somebody else may have written the lines of an edited review, so it names none; its approval stands.
 function namedItems(reviews, pattern) {
-  const [first = [], ...others] = reviews.map((review) => ownLines(review.body ?? '').flatMap((line) => pattern.exec(line)?.[1] ?? []));
+  const [first = [], ...others] = reviews.map((review) => ownLines(review.isUnedited === true ? review.body ?? '' : '').flatMap((line) => pattern.exec(line)?.[1] ?? []));
   return [...new Set(first)].filter((item) => others.every((items) => items.includes(item)));
 }
 

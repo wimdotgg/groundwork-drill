@@ -9,6 +9,8 @@ import { CONFIG_DIR, ConfigError, loadConfig, loadHotspots, repoRoot, withoutGro
 
 const realRoot = repoRoot(import.meta.url);
 
+const LEGACY_LIMIT_KEYS = ['activeWorkers', 'reviewRounds', 'sameFailureAttempts', 'ciReruns'];
+
 function fixtureConfig() {
   return {
     schemaVersion: 1,
@@ -32,8 +34,8 @@ function fixtureConfig() {
     deploy: 'scripts',
     limits: Object.fromEntries([
       'hierarchyDepth', 'hierarchyDepthWithIntermediate', 'subIssuesPerParent', 'prChangedLines',
-      'prFiles', 'tasksPerWorker', 'activeWorkers', 'draftLeaseMinutes', 'claimWithoutPrMinutes',
-      'reviewRounds', 'sameFailureAttempts', 'ciReruns', 'stateLines', 'journalLines', 'resumeLines',
+      'prFiles', 'tasksPerWorker', 'draftLeaseMinutes', 'claimWithoutPrMinutes',
+      'stateLines', 'journalLines', 'resumeLines',
     ].map((key) => [key, 1])),
     sizeExcludeGlobs: ['**/*.lock'],
     generatedGlobs: [],
@@ -429,7 +431,6 @@ test('#382 AC2: CODEOWNERS gives scripts/gate/ to the repository owner', async (
 });
 
 const DEAD_WORK_KINDS = ['stale-draft', 'branch-without-pr', 'stalled-pr', 'stalled-green-child', 'approved-landing'];
-const LEGACY_LIMIT_KEYS = ['activeWorkers', 'reviewRounds', 'sameFailureAttempts', 'ciReruns'];
 const readRepoFile = (...segments) => readFile(path.join(realRoot, ...segments), 'utf8');
 
 async function statusSection() {
@@ -515,10 +516,53 @@ test('#402 AC5: the control repo config loads every limit, the agent account and
   }
 });
 
-test('#402 AC5: removing a legacy limit key is still refused', async () => {
+const withLimits = (limits) => ({ limits: { ...fixtureConfig().limits, ...limits } });
+const legacyLimits = (value) => Object.fromEntries(LEGACY_LIMIT_KEYS.map((key) => [key, value]));
+
+test('#423 AC1: the control repo config holds only the retained limits and both active settings', async () => {
+  if (!isControlRepo) return;
+  const raw = JSON.parse(await readRepoFile('.github', 'groundwork', 'config.json'));
+  assert.deepEqual(Object.keys(raw.limits).sort(), Object.keys(fixtureConfig().limits).sort());
+  assert.ok(Object.hasOwn(raw, 'staleHours'));
+  assert.ok(Object.hasOwn(raw, 'failureAttempts'));
+});
+
+test('#423 AC2: old, mixed and migrated limits load alike', async () => {
+  const migrated = await loadFixture({});
+  assert.deepEqual(migrated.limits, fixtureConfig().limits);
+  assert.deepEqual(await loadFixture(withLimits(legacyLimits(3))), migrated);
   for (const key of LEGACY_LIMIT_KEYS) {
+    assert.deepEqual(await loadFixture(withLimits({ [key]: 3 })), migrated);
+  }
+});
+
+test('#423 AC2: a malformed legacy limit is still refused', async () => {
+  for (const key of LEGACY_LIMIT_KEYS) {
+    for (const value of [-1, 1.5, '3', null]) {
+      await assertRejectsConfig((config) => { config.limits[key] = value; }, new RegExp(`limits\\.${key} must be a non-negative integer`));
+    }
+  }
+});
+
+test('#423 AC2: a missing retained limit and an unknown limits key are refused', async () => {
+  for (const key of Object.keys(fixtureConfig().limits)) {
     await assertRejectsConfig((config) => { delete config.limits[key]; }, new RegExp(`limits\\.${key} must be`));
   }
+  await assertRejectsConfig((config) => { config.limits.newLimit = 1; }, /unknown limits key "newLimit"/);
+});
+
+test('#423 AC6: legacy values change nothing in the loaded config', async () => {
+  const migrated = await loadFixture({});
+  for (const value of [0, 5, 99]) {
+    assert.deepEqual(await loadFixture(withLimits(legacyLimits(value))), migrated);
+  }
+});
+
+test('#423 AC6: a valid sameFailureAttempts does not rescue an invalid failureAttempts', async () => {
+  await assertRejectsConfig((config) => {
+    config.limits.sameFailureAttempts = 3;
+    config.failureAttempts = 6;
+  }, /failureAttempts must be an integer from 2 to 5/);
 });
 
 test('#402 AC6: every dead-work kind has a row with all five cells and a next step', async () => {

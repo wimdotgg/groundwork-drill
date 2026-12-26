@@ -4,6 +4,7 @@ import { spawn } from 'node:child_process';
 import { readFile, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
+import { MEANINGFUL_CHARACTER, PLACEHOLDER_TOKEN, stateFields } from '../ci/pr-metadata.mjs';
 import { CONFIG_DIR, ConfigError, loadConfig, repoRoot } from '../lib/config.mjs';
 import { apiPath, currentRepo, createClient, GitHubError, repoFromEnv } from '../lib/github.mjs';
 import { DEFAULT_BASE, footerRefusal, isValidSessionId, parseFooter } from '../lib/issue-model.mjs';
@@ -47,13 +48,22 @@ function parseInput(text) {
   if (typeof input.journal !== 'string' || input.journal.trim() === '') {
     throw new CheckpointError('input journal missing or empty');
   }
-  const splitters = STATE_FIELDS.filter((name) => fields[name].split(/\r?\n/).some((line) => line === FOOTER_BREAK || line.startsWith('## ')));
+  const splitters = STATE_FIELDS.filter((name) => fields[name].split(/\r\n?|\n/).some((line) => line === FOOTER_BREAK || line.startsWith('## ')));
   if (splitters.length > 0) throw new CheckpointError(`input fields would split the State section: ${splitters.join(', ')}`);
   const comments = STATE_FIELDS.filter((name) => hasUnclosedBlock(fields[name]));
   if (comments.length > 0) {
     throw new CheckpointError(`input fields have an unclosed comment or code fence: ${comments.join(', ')}; close or remove the comment or fence`);
   }
   return { fields, journal: input.journal.trim() };
+}
+
+// Reads a value as Gate does, so that a checkpoint never writes a State section that Gate refuses.
+function refuseUnusableFields(fields) {
+  const shown = (name) => parseSections(`## State\n${name}: ${fields[name]}`).byName.State;
+  const empty = STATE_FIELDS.filter((name) => !MEANINGFUL_CHARACTER.test(stateFields(shown(name)).get(name.toLowerCase()) ?? ''));
+  if (empty.length > 0) throw new CheckpointError(`input fields in which Gate finds no letter or digit: ${empty.join(', ')}`);
+  const bracketed = STATE_FIELDS.filter((name) => shown(name).match(PLACEHOLDER_TOKEN));
+  if (bracketed.length > 0) throw new CheckpointError(`input fields hold text between < and >: ${bracketed.join(', ')}; Gate reads it as a placeholder, also in backticks, so write it without them`);
 }
 
 function currentCheckpointNumber(body) {
@@ -76,8 +86,9 @@ function render({ input, header, templates, limits }) {
   // Backticks of two fields can pair up, so the fields are checked together as well.
   if ([state, ...STATE_FIELDS.map((name) => input.fields[name])].some((text) => hasMarkerLine(text, 'released'))) {
     const released = STATE_FIELDS.filter((name) => hasMarker(input.fields[name], 'released'));
-    throw new CheckpointError(`input fields hold the released marker alone on a line, which would release this claim: ${released.join(', ')}; put it in backticks inside a sentence or remove it`);
+    throw new CheckpointError(`input fields hold the released marker alone on a line, which would release this claim: ${released.join(', ')}; name it without its angle brackets or remove it`);
   }
+  refuseUnusableFields(input.fields);
   const comment = fillTemplate(templates.comment, { ...header, journal: input.journal });
   if (comment.unfilled.length > 0) throw new CheckpointError(`journal comment has unfilled ${comment.unfilled.join(', ')}`);
   if (templatePlaceholders(state).length > 0) throw new CheckpointError('State still has a <...> placeholder');

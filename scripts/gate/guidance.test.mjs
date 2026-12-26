@@ -58,10 +58,10 @@ test('renderFailure and renderAnnotation preserve fields and escape workflow com
   });
   assert.equal(
     renderFailure(failure),
-    'WHAT: 100% bad%0A\nWHY: because\nNEXT: fix it\nITEM: https://github.com/o/r/pull/7',
+    'WHAT: 100% bad%0A.\nWHY: because.\nNEXT: fix it.\nITEM: https://github.com/o/r/pull/7',
   );
   assert.equal(
     renderAnnotation(failure),
-    '::error title=Gate malformed-result%3A1%2C2::WHAT: 100%25 bad%250A%0AWHY: because%0ANEXT: fix it%0AITEM: https://github.com/o/r/pull/7',
+    '::error title=Gate malformed-result%3A1%2C2::WHAT: 100%25 bad%250A.%0AWHY: because.%0ANEXT: fix it.%0AITEM: https://github.com/o/r/pull/7',
   );
 });

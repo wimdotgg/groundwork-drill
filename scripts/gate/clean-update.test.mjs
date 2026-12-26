@@ -4,6 +4,8 @@ import { access, mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises
 import os from 'node:os';
 import path from 'node:path';
 import { after, before, describe, test } from 'node:test';
+import { commitsInView } from '../lib/approval-view.mjs';
+import { evaluateApprovals } from './approvals.mjs';
 import { findCleanUpdates } from './clean-update.mjs';
 
 const ORDINARY = /ordinary commit/;
@@ -15,6 +17,8 @@ const TIME = /time limit/;
 const lines = (first, last) => ({ 'file.txt': [first, 2, 3, 4, 5, 6, 7, 8, last, ''].join('\n') });
 const MAIN_2 = { 'main.txt': 'two\n' };
 const EVIL = { '.gitattributes': '* merge=evil filter=evil\n' };
+const CHILD = { 'child.txt': 'child\n' };
+const EXTRA = { 'extra.txt': 'extra\n' };
 
 /** name -> [parents, files]; the expected merge results are written out by hand. */
 const COMMITS = {
@@ -45,6 +49,43 @@ const COMMITS = {
   overUnrelated: [['unrelated', 'main'], { ...lines('main', 9), 'orphan.txt': 'orphan\n', ...MAIN_2 }],
   evilWork: [['root'], { ...lines(1, 'work'), ...EVIL }],
   evil: [['evilWork', 'main1'], { ...lines('main', 'work'), ...EVIL }],
+  // work is the epic head, update1 the sync branch that merged main1 into it, and sync the merge of that branch into the epic.
+  sync: [['work', 'update1'], lines('main', 'work')],
+  squashedSync: [['work'], lines('main', 'work')],
+  directAfterSync: [['sync', 'main'], { ...lines('main', 'work'), ...MAIN_2 }],
+  secondSync: [['sync', 'directAfterSync'], { ...lines('main', 'work'), ...MAIN_2 }],
+  extraInMerge: [['work', 'update1'], { ...lines('main', 'work'), ...EXTRA }],
+  extraSync: [['work', 'main1'], { ...lines('main', 'work'), ...EXTRA }],
+  extraInBoth: [['work', 'extraSync'], { ...lines('main', 'work'), ...EXTRA }],
+  extraInSync: [['work', 'extraSync'], lines('main', 'work')],
+  committedAfter: [['update1'], { ...lines('main', 'work'), ...EXTRA }],
+  extraAfter: [['work', 'committedAfter'], { ...lines('main', 'work'), ...EXTRA }],
+  emptyAfter: [['work', 'empty'], lines('main', 'work')],
+  committedBefore: [['work'], { ...lines(1, 'work'), ...EXTRA }],
+  mergedChild: [['work', 'committedBefore'], { ...lines(1, 'work'), ...EXTRA }],
+  syncOverExtra: [['committedBefore', 'main1'], { ...lines('main', 'work'), ...EXTRA }],
+  extraBefore: [['work', 'syncOverExtra'], { ...lines('main', 'work'), ...EXTRA }],
+  emptyWork: [['work'], lines(1, 'work')],
+  syncOverEmpty: [['emptyWork', 'main1'], lines('main', 'work')],
+  emptyBefore: [['work', 'syncOverEmpty'], lines('main', 'work')],
+  syncOfSide: [['work', 'foreign'], { ...lines('main', 'work'), 'side.txt': 'side\n' }],
+  nested: [['work', 'sync'], lines('main', 'work')],
+  chained: [['work', 'update2'], { ...lines('main', 'work'), ...MAIN_2 }],
+  child: [['work'], { ...lines(1, 'work'), ...CHILD }],
+  syncWithChild: [['update1', 'child'], { ...lines('main', 'work'), ...CHILD }],
+  updatedFromEpic: [['child', 'syncWithChild'], { ...lines('main', 'work'), ...CHILD }],
+  olderHead: [['child', 'update1'], { ...lines('main', 'work'), ...CHILD }],
+  olderHeadSameFiles: [['emptyWork', 'update1'], lines('main', 'work')],
+  threeParentSync: [['work', 'main1', 'side'], lines('main', 'work')],
+  octopusSync: [['work', 'threeParentSync'], lines('main', 'work')],
+  octopusMerge: [['work', 'update1', 'main1'], lines('main', 'work')],
+  swappedSync: [['work', 'swapped'], lines('main', 'work')],
+  swappedMerge: [['update1', 'work'], lines('main', 'work')],
+  solvedInBoth: [['clash', 'solved'], lines('main and work', 9)],
+  oursInBoth: [['work', 'ours'], lines(1, 'work')],
+  unrelatedInBoth: [['orphan', 'unrelated'], { ...lines('main', 9), 'orphan.txt': 'orphan\n' }],
+  childSync: [['child', 'main1'], { ...lines('main', 'work'), ...CHILD }],
+  syncAfterChild: [['child', 'childSync'], { ...lines('main', 'work'), ...CHILD }],
 };
 
 let folder, remoteUrl, temporary, commits;
@@ -120,6 +161,73 @@ describe('clean updates', { concurrency: 4 }, () => {
     ['octopus', [], 'octopus', /3 parents/],
     ['swapped', [], 'swapped', NOT_ON_BASE],
   ]));
+
+  test('a merged sync branch that holds only the merge of the base into the previous head counts', () => check([
+    // main1 is no longer the tip of main, only on it; the owner's base branch vouches for it either way, as in a direct merge.
+    ['sync', ['work'], 'work', ORDINARY],
+    ['secondSync', ['sync', 'work'], 'work', ORDINARY],
+    ['directAfterSync', ['sync', 'work'], 'work', ORDINARY],
+  ]));
+
+  test('files smuggled into the merge of a sync branch, into the branch, or into both do not count', () => check([
+    ['extraInMerge', [], 'extraInMerge', NOT_ON_BASE],
+    ['extraInSync', [], 'extraInSync', NOT_ON_BASE],
+    ['extraInBoth', [], 'extraInBoth', DIFFERENT],
+    ['solvedInBoth', [], 'solvedInBoth', CONFLICT],
+    ['oursInBoth', [], 'oursInBoth', DIFFERENT],
+    ['unrelatedInBoth', null, 'unrelatedInBoth', /git merge-tree failed.*unrelated histories/],
+  ]));
+
+  test('a sync branch with another commit, or without a commit of the current base, ends the chain', () => check([
+    ['mergedChild', [], 'mergedChild', NOT_ON_BASE],
+    ['extraAfter', [], 'extraAfter', NOT_ON_BASE],
+    ['emptyAfter', [], 'emptyAfter', NOT_ON_BASE],
+    ['extraBefore', [], 'extraBefore', NOT_ON_BASE],
+    ['emptyBefore', [], 'emptyBefore', NOT_ON_BASE],
+    ['syncOfSide', [], 'syncOfSide', NOT_ON_BASE],
+    ['squashedSync', [], 'squashedSync', ORDINARY],
+    // release stands for a main that was rewritten without main1.
+    ['sync', [], 'sync', NOT_ON_BASE, { baseRef: 'release' }],
+  ]));
+
+  test('a sync branch over another sync, from another head, or with three or swapped parents ends the chain', () => check([
+    ['nested', [], 'nested', NOT_ON_BASE],
+    ['chained', [], 'chained', NOT_ON_BASE],
+    ['updatedFromEpic', [], 'updatedFromEpic', NOT_ON_BASE],
+    ['olderHead', [], 'olderHead', NOT_ON_BASE],
+    ['olderHeadSameFiles', [], 'olderHeadSameFiles', NOT_ON_BASE],
+    ['octopusSync', [], 'octopusSync', NOT_ON_BASE],
+    ['octopusMerge', [], 'octopusMerge', /3 parents/],
+    ['swappedSync', [], 'swappedSync', NOT_ON_BASE],
+    ['swappedMerge', [], 'swappedMerge', NOT_ON_BASE],
+  ]));
+
+  test('an owner approval outlives a clean sync only, although GitHub moves its commit_id to the new head', async () => {
+    const conclusion = async (head, { pushes, approved, givenFor }) => {
+      const { from } = await find(head);
+      const arrivals = pushes.map((name, hour) => ({ after: commits[name], time: Date.UTC(2026, 0, 1, hour) }));
+      const submittedAt = new Date(Date.UTC(2026, 0, 1, pushes.indexOf(approved), 30)).toISOString();
+      const review = { author: 'owner', state: 'APPROVED', commitId: commits[head], submittedAt };
+      const view = givenFor ? [commits[givenFor]] : commitsInView(review, arrivals);
+      return evaluateApprovals({
+        pr: { author: 'agent[bot]' }, prUrl: 'https://github.com/o/r/pull/1', headSha: commits[head], owner: 'owner', agent: 'agent[bot]',
+        needed: [{ kind: 'protected', item: 'AGENTS.md' }], baseChangedAt: null, cleanBaseUpdateFrom: from, reviews: [{ ...review, givenFor: view }],
+      }).conclusion;
+    };
+    const cases = [
+      ['sync', { pushes: ['work', 'sync'], approved: 'work' }, 'pass'],
+      ['sync', { pushes: ['work', 'sync'], approved: 'sync' }, 'pass'],
+      ['syncAfterChild', { pushes: ['work', 'child', 'syncAfterChild'], approved: 'child' }, 'pass'],
+      ['syncAfterChild', { pushes: ['work', 'child', 'syncAfterChild'], approved: 'work' }, 'fail'],
+      // update1 is on the sync branch and was never a head of the PR.
+      ['sync', { pushes: ['work', 'sync'], approved: 'work', givenFor: 'update1' }, 'fail'],
+      ['extraInBoth', { pushes: ['work', 'extraInBoth'], approved: 'work' }, 'fail'],
+      ['extraInSync', { pushes: ['work', 'extraInSync'], approved: 'work' }, 'fail'],
+    ];
+    await Promise.all(cases.map(async ([head, facts, expected]) => {
+      assert.equal(await conclusion(head, facts), expected, `${head}: ${JSON.stringify(facts)}`);
+    }));
+  });
 
   test('AC9 a failed read or fetch, an error below a clean update and every limit give "not computed"', async () => {
     const token = 'secret-token';
