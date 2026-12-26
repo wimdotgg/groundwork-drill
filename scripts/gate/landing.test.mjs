@@ -244,6 +244,12 @@ test('AC2: the filled template, an empty visible section and no heading all pass
   for (const body of bodies) assert.deepEqual(withBody(body).failures, [], body);
 });
 
+test('a template full of comment openings is read at once', () => {
+  const start = performance.now();
+  assert.equal(evaluate({ pr: { body: HEADING }, template: '<!--'.repeat(16_000) }).conclusion, 'pass');
+  assert.ok(performance.now() - start < 1000);
+});
+
 test('a landing reports open tasks and hidden text together', () => {
   const result = evaluate({ descendants: [open(1)], pr: { body: above('<?x?>') } });
   assert.deepEqual(items(result), [url(1), PR_URL]);

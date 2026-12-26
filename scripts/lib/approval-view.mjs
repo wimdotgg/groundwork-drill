@@ -17,11 +17,16 @@ const isShaList = (value) => Array.isArray(value) && Array.from(value).every(isS
 // A deletion has forty zeros as its after, so it passes too.
 const isActivity = (entry) => isSha(entry?.after) && Number.isFinite(Date.parse(entry.timestamp));
 
-/** Every arrival of a commit on the branch. The repository is the one that holds the branch, which for a fork is the fork. */
-export async function readArrivals(client, repository, { branch, headSha }) {
+export async function readActivity(client, repository, branch) {
   const path = apiPath(ACTIVITY_PATH, repository);
   const entries = await client.paginate(path, { query: { ref: `refs/heads/${branch}` } });
   if (!Array.isArray(entries) || !entries.every(isActivity)) throw new Error(`GET ${path}: GitHub returned a malformed item`);
+  return entries;
+}
+
+/** Every arrival of a commit on the branch. The repository is the one that holds the branch, which for a fork is the fork. */
+export async function readArrivals(client, repository, { branch, headSha }) {
+  const entries = await readActivity(client, repository, branch);
   const arrivals = entries.filter((entry) => entry.activity_type !== DELETION_TYPE)
     .map(({ after, timestamp }) => ({ after, time: Date.parse(timestamp) }));
   const newest = Math.max(...arrivals.map((arrival) => arrival.time));

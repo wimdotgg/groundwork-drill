@@ -69,6 +69,10 @@ export function withDefaults(facts, commitTypes) {
   return { ...facts, expectedBase, issue: { ...facts.issue, ancestors } };
 }
 
+const [BOT, PUSHED] = ['dependabot[bot]', 'a'.repeat(40)];
+const [COMMITS, ACTIVITY] = ['pulls/7/commits?per_page=100', 'activity?ref=refs/heads/dependabot/npm_and_yarn/x-1.3.0&per_page=100'].map((route) => `GET /repos/wimdotgg/groundwork/${route}`);
+const pushedBy = (login) => ({ activity_type: 'branch_creation', actor: { login }, after: PUSHED, timestamp: '2026-01-01T00:00:00Z' });
+
 export async function factsFor(testCase, calls, used = config) {
   if (testCase.facts) return withDefaults(testCase.facts, testCase.commitTypes);
   const routes = structuredClone(testCase.routes);
@@ -85,10 +89,13 @@ export async function factsFor(testCase, calls, used = config) {
       routes[`GET /repos/wimdotgg/groundwork/git/ref/heads/epic/${number}`] ??= { status: 404, data: {}, headers: {} };
     }
   }
+  if (routes?.[COMMITS]) routes[ACTIVITY] ??= ok([pushedBy(BOT)]);
   for (const response of Object.values(routes ?? {})) {
     if (!Array.isArray(response.data) || !testCase.commitTypes) continue;
     response.data.forEach((commit, index) => {
-      if (commit.commit) commit.commit.message = fixtureCommitMessage(testCase.commitTypes[index]);
+      if (!commit.commit) return;
+      commit.sha ??= PUSHED;
+      commit.commit = { verification: { verified: true }, ...commit.commit, message: fixtureCommitMessage(testCase.commitTypes[index]) };
     });
   }
   const client = routes ? createFixtureClient(routes, { onCall: (call) => calls?.push(call.path) }) : undefined;
@@ -330,13 +337,48 @@ test('#322 and #333 pass evaluate with minor trailer evidence; 250 commits are r
   const refused = evaluate(group, config); assert.equal(refused.conclusion, 'fail');
   assert.match(refused.errors.join('\n'), /250 commits.*split the PR.*Closes #N/);
 });
+const ORDINARY_BODY = `Closes #8\n\n## Evidence\n| Criterion | Evidence |\n|---|---|\n| AC1 | run 1 |\n| AC2 | run 2 |\n\n## State (checkpoint 1)\n${
+  ['Done', 'In progress', 'Next', 'Proven', 'Unproven', 'Rejected', 'Gotchas', 'Open'].map((field) => `${field}: none`).join('\n')}`;
 test('foreign commits are named, real majors avoid exemption refusal, and valid Chore issues decide', () => {
   const foreign = cases.find((entry) => entry.description === 'dependabot commits: a human commit among them -> exemption refused, fail'), major = cases.find((entry) => entry.description.startsWith('dependabot rename: a major update is judged'));
   assert.match(evaluate(withDefaults(structuredClone(foreign.facts), foreign.commitTypes), config).errors.join('\n'), /commit 2.*`wimdotgg-agent\[bot\]`/); assert.doesNotMatch(evaluate(withDefaults(structuredClone(major.facts), major.commitTypes), config).errors.join('\n'), /exemption refused/);
-  const base = structuredClone(cases.find((entry) => entry.description === 'dependabot issue type: Closes a Chore issue -> pass').facts); Object.assign(base.pr, { title: 'build(deps): bump x from 1.2.3 to 1.3.0', body: 'Closes #8' });
+  const base = structuredClone(cases.find((entry) => entry.description === 'dependabot issue type: Closes a Chore issue -> pass').facts); Object.assign(base.pr, { title: 'build(deps): bump x from 1.2.3 to 1.3.0', body: ORDINARY_BODY });
   for (const scenario of [{ commitAuthors: ['dependabot[bot]', 'human'], commitMessages: [validTrailer(), validTrailer()] }, { renamedBy: ['human'] }, { commitAuthors: Array(250).fill('dependabot[bot]'), commitMessages: Array(250).fill(validTrailer()) }]) {
     const facts = Object.assign(withDefaults(structuredClone(base)), { commitAuthors: ['dependabot[bot]'], commitMessages: [validTrailer()], renamedBy: [] }, scenario);
     const result = evaluate(facts, config); assert.equal(result.conclusion, 'pass'); assert.doesNotMatch(result.details, /Exempt/);
+    facts.pr.body = 'Closes #8';
+    assert.deepEqual(evaluate(facts, config).errors, scenario.renamedBy ? [] : ['## Evidence section is missing', '## State section is missing']);
+  }
+});
+
+test('#570: only a commit that GitHub verified and Dependabot pushed is its own, into main and into epic/334', async () => {
+  const minor = cases.find((entry) => entry.description.startsWith('end-to-end: Dependabot minor update with dependencies applied by Dependabot'));
+  const factsOf = (base, commit, activity) => {
+    const testCase = structuredClone(minor);
+    testCase.routes['GET /repos/wimdotgg/groundwork/pulls/7'].data.base = { ref: base };
+    Object.assign(testCase.routes[COMMITS].data[0], commit);
+    return factsFor(Object.assign(testCase, { routes: { ...testCase.routes, [ACTIVITY]: activity } }));
+  };
+  const byMail = { author: { email: '49699333+dependabot[bot]@users.noreply.github.com' } };
+  for (const base of ['main', 'epic/334']) {
+    assert.equal(evaluate(await factsOf(base, {}, ok([pushedBy(BOT)])), config).conclusion, 'pass');
+    for (const [commit, login] of [[{ author: null, commit: byMail }, BOT], [{ commit: { ...byMail, verification: { verified: false } } }, BOT],
+      [{}, 'wimdotgg-agent[bot]'], [{ sha: 'b'.repeat(40) }, BOT]]) {
+      const { errors } = evaluate(await factsOf(base, commit, ok([pushedBy(login)])), config);
+      assert.match(errors[0], /commit 1 `(?:a{40}|b{40})` by `unknown` is not proven.*move that change to its own PR with an issue.*`@dependabot rebase`/);
+      assert.equal(errors[1], 'No closing reference: the body needs exactly one `Closes #N`');
+    }
+  }
+  for (const activity of [{ status: 403, data: {}, headers: {} }, ok([{ actor: { login: BOT } }])]) await assert.rejects(factsOf('main', {}, activity));
+});
+
+test('#570 AC4: the release App is exempt only for a release branch of this repository into main', () => {
+  const { facts } = cases.find((entry) => entry.description === 'automated exemption: valid automated by the release bot -> pass');
+  assert.equal(evaluate(withDefaults(structuredClone(facts)), config).conclusion, 'pass');
+  for (const change of [{ baseRef: 'epic/3' }, { headRef: 'issue/5' }, { headRepo: 'fork/groundwork' }]) {
+    const moved = withDefaults(structuredClone(facts));
+    Object.assign(moved.pr, change);
+    assert.equal(evaluate(moved, config).conclusion, 'fail', JSON.stringify(change));
   }
 });
 
@@ -563,9 +605,9 @@ test('#537 AC2, AC5: collect reads the baseline from its own checkout, refuses a
   const routes = {
     [`GET ${repo}/pulls/7`]: ok({ head: { sha: 'abc' }, base: { ref: 'main' } }),
     [`GET ${repo}/issues/7`]: ok({ title: 'build(deps): bump x from 1.2.3 to 1.3.0', body: 'Closes #5\nCloses #6', labels: [{ name: 'dependencies' }] }),
-    [`GET ${repo}/issues/7/timeline?per_page=100`]: ok([{ event: 'labeled', label: { name: 'dependencies' }, actor: user }]), [`GET ${repo}/pulls/7/commits?per_page=100`]: ok([{ author: user, commit: { message: validTrailer() } }]),
+    [`GET ${repo}/issues/7/timeline?per_page=100`]: ok([{ event: 'labeled', label: { name: 'dependencies' }, actor: user }]), [COMMITS]: ok([{ sha: PUSHED, author: user, commit: { message: validTrailer(), verification: { verified: true } } }]), [ACTIVITY]: ok([pushedBy(BOT)]),
   };
-  const pull_request = { number: 7, user, head: { ref: 'dependabot/x', sha: 'abc', repo: { full_name: 'wimdotgg/groundwork' } } };
+  const pull_request = { number: 7, user, head: { ref: 'dependabot/npm_and_yarn/x-1.3.0', sha: 'abc', repo: { full_name: 'wimdotgg/groundwork' } } };
   const judge = async (number) => {
     await listing(number);
     const facts = await collect({ eventName: 'pull_request', payload: { pull_request }, env: {}, repo: REPO, client: createFixtureClient(routes), config, root: at });

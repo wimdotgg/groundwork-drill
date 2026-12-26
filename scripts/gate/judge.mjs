@@ -17,7 +17,7 @@ import { evaluateMetadata } from './metadata.mjs';
 import { textHash } from './post.mjs';
 import { readDescendants, readEpicFacts } from './read-epic.mjs';
 import { readOpenPulls, readPullEvidence } from './read-pr.mjs';
-import { evaluateBase, neededApprovals, pullKind, recordedExceptions, requiredEvaluators } from './requirements.mjs';
+import { evaluateBase, isReleaseApp, neededApprovals, pullKind, recordedExceptions, requiredEvaluators } from './requirements.mjs';
 import { evaluateReview } from './review.mjs';
 
 export const UNREAD_WHY = 'Gate never passes on missing evidence.';
@@ -67,9 +67,17 @@ async function gatherFacts(context, { live, openPulls }) {
   const evidence = await readPullEvidence(client, repo, live);
   const collected = await collectLegacy(context, live);
   const commits = live.base.ref === 'main'
-    ? await attempt(() => prMetadata.loadCommitFacts(client, { ...repo, number: live.number })) : {};
+    ? await attempt(() => prMetadata.loadCommitFacts(client, { ...repo, number: live.number, headRef: live.head.ref })) : {};
   const epic = await readEpic(context, { facts: collected.metadata.value, openPulls });
   return { codeowners, template, evidence, collected, commits, epic };
+}
+
+// Gate computed these merges of the base itself, so nobody else's work is in them.
+function withoutUpdates(facts, updates) {
+  if (!facts?.commitShas) return facts;
+  const lists = ['commitShas', 'commitAuthors', 'commitMessages']
+    .map((name) => [name, facts[name].filter((_, index) => !updates.includes(facts.commitShas[index]))]);
+  return { ...facts, ...Object.fromEntries(lists) };
 }
 
 function withGate(context, { prUrl, facts, epic, exceptions }) {
@@ -140,10 +148,14 @@ async function evaluateAll(context, { subject, facts, evaluators }) {
   const search = reviewed || approved ? await attempt(() => evaluators.findCleanUpdates({ remoteUrl: `${context.repoUrl}.git`, headSha,
     baseRef: live.base.ref, token: env.GITHUB_TOKEN })) : {};
   const clean = search.error ? { from: null, stop: { commit: headSha, reason: search.error.message } } : search.value ?? {};
+  // The last entry is the commit that ended the chain, which is no update.
+  const updates = kind === 'dependabot' && clean.from ? [headSha, ...clean.from].slice(0, -1) : [];
+  const { commitAuthors, commitMessages } = withoutUpdates(commits.value, updates) ?? {};
+  const isDependabotWork = kind === 'dependabot' && prMetadata.dependabotCommitsAreTrusted(commitAuthors ?? [], config);
   const exceptions = recordedExceptions({ reviews: evidence.reviews, headSha, number: live.number, owner,
     cleanBaseUpdateFrom: clean.from, baseChangedAt: evidence.baseChangedAt });
   const metadata = safely('metadata', () => evaluators.evaluateMetadata(
-    withGate(context, { prUrl, facts: valueOf(collected.metadata), epic, exceptions }), config));
+    withGate(context, { prUrl, facts: withoutUpdates(valueOf(collected.metadata), updates), epic, exceptions }), config));
   const landing = metadata?.landing;
   const pair = collected.metadata.value?.pair;
   // A list GitHub cut short is no list: base and approvals would miss the files that are not on it.
@@ -152,16 +164,15 @@ async function evaluateAll(context, { subject, facts, evaluators }) {
   const shared = { prUrl, headSha, baseChangedAt: evidence.baseChangedAt };
   const reviews = { ...shared, reviews: evidence.reviews, agent, cleanBaseUpdateFrom: clean.from };
   const counts = { changedFiles: evidence.changedFiles, pr: { number: live.number, headSha } };
-  const sizeFacts = () => ({ ...valueOf(collected.size), ...counts, files: evidence.files });
+  const sizeFacts = () => ({ ...withoutUpdates(valueOf(collected.size), updates), ...counts, files: evidence.files });
   const integrityFacts = () => {
     const legacy = valueOf(collected.integrity);
     return { ...legacy, ...counts, files: integrityFiles(legacy, evidence) };
   };
-  const commitAuthors = commits.value?.commitAuthors;
-  const updateType = kind === 'dependabot'
-    ? prMetadata.dependabotUpdateType(live.title, live.body ?? '', commits.value?.commitMessages) : undefined;
+  // The trailers of a commit that is not proven to be Dependabot's say nothing.
+  const updateType = isDependabotWork ? prMetadata.dependabotUpdateType(live.title, live.body ?? '', commitMessages) : undefined;
   const results = [
-    safely('base', () => evaluators.evaluateBase({ kind, pair, prUrl, files,
+    safely('base', () => evaluators.evaluateBase({ kind, isReleaseApp: isReleaseApp(live.user?.login, config), pair, prUrl, files,
       pr: { number: live.number, headRef: live.head.ref, baseRef: live.base.ref } })),
     metadata,
     safely('approvals', () => evaluators.evaluateApprovals({ ...reviews, owner, pr: { author: live.user?.login },
@@ -171,7 +182,7 @@ async function evaluateAll(context, { subject, facts, evaluators }) {
     safely('size', () => evaluators.evaluateSize(sizeFacts(), config, { exception: exceptions?.size, prUrl })),
     safely('integrity', () => evaluators.evaluateIntegrity(integrityFacts(), config,
       { exception: exceptions?.integrity, prUrl })),
-    safely('review', () => evaluators.evaluateReview({ ...reviews, prKind: kind, footer: evidence.footer, session: evidence.session,
+    safely('review', () => evaluators.evaluateReview({ ...reviews, prKind: kind === 'dependabot' && !isDependabotWork ? 'main' : kind, footer: evidence.footer, session: evidence.session,
       cleanUpdateStop: clean.stop })),
     safely('landing', () => evaluators.evaluateLanding({ ...below, landing, prUrl, epicBody: epic?.epicBody,
       pr: { body: live.body ?? '' }, template: facts.template })),

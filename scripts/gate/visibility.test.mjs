@@ -30,7 +30,7 @@ test('any other line that hides no construct is partial, and so is the rest of i
   const lines = [
     '<b>x</b>', 'x </b>', 'x <br>', 'Fixed in <sha>', '<secret text> x', '<img alt="x">', '- <x-y/>', '- 1 < 2', '\\<b> x', 'C:\\x', '- [ ] [x](https://a.b "c")', '[x](<y>)',
     '[<b title="x">](y)', '[x](a_(b))', '![x](y)', '![x][y]', '[x][y]', 'x [y]: z', 'x[^1]', '> x', '- > [!NOTE]', '| x |', 'x | y', '&zwnj;x', '&#35;5', '$x % y$', '$\\phantom{x}$',
-    'x\u200by', 'x\u{e0041}', 'x\u00ad', 'x\ue000', '\u3164', '<mailto:a.b>',
+    'x\u200by', 'x\u{e0041}', 'x\u00ad', 'x\ue000', '\u3164', '<mailto:a.b>', '--!>', '- --!> x',
   ];
   for (const line of lines) assert.equal(marks(`${line}\ny`), 'PP', line);
   assertMarks([['1 < 2\ny\n- z\nz', 'PPSS'], ['1 < 2\n\ny', 'PSS'], ['<!-- x -->\ny', 'HS']]);

@@ -3,13 +3,16 @@ import { pathToFileURL } from 'node:url';
 import { runValidator } from '../lib/ci.mjs';
 import { apiPath } from '../lib/github.mjs';
 import { normalizeLabel, resolveActor, sameLogin, validLabels } from '../lib/trust.mjs';
-import { collect as collectMetadata, evaluate as evaluateMetadata } from './pr-metadata.mjs';
+import {
+  collect as collectMetadata, dependabotCommitsAreTrusted, evaluate as evaluateMetadata, isReleasePull, loadCommitFacts,
+} from './pr-metadata.mjs';
 
 /** @typedef {import('../lib/ci.mjs').ValidatorContext} ValidatorContext */
 /** @typedef {import('../lib/ci.mjs').ValidatorResult} ValidatorResult */
 /** @typedef {{ filename: string, previousFilename: string|null, status: string, additions: number, deletions: number, patch: string|null }} PrFile */
 /** @typedef {{ kind: 'landing'|'sync', epic: number, contractErrors: string[], sync: { conflicted: string[], changed: Array<{ path: string, lines: number }> }|null }|null} PrSizePair */
-/** @typedef {{ eventName: string, author: string|null, validLabels: string[], files: PrFile[], pair?: PrSizePair }} PrSizeFacts */
+/** @typedef {{ eventName: string, author: string|null, validLabels: string[], files: PrFile[], pair?: PrSizePair,
+ *   commitAuthors?: string[], headRef?: string, headRepo?: string, baseRef?: string, repo?: string }} PrSizeFacts   the last line only for a PR that carries a bot's label */
 
 export const name = 'pr-size';
 
@@ -19,8 +22,8 @@ const SIZE_EXCEPTION_LABEL = 'size-exception';
 const DEPENDENCIES_LABEL = 'dependencies';
 const AUTOMATED_LABEL = 'automated';
 const DEPENDABOT_ACTOR = 'dependabot[bot]';
-const RELEASE_ACTOR = 'app:release';
 const FILES_PATH = '/repos/{owner}/{repo}/pulls/{number}/files';
+const PULL_PATH = '/repos/{owner}/{repo}/pulls/{number}';
 const ISSUE_PATH = '/repos/{owner}/{repo}/issues/{number}';
 const TIMELINE_PATH = '/repos/{owner}/{repo}/issues/{number}/timeline';
 const PAIR_PATTERN = /^(epic|sync)\/([1-9]\d*)$/;
@@ -61,6 +64,17 @@ async function collectPair(ctx, pullRequest, params) {
   return { ...facts, files: rawFiles.map(mapFile) };
 }
 
+/** What proves a bot PR, read only when the PR has the label of one. */
+async function loadBotFacts({ client, repo, config }, { user, head }, { params, validLabels }) {
+  if (hasLabel({ validLabels }, DEPENDENCIES_LABEL) && sameLogin(user?.login, resolveActor(DEPENDABOT_ACTOR, config))) {
+    return loadCommitFacts(client, { ...params, headRef: head?.ref });
+  }
+  if (!hasLabel({ validLabels }, AUTOMATED_LABEL)) return {};
+  // Live read: a PR moved to another base since the event is no release PR any more.
+  const { data } = await client.request('GET', apiPath(PULL_PATH, params));
+  return { headRef: head?.ref, headRepo: head?.repo?.full_name, baseRef: data.base?.ref, repo: `${repo.owner}/${repo.repo}` };
+}
+
 /**
  * @param {ValidatorContext} ctx
  * @returns {Promise<PrSizeFacts>}
@@ -81,11 +95,13 @@ export async function collect(ctx) {
   // Live read: the event payload's labels are stale on a re-run after a label was removed.
   const issue = await ctx.client.request('GET', apiPath(ISSUE_PATH, params));
   const labels = (issue.data.labels ?? []).map((label) => label.name);
+  const valid = validLabels({ labels, timeline }, ctx.config);
   return {
     eventName: ctx.eventName,
     author: pullRequest.user?.login ?? null,
-    validLabels: validLabels({ labels, timeline }, ctx.config),
+    validLabels: valid,
     files: rawFiles.map(mapFile),
+    ...await loadBotFacts(ctx, pullRequest, { params, validLabels: valid }),
   };
 }
 
@@ -94,8 +110,9 @@ function hasLabel(facts, label) {
 }
 
 function isExempt(facts, config) {
-  const dependabot = hasLabel(facts, DEPENDENCIES_LABEL) && sameLogin(facts.author, resolveActor(DEPENDABOT_ACTOR, config));
-  const releaseBot = hasLabel(facts, AUTOMATED_LABEL) && sameLogin(facts.author, resolveActor(RELEASE_ACTOR, config));
+  const dependabot = hasLabel(facts, DEPENDENCIES_LABEL) && sameLogin(facts.author, resolveActor(DEPENDABOT_ACTOR, config))
+    && dependabotCommitsAreTrusted(facts.commitAuthors ?? [], config);
+  const releaseBot = hasLabel(facts, AUTOMATED_LABEL) && isReleasePull(facts, config);
   return dependabot || releaseBot;
 }
 

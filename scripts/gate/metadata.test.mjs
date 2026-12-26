@@ -53,7 +53,8 @@ test('AC1, AC6: all fixtures and BASES pairs match legacy and every error has a 
   for (const raw of entries) {
     const entry = raw.base ? merge(structuredClone(BASES[raw.base]), { ...raw.overrides, description: raw.description }) : raw;
     const facts = await factsFor(structuredClone(entry));
-    const legacy = evaluate(facts, config);
+    // Gate never honours no-issue; the test of #570 compares the two answers.
+    const legacy = evaluateWithPolicy(facts, config, { ...LEGACY_POLICY, honoursNoIssue: false });
     const gate = evaluateMetadata(withGate(facts), { ...config, legacyEpics: epicNumbers(facts) });
     assert.equal(gate.name, 'metadata', entry.description);
     assert.equal(gate.conclusion, legacy.conclusion, entry.description);
@@ -109,6 +110,15 @@ test('AC5: both evaluators judge every trailer case alike', () => {
   }
 });
 
+test('#570 AC8: no-issue exempts a PR in the old check only, and NEXT gives the command that creates the issue', async () => {
+  const facts = await factsFor(structuredClone(cases.find((entry) => entry.description === 'no-issue exemption: labeled after the head arrived -> pass')));
+  assert.match(evaluate(facts, config).details, /^Exempt: no-issue/);
+  const { failures } = evaluateMetadata(withGate(facts), config);
+  assert.ok(!failures.some((failure) => failure.kind === 'no-issue'));
+  assert.match(failures.find((failure) => failure.kind === 'closing-ref').next,
+    /`node scripts\/gw\.mjs start --type TYPE --size SIZE --title TITLE --body-file PATH`.*`Closes #N`/);
+});
+
 test('AC4: NEXT gives the acceptance repair for an Epic child and a parentless task', async () => {
   const child = await factsFor(structuredClone(BASES.child));
   child.issue.ancestors[0].validLabels = [];
@@ -140,6 +150,7 @@ const ERROR_CASES = [
   ['no-issue predates the head commit; the owner must re-apply it after the latest push', 'no-issue', 'owner to re-apply'],
   ['Dependabot exemption refused: no commits were read', 'dependabot-exemption', 'open Chore issue'],
   ['Dependabot update refused: major', 'dependabot-exemption', 'open Chore issue'],
+  ['Dependabot exemption refused: every commit on the PR must be authored by dependabot[bot]', 'dependabot-commit', 'owner comments `@dependabot rebase`'],
   ['No closing reference: the body needs exactly one `Closes #N`', 'closing-ref', 'exactly one `Closes #N`'],
   ['2 closing references found: exactly one is allowed', 'closing-ref', 'exactly one `Closes #N`'],
   ['Closing reference #5 points to `a/b`, not this repository', 'closing-ref', 'exactly one `Closes #N`'],
@@ -377,8 +388,7 @@ test('#537 AC5: a baselined issue or Epic approves nothing, exempt or not, and o
     assert.equal(refused.filter((entry) => entry === 'epic-baselined').length, 1, kind);
     assert.deepEqual(refused.filter((entry) => entry.startsWith('epic-') && entry !== 'epic-baselined'), [], kind);
   }
-  const forms = ['dependabot exemption: minor update -> pass without an issue', 'automated exemption: valid automated by the release bot -> pass',
-    'no-issue exemption: bypasses issue, branch, title and State rules -> pass'];
+  const forms = ['dependabot exemption: minor update -> pass without an issue', 'automated exemption: valid automated by the release bot -> pass'];
   for (const description of forms) {
     const exempt = await factsFor(structuredClone(cases.find((entry) => entry.description === description)));
     const { issue } = childFacts();

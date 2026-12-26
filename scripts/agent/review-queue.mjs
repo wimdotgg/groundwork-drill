@@ -120,7 +120,7 @@ async function changesProtectedFolder(client, params) {
 /** Expects a PR whose second-agent review counts. */
 async function readyDependabotPull(client, repoRef, { pull, config }) {
   if (pull.auto_merge) return null;
-  const { commitAuthors, commitMessages } = await loadCommitFacts(client, { ...repoRef, number: pull.number });
+  const { commitAuthors, commitMessages } = await loadCommitFacts(client, { ...repoRef, number: pull.number, headRef: pull.head.ref });
   if (!dependabotCommitsAreTrusted(commitAuthors, config)) return null;
   if (!isMinorOrPatchBump(pull.title, pull.body, commitMessages)) return null;
   if (!await checksAreGreen(client, repoRef, pull.head.sha)) return null;

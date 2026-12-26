@@ -19,9 +19,17 @@ const REPO = { owner: 'wimdotgg', repo: 'groundwork' };
 // The repo config ships no generatedGlobs; cases run against it plus one glob so that rule is exercised.
 const config = { ...baseConfig, generatedGlobs: ['src/generated/**'] };
 
+const BOT = 'dependabot[bot]';
+// The fixture file predates the proof of a bot PR: whose commits it holds, and where a release PR comes from and goes to.
+const PROVEN = { commitAuthors: [BOT], headRef: 'release-please--branches--main', headRepo: 'wimdotgg/groundwork', baseRef: 'main', repo: 'wimdotgg/groundwork' };
+const botRoutes = (login = BOT, verified = true) => ({
+  'GET /repos/wimdotgg/groundwork/pulls/7/commits?per_page=100': ok([{ sha: 'a'.repeat(40), author: { login: BOT }, commit: { verification: { verified } } }]),
+  'GET /repos/wimdotgg/groundwork/activity?per_page=100&ref=refs/heads/undefined': ok([{ actor: { login }, after: 'a'.repeat(40), timestamp: '2026-01-01T00:00:00Z' }]),
+});
+
 async function factsFor(testCase) {
-  if (testCase.facts) return testCase.facts;
-  const client = testCase.routes ? createFixtureClient(testCase.routes) : undefined;
+  if (testCase.facts) return { ...PROVEN, ...testCase.facts };
+  const client = testCase.routes ? createFixtureClient({ ...botRoutes(), ...testCase.routes }) : undefined;
   const { eventName, payload, env } = testCase;
   return collect({ eventName, payload, env, repo: REPO, client, config, root });
 }
@@ -82,6 +90,23 @@ async function runPair(kind, options = {}) {
   const facts = await collect({ ...input, eventName: 'pull_request', repo: REPO, client, config, root });
   return { facts, calls };
 }
+
+test('#570: a bot PR is exempt only with proven commits, a release PR only as one', async () => {
+  const entry = cases.find(({ description }) => description.startsWith('end-to-end: dependabot author with dependencies labeled by dependabot'));
+  for (const [login, verified] of [['wimdotgg-agent[bot]', true], [BOT, false]]) {
+    const facts = await factsFor({ ...entry, routes: { ...entry.routes, ...botRoutes(login, verified) } });
+    assert.match(evaluate(facts, config).errors.join('\n'), /900 changed lines exceed the limit/);
+  }
+  const release = structuredClone(entry), user = { login: 'wimdotgg-release[bot]' };
+  release.payload.pull_request = { ...release.payload.pull_request, user, base: { ref: 'main' }, head: { ref: PROVEN.headRef, repo: { full_name: PROVEN.repo } } };
+  release.routes['GET /repos/wimdotgg/groundwork/issues/7'] = ok({ labels: [{ name: 'automated' }] });
+  release.routes['GET /repos/wimdotgg/groundwork/issues/7/timeline?per_page=100'] = ok([{ event: 'labeled', label: { name: 'automated' }, actor: user, created_at: '2026-01-01T00:00:00Z' }]);
+  // The payload still says main; the PR was moved to another base since.
+  for (const [ref, conclusion] of [['main', 'pass'], ['epic/3', 'fail']]) {
+    release.routes['GET /repos/wimdotgg/groundwork/pulls/7'] = ok({ base: { ref } });
+    assert.equal(evaluate(await factsFor(release), config).conclusion, conclusion, ref);
+  }
+});
 
 test('aggregate epic landing over the cap passes with exact totals', async () => {
   const { facts } = await runPair('landing');

@@ -22,7 +22,7 @@ const agentPull = (number, session, overrides = {}) => ({
   base: { ref: 'main', repo: { default_branch: 'main', clone_url: 'https://github.com/acme/app.git' } }, ...overrides,
 });
 const dependabotPull = (number, title, overrides = {}) => ({
-  number, title, draft: false, user: { login: 'dependabot[bot]' }, body: '', head: { sha: shaOf(number) }, html_url: urlOf(number), auto_merge: null,
+  number, title, draft: false, user: { login: 'dependabot[bot]' }, body: '', head: { sha: shaOf(number), ref: `dependabot/${number}` }, html_url: urlOf(number), auto_merge: null,
   base: { ref: 'main', repo: { default_branch: 'main', clone_url: 'https://github.com/acme/app.git' } }, ...overrides,
 });
 const review = (body, overrides = {}) => ({ state: 'COMMENTED', user: { login: 'agent-bot[bot]' }, commit_id: shaOf(7), submitted_at: TEN, body, ...overrides });
@@ -36,8 +36,9 @@ const filesRoute = (number, files = [{ filename: 'package.json' }]) => ({ [`GET 
 const checksRoute = (number, runs) => ({ [`GET ${REPO}/commits/${shaOf(number)}/check-runs?per_page=100`]: found({ check_runs: runs }) });
 const passing = { id: 1, name: 'Check', status: 'completed', conclusion: 'success' };
 const commitMessage = (type = 'patch') => ['---', 'updated-dependencies:', '- dependency-name: x', `  update-type: version-update:semver-${type}`, '...'].join('\n');
-const commitsRoute = (number, messages = [commitMessage()], login = 'dependabot[bot]') => ({
-  [`GET ${REPO}/pulls/${number}/commits?per_page=100`]: found(messages.map((message) => ({ author: { login }, commit: { message } }))),
+const commitsRoute = (number, messages = [commitMessage()], login = 'dependabot[bot]', { verified = true, pusher = login } = {}) => ({
+  [`GET ${REPO}/pulls/${number}/commits?per_page=100`]: found(messages.map((message) => ({ sha: shaOf(number), author: { login }, commit: { message, verification: { verified } } }))),
+  [`GET ${REPO}/activity?ref=refs/heads/dependabot/${number}&per_page=100`]: found([{ actor: { login: pusher }, after: shaOf(number), timestamp: TEN }]),
 });
 
 const run = (pulls, routes = {}, calls = [], findCleanUpdates = async () => NO_UPDATES) => reviewQueue(
@@ -157,6 +158,14 @@ test('AC3: a rerun that passes replaces an older failure', async () => {
   assert.deepEqual(dependabot.map((entry) => entry.number), [9]);
 });
 
+test('#570 AC7: a commit that names Dependabot without its signature or push gives no enqueue line', async () => {
+  for (const [proof, listed] of [[{}, [9]], [{ verified: false }, []], [{ pusher: 'agent-bot[bot]' }, []]]) {
+    const commits = commitsRoute(9, [commitMessage()], 'dependabot[bot]', proof);
+    const { dependabot } = await run([dependabotPull(9, 'bump x from 1.0.0 to 1.0.1')], { ...countedRoute(9), ...filesRoute(9), ...commits, ...checksRoute(9, [passing]) });
+    assert.deepEqual(dependabot.map((entry) => entry.number), listed, JSON.stringify(proof));
+  }
+});
+
 test('AC3: a Dependabot PR already queued for auto-merge is not listed', async () => {
   const pull = dependabotPull(9, 'build(deps): bump x from 1.0.0 to 1.0.1', { auto_merge: { merge_method: 'squash' } });
   assert.deepEqual(await run([pull], countedRoute(9)), { review: [], dependabot: [] });
@@ -182,8 +191,9 @@ test('AC4: shared trailer evidence controls the queue and armed PRs cause no com
   assert.deepEqual(result.dependabot.map((entry) => entry.number), [1]);
   const judged = (number) => [`${REPO}/pulls/${number}/reviews?per_page=100`, `${REPO}/issues/${number}/timeline?per_page=100`, `${REPO}/issues/${number}/events?per_page=100`];
   const commits = (number) => `${REPO}/pulls/${number}/commits?per_page=100`;
-  assert.deepEqual(calls.slice(1), [...judged(1), commits(1), `${REPO}/commits/${shaOf(1)}/check-runs?per_page=100`, `${REPO}/pulls/1/files?per_page=100`,
-    ...judged(2), commits(2), ...judged(3), commits(3), ...judged(4), commits(4), ...judged(5)]);
+  const activity = (number) => `${REPO}/activity?per_page=100&ref=refs%2Fheads%2Fdependabot%2F${number}`;
+  assert.deepEqual(calls.slice(1), [...judged(1), commits(1), activity(1), `${REPO}/commits/${shaOf(1)}/check-runs?per_page=100`, `${REPO}/pulls/1/files?per_page=100`,
+    ...judged(2), commits(2), activity(2), ...judged(3), commits(3), activity(3), ...judged(4), commits(4), ...judged(5)]);
 });
 
 test('formatOutput: text lines, JSON and the empty case', () => {

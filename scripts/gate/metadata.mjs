@@ -74,10 +74,15 @@ export const ERROR_ROWS = [
   [/^`no-issue` must be re-applied|^no-issue predates/, 'no-issue',
     'The no-issue exemption must be valid for this repository and current head.',
     (facts) => (sameLogin(facts.pr?.headRepo, facts.repo) ? 'Ask the owner to re-apply no-issue to this PR after its latest push or reopen.' : FORK_NEXT)],
+  [/^Dependabot (?:exemption|update) refused: every commit /, 'dependabot-commit',
+    'The PR of a bot is exempt only for what that bot wrote and pushed itself.',
+    () => 'Move that change to its own PR with an issue; then the owner comments `@dependabot rebase` on this PR so that Dependabot rebuilds its branch, or `@dependabot recreate` when it will not rebase an edited one.'],
   [/^Dependabot (?:exemption|update) refused:/, 'dependabot-exemption',
     'Only dependabot[bot] minor or patch updates with valid trailers receive the exemption.',
     () => 'Edit the PR body to add one `Closes #N` for an open Chore issue.'],
-  [/^No closing reference:|^\d+ closing references found:|^Closing reference #\d+ points to|^Issue #\d+ was not found/, 'closing-ref',
+  [/^No closing reference:/, 'closing-ref', 'Every change needs an issue; no label replaces it.',
+    () => 'Take an open issue, or create one with `node scripts/gw.mjs start --type TYPE --size SIZE --title TITLE --body-file PATH`, then edit the PR body to contain exactly one `Closes #N`.'],
+  [/^\d+ closing references found:|^Closing reference #\d+ points to|^Issue #\d+ was not found/, 'closing-ref',
     'An ordinary PR must close exactly one open issue in this repository.',
     () => 'Edit the PR body to contain exactly one `Closes #N` for an open issue in this repository.'],
   [/^Issue #\d+ is in the adoption baseline$/, 'issue-baselined', 'A baselined issue stays untouched until it is picked up.', () => thenRerun(PICK_UP_STEP)],
@@ -242,6 +247,7 @@ function isLegacyTaskLanding(facts, epic, config) {
 }
 
 const GATE_POLICY = {
+  honoursNoIssue: false,
   issueAcceptanceErrors(issue, facts, config) {
     if (isHotfixLane(issue, config) || isStandaloneTask(issue)) return [];
     const epic = nearestEpic(issue);

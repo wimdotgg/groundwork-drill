@@ -237,7 +237,7 @@ test('a slow Git call is still judged and an endless one warns before the hook t
   const slowGit = `(directory, args) => runGit(directory, args.includes('--show-toplevel')
     ? ['-c', 'alias.wait=!sleep 3 && git ' + args.join(' '), 'wait'] : args)`;
   // Runs outside the fixture: the sleep outlives the killed Git and would block removing the folder on Windows.
-  const endlessGit = `() => runGit(${JSON.stringify(tmpdir())}, ['-c', 'alias.wait=!sleep 30', 'wait'])`;
+  const endlessGit = `async () => runGit((await import('node:os')).tmpdir(), ['-c', 'alias.wait=!sleep 30', 'wait'])`;
   const start = performance.now();
   const endless = invokeWithGit(repo, endlessGit).then((result) => ({ result, elapsed: performance.now() - start }));
   const [slow, { result, elapsed }] = await Promise.all([invokeWithGit(repo, slowGit), endless]);

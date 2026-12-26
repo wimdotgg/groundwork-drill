@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { adoptionStateOf, readAdoption } from '../lib/adoption.mjs';
+import { readActivity } from '../lib/approval-view.mjs';
 import { runValidator } from '../lib/ci.mjs';
 import { CONFIG_DIR } from '../lib/config.mjs';
 import { GitHubError, apiPath } from '../lib/github.mjs';
@@ -31,7 +32,7 @@ import {
  *   pair: the Epic pair with its issue, planExists and sync measurement, null for other heads; expectedBase: nearest Epic's base, null without one;
  *   headArrivedAt: the newest arrival on the PR branch (repository activity timestamp; its SHA must be the head), or a later head_ref_force_pushed,
  *   reopened, base_ref_changed or automatic_base_change_succeeded event (timeline and issue events), read only when no-issue is present on a PR from this repository;
- *   commitAuthors and commitMessages: one login and full raw message per PR commit in the same order, read only for Dependabot PRs;
+ *   commitAuthors, commitMessages and commitShas: one entry per PR commit in the same order, read only for Dependabot PRs; the login is empty when unknown or not proven;
  *   renamedBy: actor of every `renamed` timeline event; action: the payload action, absent in older facts */
 
 export const name = 'pr-metadata';
@@ -49,6 +50,7 @@ const NEEDS_FORMAT_LABEL = 'needs-format';
 const ACCEPTED_LABEL = 'accepted';
 const DEPENDABOT_ACTOR = 'dependabot[bot]';
 const RELEASE_ACTOR = 'app:release';
+const RELEASE_BRANCH_PREFIX = 'release-please--';
 const NOT_FOUND = 404;
 const SPIKE_TYPE = 'Spike';
 const CRITERION_PREFIX = 'AC';
@@ -75,7 +77,6 @@ const BASE_CHANGED_EVENT = 'base_ref_changed';
 const AUTOMATIC_BASE_CHANGE_EVENT = 'automatic_base_change_succeeded';
 const VOIDING_EVENTS = [FORCE_PUSH_EVENT, REOPENED_EVENT, BASE_CHANGED_EVENT, AUTOMATIC_BASE_CHANGE_EVENT];
 const RENAMED_EVENT = 'renamed';
-const NOREPLY_EMAIL = /^(?:\d+\+)?(.+)@users\.noreply\.github\.com$/i;
 const BRANCH_PATTERN = /^issue\/\d+$/;
 const PAIR_PATTERN = /^(plan|sync|epic)\/([1-9]\d*)$/;
 const PLAN_PATH = (epic) => `docs/plans/${epic}.md`;
@@ -132,6 +133,12 @@ function isDependabotAuthor(login, config) {
   return sameLogin(login, resolveActor(DEPENDABOT_ACTOR, config));
 }
 
+/** The release App is exempt only for what release-please opens: a PR into main from its own branch in this repository. */
+export function isReleasePull({ author, headRef, headRepo, baseRef, repo }, config) {
+  return sameLogin(author, resolveActor(RELEASE_ACTOR, config)) && sameLogin(headRepo, repo)
+    && baseRef === 'main' && String(headRef).startsWith(RELEASE_BRANCH_PREFIX);
+}
+
 function isSameRepository(ref, repoName) {
   return ref.owner === null || sameLogin(`${ref.owner}/${ref.repo}`, repoName);
 }
@@ -179,15 +186,19 @@ async function loadHeadArrival(ctx, { number, headRef, headSha }, timeline) {
   return new Date(Math.max(newestTime, ...voidingTimes)).toISOString();
 }
 
-function commitAuthorLogin(commit) {
-  if (commit.author?.login) return commit.author.login;
-  return NOREPLY_EMAIL.exec(commit.commit?.author?.email ?? '')?.[1] ?? '';
-}
+const claimsDependabot = (commit) => sameLogin(commit.author?.login, DEPENDABOT_ACTOR);
 
-export async function loadCommitFacts(client, params) {
+/**
+ * GitHub takes the author login from the e-mail in the commit, which anyone can write, and signs a squash in the name of
+ * whoever opened the PR. So a commit is Dependabot's only when it is verified and Dependabot itself pushed it to headRef.
+ */
+export async function loadCommitFacts(client, { headRef, ...params }) {
   const commits = await client.paginate(apiPath(COMMITS_PATH, params));
-  return { commitAuthors: commits.map(commitAuthorLogin),
-    commitMessages: commits.map((commit) => commit.commit?.message ?? '') };
+  const activity = commits.some(claimsDependabot) ? await readActivity(client, params, headRef) : [];
+  const pushed = new Set(activity.filter((entry) => sameLogin(entry.actor?.login, DEPENDABOT_ACTOR)).map((entry) => entry.after));
+  const isUnproven = (commit) => claimsDependabot(commit) && !(commit.commit?.verification?.verified === true && pushed.has(commit.sha));
+  return { commitAuthors: commits.map((commit) => (isUnproven(commit) ? '' : commit.author?.login ?? '')),
+    commitMessages: commits.map((commit) => commit.commit?.message ?? ''), commitShas: commits.map((commit) => commit.sha) };
 }
 
 export function dependabotCommitsAreTrusted(commitAuthors, config) {
@@ -293,7 +304,7 @@ export async function collect(ctx) {
   const expectedBase = epicNumber === null ? null : (await resolveBase(ctx.client, ctx.repo, epicNumber)).name;
   const hasNoIssue = hasLabel(labels, NO_ISSUE_LABEL);
   const commitFacts = isDependabotAuthor(author, ctx.config)
-    ? await loadCommitFacts(ctx.client, params) : { commitAuthors: [], commitMessages: [] };
+    ? await loadCommitFacts(ctx.client, { ...params, headRef: pr.headRef }) : { commitAuthors: [], commitMessages: [] };
   return {
     eventName: ctx.eventName,
     action: ctx.payload.action ?? null,
@@ -521,9 +532,11 @@ function dependabotRefusal(facts, config, classification) {
   const next = 'edit the PR body to add `Closes #N` for a Chore issue';
   if (facts.commitAuthors.length === 0) return `Dependabot exemption refused: no commits were read; every commit on the PR must be authored by dependabot[bot]; rerun the check, or add \`Closes #N\` for a Chore issue`;
   if (facts.commitAuthors.length >= MAX_LISTED_COMMITS) return `Dependabot exemption refused: ${facts.commitAuthors.length} commits may truncate authorship evidence; split the PR or ${next}`;
-  if (classification.majorEntry) return `Dependabot update refused: ${classification.reason}; ${next}`;
   const dependabot = resolveActor(DEPENDABOT_ACTOR, config), foreign = facts.commitAuthors.findIndex((login) => !sameLogin(login, dependabot));
-  if (foreign !== -1) return `Dependabot exemption refused: every commit on the PR must be authored by dependabot[bot]; commit ${foreign + 1} was authored by ${inlineCode(facts.commitAuthors[foreign] || 'unknown')}; ${next}`;
+  if (foreign !== -1) {
+    const commit = `commit ${foreign + 1}${facts.commitShas ? ` ${inlineCode(facts.commitShas[foreign])}` : ''} by ${inlineCode(facts.commitAuthors[foreign] || 'unknown')}`;
+    return `Dependabot ${classification.majorEntry ? 'update' : 'exemption'} refused: every commit on the PR must be authored by dependabot[bot]; ${commit} is not proven to be: GitHub must have verified its signature and Dependabot must have pushed it; move that change to its own PR with an issue, then the owner comments \`@dependabot rebase\``;
+  }
   if (classification.updateType === 'major') return `Dependabot update refused: ${classification.reason}; ${next}`;
   if (facts.renamedBy.some((login) => !sameLogin(login, dependabot))) return `Dependabot exemption refused: the PR title was renamed by someone other than dependabot[bot]; ${next}`;
   return null;
@@ -532,9 +545,7 @@ function dependabotRefusal(facts, config, classification) {
 function exemptionReason(facts, config, dependabot) {
   const { author, validLabels: valid } = facts.pr;
   if (isDependabotAuthor(author, config) && hasLabel(valid, DEPENDENCIES_LABEL) && dependabot.updateType !== 'major' && dependabot.refusal === null) return `${dependabot.updateType} dependency update by Dependabot, proven by commit trailers`;
-  if (hasLabel(valid, AUTOMATED_LABEL) && sameLogin(author, resolveActor(RELEASE_ACTOR, config))) {
-    return 'release automation PR';
-  }
+  if (hasLabel(valid, AUTOMATED_LABEL) && isReleasePull({ ...facts.pr, repo: facts.repo }, config)) return 'release automation PR';
   if (hasLabel(valid, NO_ISSUE_LABEL) && !isVoidedNoIssue(facts) && isFreshNoIssue(facts)) return 'no-issue applied after the head commit arrived';
   return null;
 }
@@ -574,6 +585,7 @@ export function noAcceptedAncestorError(issue) {
 }
 
 export const LEGACY_POLICY = {
+  honoursNoIssue: true,
   issueAcceptanceErrors(issue, _facts, config) {
     return isAccepted(issue, config) ? [] : [noAcceptedAncestorError(issue)];
   },
@@ -892,16 +904,20 @@ function pairDetails(facts) {
  * @param {import('../lib/config.mjs').Config} config
  * @returns {ValidatorResult}
  */
-export function evaluateWithPolicy(facts, config, policy) {
+export function evaluateWithPolicy(input, config, policy) {
   if (!policy) throw new TypeError('evaluateWithPolicy requires a policy');
-  if (facts.eventName === MERGE_GROUP_EVENT) return result('skip');
-  if (!facts.pr) return result('fail', { errors: ['The event carries no pull request'] });
+  if (input.eventName === MERGE_GROUP_EVENT) return result('skip');
+  if (!input.pr) return result('fail', { errors: ['The event carries no pull request'] });
+  const validLabels = input.pr.validLabels.filter((label) => policy.honoursNoIssue || normalizeLabel(label) !== NO_ISSUE_LABEL);
+  const facts = { ...input, pr: { ...input.pr, validLabels } };
   const classification = isDependabotAuthor(facts.pr.author, config)
     ? classifyDependabotUpdate(facts.pr.title, facts.pr.body, facts.commitMessages) : { updateType: 'major' };
   const dependabot = { ...classification, refusal: dependabotRefusal(facts, config, classification) };
   const exemption = exemptionReason(facts, config, dependabot);
   if (exemption !== null) return result('pass', { details: `Exempt: ${exemption}.` });
   const isDependabot = isDependabotAuthor(facts.pr.author, config);
+  // With any other commit it is an ordinary PR; only its branch stays Dependabot's.
+  const isDependabotWork = isDependabot && dependabotCommitsAreTrusted(facts.commitAuthors, config);
   if (facts.pair) {
     const titleProblems = facts.pair.kind === 'landing' ? landingTitleProblems(facts.pair, facts.pr.title) : { errors: [], warnings: [] };
     const errors = [...staleNoIssueError(facts), ...pairErrors(facts, config, policy), ...titleProblems.errors];
@@ -918,10 +934,10 @@ export function evaluateWithPolicy(facts, config, policy) {
   if (!isDependabot) errors.push(...branchErrors(facts));
   errors.push(...headRepoErrors(facts));
   errors.push(...titleErrors(facts.pr.title, facts.issue));
-  if (!isDependabot) errors.push(...evidenceErrors(facts, evidence));
+  if (!isDependabotWork) errors.push(...evidenceErrors(facts, evidence));
   errors.push(...spikeErrors(facts));
   const warnings = [];
-  if (!isDependabot) (facts.pr.draft ? warnings : errors).push(...stateProblems(facts, evidence));
+  if (!isDependabotWork) (facts.pr.draft ? warnings : errors).push(...stateProblems(facts, evidence));
   const conclusion = errors.length === 0 ? 'pass' : 'fail';
   let details = facts.issue ? `Closes issue #${facts.issue.number} (${facts.issue.type ?? 'no type'}).` : '';
   const method = mergeMethod({ headRef: facts.pr.headRef, baseRef: facts.pr.baseRef });

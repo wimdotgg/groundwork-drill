@@ -1,4 +1,5 @@
 // Says which rules a PR must pass, which items need the owner and which recorded exceptions count. Pure.
+import { isReleasePull } from '../ci/pr-metadata.mjs';
 import { isTrustedAuthor, resolveActor, sameLogin } from '../lib/trust.mjs';
 import { approvalProblem } from './approvals.mjs';
 import { gateResult } from './evaluate.mjs';
@@ -7,7 +8,6 @@ import { RERUN_STEP, createFailure, quote } from './guidance.mjs';
 import { CODE, SEEN, viewLines } from './visibility.mjs';
 
 const DEPENDABOT = 'dependabot[bot]';
-const RELEASE_BRANCH_PREFIX = 'release-please--';
 const EPIC_BASE = /^epic\/([1-9]\d*)$/;
 const PLAN_FOLDER = 'docs/plans/';
 const PLAN_WRITERS = ['plan', 'sync'];
@@ -25,11 +25,12 @@ const EXCEPTION_LINES = { size: /^size-exception: (\d+\/\d+)[ \t]*$/, integrity:
 const RAW_TAG = /<\/?[a-z]/i;
 const UNDECIDED_STATES = ['COMMENTED', 'PENDING'];
 
-export function pullKind({ author, headRef, headRepo, baseRef, repo }, config) {
+export const isReleaseApp = (login, config) => sameLogin(login, resolveActor('app:release', config));
+
+export function pullKind(pull, config) {
+  const { author, baseRef } = pull;
   if (!isText(author)) return 'unknown';
-  const isRelease = sameLogin(author, resolveActor('app:release', config)) && sameLogin(headRepo, repo)
-    && baseRef === 'main' && String(headRef).startsWith(RELEASE_BRANCH_PREFIX);
-  if (isRelease) return 'release';
+  if (isReleaseApp(author, config)) return isReleasePull(pull, config) ? 'release' : 'unknown';
   if (sameLogin(author, DEPENDABOT)) return 'dependabot';
   if (EPIC_BASE.test(baseRef)) return 'child';
   return baseRef === 'main' ? 'main' : 'unknown';
@@ -71,8 +72,14 @@ function planProblems({ kind, pair, pr, files }) {
   }));
 }
 
-function kindProblems({ kind, pr, prUrl }) {
+function kindProblems({ kind, isReleaseApp: byReleaseApp, pr, prUrl }) {
   if (KINDS.includes(kind)) return [];
+  if (byReleaseApp) return [{
+    kind: 'base-release',
+    what: `The release App opened a PR from ${quote(pr.headRef)} into ${quote(pr.baseRef)}`,
+    why: 'It is trusted only for release PRs: from a release-please branch of this repository into main.',
+    next: `Close it with \`node scripts/agent/token.mjs exec -- gh pr close ${prUrl}\`.`,
+  }];
   return [{
     kind: 'base-kind',
     what: `Gate has no rules for a PR into ${quote(pr.baseRef)}`,

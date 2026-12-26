@@ -228,3 +228,56 @@ test('a child without an approval is judged without a search for clean updates',
   const evaluators = { findCleanUpdates: async () => { throw new Error('searched'); } };
   assert.deepEqual(kinds(await judged(childRoutes(), { evaluators })), []);
 });
+
+const [BOT, RELEASER] = ['dependabot[bot]', 'wimdotgg-release[bot]'];
+const labeledBy = (login, name, pull) => ({ [one('issues/7')]: ok({ labels: [{ name }], title: pull.title, body: pull.body }),
+  [list('issues/7/timeline')]: ok([{ event: 'labeled', label: { name }, actor: { login }, created_at: OPENED }]) });
+const TRAILER = '---\nupdated-dependencies:\n- dependency-name: foo\n  update-type: version-update:semver-minor\n...';
+const commitBy = (login, sha = HEAD, verified = true) => ({ sha, author: { login }, commit: { message: TRAILER, verification: { verified } } });
+
+// Shaped like PR #333, with more changed lines than the size limit allows.
+function botRoutes(commits, pushers, changes) {
+  const pull = livePull({ title: 'chore(deps): bump foo from 1.0.0 to 1.1.0', body: 'Bumps foo.', user: { login: BOT }, head: headOf('dependabot/npm/foo'), ...changes });
+  return { ...mainRoutes(pull), ...labeledBy(BOT, 'dependencies', pull), [FILES]: ok([file({ additions: 900 })]), [list('pulls/7/commits')]: ok(commits),
+    [list('activity', 'ref=refs/heads/dependabot/npm/foo&')]: ok(commits.map(({ sha }, index) => ({ after: sha, actor: { login: pushers[index] }, timestamp: OPENED }))) };
+}
+// The merge of the base is HEAD, on top of the commit OTHER.
+const updated = (stop) => ({ findCleanUpdates: async () => ({ from: [OTHER], stop: { commit: stop, reason: 'an ordinary commit' } }) });
+
+test('#570 AC2, AC5: a minor Dependabot PR passes with a review and no footer, also under a clean base update', async () => {
+  assert.deepEqual(kinds(await judged(botRoutes([commitBy(BOT)], [BOT]))), []);
+  const merged = botRoutes([commitBy(BOT, OTHER), { ...commitBy(AGENT), commit: { message: 'Merge main' } }], [BOT, AGENT]);
+  assert.deepEqual(kinds(await judged(merged, { evaluators: updated(OTHER) })), []);
+  // Only a merge that Gate recomputed is left out.
+  assert.ok(kinds(await judged(merged)).includes('dependabot-commit'));
+});
+
+test('#570 AC1 to AC3: a commit not proven to be Dependabot\'s makes its PR an ordinary one', async () => {
+  const lost = ['approval-major-update', 'closing-ref', 'dependabot-commit', 'review-footer', 'size', 'state-section'];
+  // Unsigned, pushed by the agent (a squash that GitHub signed included), without an account, and honest.
+  for (const [commit, pusher] of [[commitBy(BOT, HEAD, false), BOT], [commitBy(BOT), AGENT], [{ ...commitBy(BOT), author: null }, BOT], [commitBy(AGENT), AGENT]]) {
+    const { failures } = await judged(botRoutes([commit], [pusher]));
+    const found = failures.map((failure) => failure.kind).filter((kind) => kind !== 'approval-adoption');
+    assert.deepEqual([...new Set(found)].sort(), lost);
+    const refusal = failures.find((failure) => failure.kind === 'dependabot-commit');
+    assert.match(refusal.what, new RegExp(HEAD));
+    assert.match(refusal.next, /^Move that change to its own PR/);
+  }
+  const ordinary = async (body) => kinds(await judged({ ...botRoutes([commitBy(AGENT)], [AGENT], { body }), [FILES]: ok([file()]) }));
+  assert.deepEqual(await ordinary(BODY), ['approval-major-update']);
+  assert.deepEqual(await ordinary(BODY.replace('session s-1', 'session s-2')), ['approval-major-update', 'review-wrong-session']);
+});
+
+test('#570 AC4: a PR of the release App counts only as a release PR into main', async () => {
+  const release = (changes, world = childRoutes) => {
+    const pull = livePull({ title: 'chore(main): release 1.2.3', body: 'x', user: { login: RELEASER }, head: headOf('release-please--branches--main'), ...changes });
+    return judged({ ...world(pull), ...labeledBy(RELEASER, 'automated', pull), [REVIEWS]: ok([]), [list('pulls/7/commits')]: ok([commitBy(RELEASER)]) });
+  };
+  assert.deepEqual(kinds(await release({}, mainRoutes)), ['approval-protected']);
+  for (const changes of [{ base: { ref: 'epic/3', sha: BASE } }, { head: headOf('issue/5') }]) {
+    const { result, failures } = await release(changes);
+    assert.equal(result, 'fail');
+    assert.match(failures.find((failure) => failure.kind === 'base-release').next, /token\.mjs exec -- gh pr close https:/);
+    assert.ok(failures.some((failure) => failure.kind === 'closing-ref'));
+  }
+});
