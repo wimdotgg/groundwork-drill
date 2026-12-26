@@ -3,6 +3,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export const CONFIG_DIR = '.github/groundwork';
+export const ISSUE_TYPES = ['Epic', 'Feature', 'Bug', 'Chore', 'Spike'];
 
 const CONFIG_FILE = 'config.json';
 const HOTSPOTS_FILE = 'hotspots.json';
@@ -13,6 +14,16 @@ const TOP_LEVEL_KEYS = [
   'schemaVersion', 'org', 'controlRepo', 'accounts', 'apps', 'trustedAuthors', 'labelActors',
   'deploy', 'limits', 'sizeExcludeGlobs', 'generatedGlobs', 'testIntegrity',
 ];
+const OPTIONAL_KEYS = ['issueTypeLabels', 'legacyEpics', 'checks', 'protected', 'dependency', 'staleHours', 'failureAttempts'];
+const BOUNDED_SETTINGS = {
+  staleHours: { min: 1, max: 168, fallback: 4, why: 'a wrong age lists live work as dead or hides dead work' },
+  failureAttempts: { min: 2, max: 5, fallback: 3, why: 'it sets when a worker stops retrying and asks the owner' },
+};
+const CHECKS_KEYS = ['required'];
+const DEPENDENCY_KEYS = ['majorApproval'];
+const MAJOR_APPROVALS = ['on', 'off'];
+// Gate replaces these, so requiring one as a project check would block what Gate accepts.
+const REPLACED_CHECKS = ['Check', 'test-integrity', 'PR metadata', 'pr-size'];
 const LIMIT_KEYS = [
   'hierarchyDepth', 'hierarchyDepthWithIntermediate', 'subIssuesPerParent', 'prChangedLines',
   'prFiles', 'tasksPerWorker', 'activeWorkers', 'draftLeaseMinutes', 'claimWithoutPrMinutes',
@@ -26,6 +37,12 @@ const SCOPES = ['any', 'issues', 'pull-requests'];
 const DEPLOY_MODES = ['scripts', 'none'];
 const HOTSPOT_PATTERN = /[*?{}]/;
 
+// groundwork's own settings: another project starts without them, on the loader's defaults.
+export const GROUNDWORK_ONLY_KEYS = ['issueTypeLabels', 'legacyEpics', 'checks'];
+export const withoutGroundworkOnlyKeys = (config) => Object.fromEntries(
+  Object.entries(config).filter(([key]) => !GROUNDWORK_ONLY_KEYS.includes(key)),
+);
+
 /** @typedef {'owner'|'agent'|string} ActorRef   'owner', 'agent', 'app:<apps key>', or a literal login */
 /** @typedef {{ actor: ActorRef, scope: 'any'|'issues'|'pull-requests' }} TrustedAuthor */
 /** @typedef {{ hierarchyDepth: number, hierarchyDepthWithIntermediate: number, subIssuesPerParent: number,
@@ -35,8 +52,11 @@ const HOTSPOT_PATTERN = /[*?{}]/;
 /** @typedef {{ schemaVersion: 1, org: string, controlRepo: string,
  *   accounts: { owner: string, agent: string }, apps: Record<string, string>,
  *   trustedAuthors: TrustedAuthor[], labelActors: Record<string, ActorRef>,
+ *   issueTypeLabels?: Record<string, import('./issue-model.mjs').IssueType>,
  *   deploy: 'scripts'|'none', limits: Limits, sizeExcludeGlobs: string[], generatedGlobs: string[],
- *   testIntegrity: { testGlobs: string[], testDeclarationPatterns: string[], suppressionPatterns: string[], thresholdGlobs: string[] } }} Config */
+ *   testIntegrity: { testGlobs: string[], testDeclarationPatterns: string[], suppressionPatterns: string[], thresholdGlobs: string[] },
+ *   legacyEpics: number[], checks: { required: string[] }, protected: string[], dependency: { majorApproval: 'on'|'off' },
+ *   staleHours: number, failureAttempts: number }} Config */
 /** @typedef {{ name: string, paths: string[] }} Hotspot */
 
 export class ConfigError extends Error {
@@ -54,6 +74,9 @@ export class ConfigError extends Error {
 const isPlainObject = (value) => typeof value === 'object' && value !== null && !Array.isArray(value);
 const isNonEmptyString = (value) => typeof value === 'string' && value.trim() !== '';
 const isStringArray = (value) => Array.isArray(value) && value.every((item) => typeof item === 'string');
+const isNonBlankList = (value) => Array.isArray(value) && value.every(isNonEmptyString);
+const isUnique = (list) => new Set(list).size === list.length;
+const isIssueNumber = (value) => Number.isSafeInteger(value) && value > 0;
 
 function fail(file, message) {
   throw new ConfigError(`${path.basename(file)}: ${message}`, file);
@@ -97,7 +120,7 @@ function checkActorRef(file, ref, where, apps) {
 
 function checkTopLevel(file, raw) {
   if (!isPlainObject(raw)) fail(file, 'top level must be an object');
-  const unknown = Object.keys(raw).filter((key) => !TOP_LEVEL_KEYS.includes(key));
+  const unknown = Object.keys(raw).filter((key) => ![...TOP_LEVEL_KEYS, ...OPTIONAL_KEYS].includes(key));
   if (unknown.length > 0) fail(file, `unknown top-level key "${unknown[0]}"`);
   const missing = TOP_LEVEL_KEYS.filter((key) => !Object.hasOwn(raw, key));
   if (missing.length > 0) fail(file, `missing top-level key "${missing[0]}"`);
@@ -155,6 +178,35 @@ function checkLabelActors(file, raw) {
   }
 }
 
+// JSON.parse keeps the last of two equal keys, so only the raw text still shows a label written twice.
+function writtenLabels(text) {
+  const labels = [];
+  let depth = 0, inMapping = false;
+  for (const [token, string, colon] of text.matchAll(/("(?:\\.|[^"\\])*")(\s*:)?|[{}[\]]/g)) {
+    if (!string) depth += '{['.includes(token) ? 1 : -1;
+    else if (colon && depth === 1) inMapping = JSON.parse(string) === 'issueTypeLabels';
+    else if (colon && depth === 2 && inMapping) labels.push(JSON.parse(string));
+  }
+  return labels;
+}
+
+async function checkIssueTypeLabels(file, raw) {
+  if (!Object.hasOwn(raw, 'issueTypeLabels')) return;
+  const refuse = (problem) => refuseSetting(file, 'issueTypeLabels', problem);
+  if (!isPlainObject(raw.issueTypeLabels)) refuse('issueTypeLabels must be an object');
+  const labels = Object.keys(raw.issueTypeLabels);
+  const folded = labels.map((label) => label.toLowerCase());
+  for (const label of labels) {
+    if (label === '' || label !== label.trim()) refuse(`label "${label}" must be non-blank, without spaces at an end`);
+    if (!ISSUE_TYPES.includes(raw.issueTypeLabels[label])) refuse(`label "${label}" must map to one of ${ISSUE_TYPES.join(', ')}`);
+  }
+  const clash = labels.find((_, index) => folded.indexOf(folded[index]) !== index);
+  if (clash !== undefined) refuse(`label "${clash}" differs from another label only by case`);
+  const written = writtenLabels(await readFile(file, 'utf8'));
+  const twice = written.find((label, index) => written.indexOf(label) !== index);
+  if (twice !== undefined) refuse(`label "${twice}" is written twice`);
+}
+
 function checkLimits(file, raw) {
   if (!isPlainObject(raw.limits)) fail(file, 'limits must be an object');
   const unknown = Object.keys(raw.limits).filter((key) => !LIMIT_KEYS.includes(key));
@@ -185,6 +237,64 @@ function checkTestIntegrity(file, raw) {
   }
 }
 
+function refuseBecause(file, key, { problem, why }) {
+  fail(file, `WHAT: ${problem}. WHY: ${why}. `
+    + `NEXT: fix ${key} in ${CONFIG_DIR}/${CONFIG_FILE} through a PR the owner reviews.`);
+}
+
+function refuseSetting(file, key, problem) {
+  refuseBecause(file, key, { problem, why: 'Gate must not guess a setting that decides merges' });
+}
+
+function checkSection(file, raw, { key, known }) {
+  if (!isPlainObject(raw[key])) refuseSetting(file, key, `${key} must be an object`);
+  const unknown = Object.keys(raw[key]).filter((name) => !known.includes(name));
+  if (unknown.length > 0) refuseSetting(file, key, `unknown ${key} key "${unknown[0]}"`);
+}
+
+function checkLegacyEpics(file, raw) {
+  if (!Object.hasOwn(raw, 'legacyEpics')) return;
+  const epics = raw.legacyEpics;
+  if (Array.isArray(epics) && epics.every(isIssueNumber) && isUnique(epics)) return;
+  refuseSetting(file, 'legacyEpics', 'legacyEpics must be an array of unique positive integers');
+}
+
+function checkRequiredName(file, name) {
+  if (name !== name.trim()) refuseSetting(file, 'checks.required', `checks.required name "${name}" has spaces at an end`);
+  if (REPLACED_CHECKS.includes(name)) refuseSetting(file, 'checks.required', `checks.required names "${name}", which Gate replaces`);
+}
+
+function checkRequiredChecks(file, raw) {
+  if (!Object.hasOwn(raw, 'checks')) return;
+  checkSection(file, raw, { key: 'checks', known: CHECKS_KEYS });
+  const { required } = raw.checks;
+  if (!isNonBlankList(required) || required.length === 0 || !isUnique(required)) {
+    refuseSetting(file, 'checks.required', 'checks.required must be a non-empty array of unique, non-blank names');
+  }
+  for (const name of required) checkRequiredName(file, name);
+}
+
+function checkProtectedPaths(file, raw) {
+  if (!Object.hasOwn(raw, 'protected') || isNonBlankList(raw.protected)) return;
+  refuseSetting(file, 'protected', 'protected must be an array of non-blank paths');
+}
+
+function checkDependency(file, raw) {
+  if (!Object.hasOwn(raw, 'dependency')) return;
+  checkSection(file, raw, { key: 'dependency', known: DEPENDENCY_KEYS });
+  const { majorApproval = 'on' } = raw.dependency;
+  if (MAJOR_APPROVALS.includes(majorApproval)) return;
+  refuseSetting(file, 'dependency.majorApproval', `dependency.majorApproval must be one of ${MAJOR_APPROVALS.join(', ')}`);
+}
+
+function checkBoundedSettings(file, raw) {
+  for (const [key, { min, max, why }] of Object.entries(BOUNDED_SETTINGS)) {
+    if (!Object.hasOwn(raw, key)) continue;
+    if (Number.isInteger(raw[key]) && raw[key] >= min && raw[key] <= max) continue;
+    refuseBecause(file, key, { problem: `${key} must be an integer from ${min} to ${max}`, why });
+  }
+}
+
 function normalize(raw) {
   return {
     ...raw,
@@ -194,6 +304,12 @@ function normalize(raw) {
     labelActors: Object.fromEntries(
       Object.entries(raw.labelActors).map(([label, actor]) => [label, canonicalActorRef(actor)]),
     ),
+    legacyEpics: raw.legacyEpics ?? [],
+    checks: raw.checks ?? { required: [] },
+    protected: raw.protected ?? [],
+    dependency: { majorApproval: 'on', ...raw.dependency },
+    staleHours: raw.staleHours ?? BOUNDED_SETTINGS.staleHours.fallback,
+    failureAttempts: raw.failureAttempts ?? BOUNDED_SETTINGS.failureAttempts.fallback,
   };
 }
 
@@ -210,8 +326,14 @@ export async function loadConfig({ root }) {
   checkAccountsAndApps(file, raw);
   checkTrustedAuthors(file, raw);
   checkLabelActors(file, raw);
+  await checkIssueTypeLabels(file, raw);
   checkLimits(file, raw);
   checkTestIntegrity(file, raw);
+  checkLegacyEpics(file, raw);
+  checkRequiredChecks(file, raw);
+  checkProtectedPaths(file, raw);
+  checkDependency(file, raw);
+  checkBoundedSettings(file, raw);
   return normalize(raw);
 }
 

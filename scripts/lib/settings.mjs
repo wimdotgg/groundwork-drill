@@ -51,6 +51,10 @@ const CODE_SCANNING_RULE = 'code_scanning';
 const CODE_SCANNING_SETUP_KEY = 'code_scanning_default_setup';
 const ORGANIZATION_ADMIN = 'OrganizationAdmin';
 const MAIN_RULESET = 'main';
+// GitHub sets these on a rule and no write accepts them, so their presence is not drift.
+const READ_ONLY_RULE_KEYS = ['ruleset_id', 'ruleset_source', 'ruleset_source_type'];
+// Objects GitHub leaves out of a response when the token lacks the permission, by path.
+const REDACTION_PERMISSIONS = { security_and_analysis: 'needs admin access to the repository' };
 
 export const PROTECTED_LABELS_EVENT_POLICY = Object.freeze({
   name: 'protected-labels-events',
@@ -70,6 +74,12 @@ export class SettingsError extends Error {
     this.file = file;
   }
 }
+
+/**
+ * A ruleset name as an ASCII JSON string literal that pastes into `--args`: run pages show printable ASCII only and turn
+ * `<>|` and backticks into quotes, so those characters and every non-ASCII one become `\u` escapes.
+ */
+export const rulesetNameLiteral = (name) => JSON.stringify(name).replace(/[^\x20-\x7e]|[`<>|]/g, (char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, '0')}`);
 
 const isPlainObject = (value) => typeof value === 'object' && value !== null && !Array.isArray(value);
 
@@ -293,14 +303,28 @@ export function sameEventPolicy(live, desired) {
   return covers(eventPolicyBody(live), eventPolicyBody(desired)) && covers(eventPolicyBody(desired), eventPolicyBody(live));
 }
 
-function coversEach(live, desired) {
+function coversEach(live, desired, matches = covers) {
   const unused = [...live];
   return desired.every((item) => {
-    const index = unused.findIndex((candidate) => covers(candidate, item));
+    const index = unused.findIndex((candidate) => matches(candidate, item));
     if (index === -1) return false;
     unused.splice(index, 1);
     return true;
   });
+}
+
+/** Like covers, but an undeclared live value must be empty or off: apply sends only the desired state and drops it. */
+function coversWritable(live, desired) {
+  if (Array.isArray(desired)) return Array.isArray(live) && live.length === desired.length && coversEach(live, desired, coversWritable);
+  if (!isPlainObject(desired)) return live === desired;
+  if (!isPlainObject(live)) return false;
+  const extrasOff = Object.entries(live).every(([key, value]) => Object.hasOwn(desired, key) || isEmptyOrOff(value));
+  return extrasOff && Object.entries(desired).every(([key, value]) => coversWritable(live[key], value));
+}
+
+function coversRule(liveRule, desiredRule) {
+  const writable = Object.entries(liveRule).filter(([key]) => !READ_ONLY_RULE_KEYS.includes(key));
+  return coversWritable(Object.fromEntries(writable), desiredRule);
 }
 
 function flattenLeaves(value, prefix = '') {
@@ -340,6 +364,28 @@ function leafRow(section, item, liveValue, mismatch) {
   return row(section, item.key, item.desired, liveValue, mismatch);
 }
 
+/**
+ * The parent that hides a leaf: a non-object at any depth, or an absent first segment, which is a field GitHub left out
+ * of the response. An absent parent further down is only a missing leaf.
+ */
+function hiddenParent(value, keyPath) {
+  const names = keyPath.split('.').slice(0, -1);
+  let current = value;
+  for (const [depth, name] of names.entries()) {
+    current = current?.[name];
+    if (isPlainObject(current)) continue;
+    if (current === undefined && depth > 0) return null;
+    return { parentPath: names.slice(0, depth + 1).join('.'), value: current };
+  }
+  return null;
+}
+
+function hiddenLive({ parentPath, value }) {
+  const permission = REDACTION_PERMISSIONS[parentPath];
+  if (!permission) return value ?? null;
+  return `redacted (${value === undefined ? 'absent' : JSON.stringify(value)}); ${permission}`;
+}
+
 function compareLeaves(section, desiredObject, live, signals) {
   const items = flattenLeaves(desiredObject ?? {}).filter((item) => item.key !== '');
   const read = readableSection(live, section);
@@ -347,7 +393,11 @@ function compareLeaves(section, desiredObject, live, signals) {
   return items.map((item) => {
     const deferrable = section === 'security'
       && (item.key === CODE_SCANNING_SETUP_KEY || item.key.startsWith(`${CODE_SCANNING_SETUP_KEY}.`));
-    return leafRow(section, item, getPath(read.value, item.key), deferrable ? codeScanningMismatch(signals) : 'differ');
+    const mismatch = deferrable ? codeScanningMismatch(signals) : 'differ';
+    // A leaf not asserted yet keeps its deferred or undecidable result; an asserted one under a hidden parent was never read.
+    const parent = mismatch === 'differ' ? hiddenParent(read.value, item.key) : null;
+    if (parent) return row(section, item.key, item.desired, hiddenLive(parent), 'unreadable');
+    return leafRow(section, item, getPath(read.value, item.key), mismatch);
   });
 }
 
@@ -518,7 +568,7 @@ function compareRules(rulesetName, desiredRules, liveRules, signals) {
     const deferrable = rulesetName === MAIN_RULESET && rule.type === CODE_SCANNING_RULE;
     const mismatch = deferrable ? codeScanningMismatch(signals) : 'differ';
     if (!liveRule) return [row('rulesets', key, rule, null, mismatch === 'differ' ? 'missing' : mismatch)];
-    const result = covers(liveRule, rule) ? 'match' : 'differ';
+    const result = coversRule(liveRule, rule) ? 'match' : 'differ';
     return [row('rulesets', key, rule, liveRule, result), ...undeclaredParameterRows(rulesetName, rule, liveRule)];
   });
   const extras = liveRules.filter((rule) => !desiredTypes.has(rule.type));
@@ -538,7 +588,7 @@ function compareRuleset(desired, liveRuleset, signals) {
   return [
     field('target', liveRuleset.target === desired.target),
     field('enforcement', liveRuleset.enforcement === desired.enforcement),
-    field('conditions', covers(liveRuleset.conditions, desired.conditions)),
+    field('conditions', coversWritable(liveRuleset.conditions, desired.conditions)),
     bypassActorsRow(desired, liveRuleset),
     ...compareRules(name, desired.rules ?? [], liveRuleset.rules ?? [], signals),
   ];

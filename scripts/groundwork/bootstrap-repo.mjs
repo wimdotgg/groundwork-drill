@@ -1,9 +1,8 @@
 import { createHash } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { GitHubError, apiPath } from '../lib/github.mjs';
-import { validateIssueBody } from '../lib/issue-model.mjs';
-import { SettingsError } from '../lib/settings.mjs';
-import { rulesetNameLiteral } from './apply-settings.mjs';
+import { validateIssueSyntax } from '../lib/issue-model.mjs';
+import { SettingsError, rulesetNameLiteral } from '../lib/settings.mjs';
 import { normalizeLabel, sameLogin } from '../lib/trust.mjs';
 import { ADOPT_KEPT_PATHS, ADOPT_UNWRITTEN_PATHS, CODEOWNERS_PATH, SYMLINK_MODE } from './bootstrap-tree.mjs';
 
@@ -477,7 +476,7 @@ export async function readAdoptionReport({ client, org, repo, kitLabels, empty, 
   const tags = empty ? [] : (await client.paginate(repoPath(org, repo, '/git/matching-refs/tags/v'))).map((ref) => String(ref.ref).slice(TAG_REF_PREFIX.length));
   const environments = await client.paginate(repoPath(org, repo, '/environments'), { itemsKey: 'environments' });
   const issues = (await client.paginate(repoPath(org, repo, '/issues'), { query: { state: 'open' } })).filter((issue) => !issue.pull_request);
-  const unformatted = issues.filter((issue) => !validateIssueBody({ type: issue.type?.name ?? null, body: issue.body ?? '' }).ok);
+  const unformatted = issues.filter((issue) => !validateIssueSyntax({ type: issue.type?.name ?? null, body: issue.body ?? '' }).ok);
   return [
     ...rulesetRows(rulesets, 'rulesets the sync deletes'),
     { name: 'labels the sync deletes', detail: listNames(labels) },

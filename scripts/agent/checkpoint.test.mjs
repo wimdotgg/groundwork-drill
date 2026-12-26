@@ -26,12 +26,12 @@ function setup({
   const calls = [];
   const gitCalls = [];
   const routes = {
-    'GET /repos/o/r/pulls?head=o%3Aissue%2F87&state=open': { status: 200, data: pr ? [pr] : [], headers: {} },
+    'GET /repos/o/r/pulls?head=o%3Aissue%2F87&per_page=100&state=open': { status: 200, data: pr ? [pr] : [], headers: {} },
     'PATCH /repos/o/r/pulls/5': { status: 200, data: {}, headers: {} },
     'POST /repos/o/r/issues/5/comments': { status: commentStatus, data: {}, headers: {} },
   };
-  const pull = pr ? { base: { ref: 'main' }, ...pr } : null;
-  routes['GET /repos/o/r/pulls?head=o%3Aissue%2F87&state=open'].data = pull ? [pull] : [];
+  const pull = pr ? { base: { ref: 'main' }, head: { repo: { full_name: 'O/R' } }, ...pr } : null;
+  routes['GET /repos/o/r/pulls?head=o%3Aissue%2F87&per_page=100&state=open'].data = pull ? [pull] : [];
   const bodies = [];
   const client = createFixtureClient(routes, { onCall: (record) => calls.push(`${record.method} ${record.path}`) });
   const request = client.request.bind(client);
@@ -270,8 +270,8 @@ test('checkpoint --json refuses another session in a temporary repository before
     runGit(['-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgsign=false', 'commit', '--allow-empty', '-m', 'test']);
     const body = PR_BODY.replace(FOOTER, FOOTER.replace('w87-a1', 'other'));
     const routes = {
-      'GET /repos/o/r/pulls?head=o%3Aissue%2F87&state=open': {
-        status: 200, data: [{ number: 5, draft: true, body, base: { ref: 'epic/334' } }], headers: {},
+      'GET /repos/o/r/pulls?head=o%3Aissue%2F87&per_page=100&state=open': {
+        status: 200, data: [{ number: 5, draft: true, body, base: { ref: 'epic/334' }, head: { repo: { full_name: 'o/r' } } }], headers: {},
       },
     };
     const stub = `
@@ -384,4 +384,46 @@ test('takeover repairs leave the new session with one usable visible footer', as
       assert.equal((await attempt('new-1', repaired)).checkpoint, 2);
     });
   }
+});
+
+const RELEASED = '<!-- groundwork:released -->';
+
+test('a released marker alone on a line of a State field is refused before any push or write', async () => {
+  const fence = '```';
+  const refused = [`x\n${RELEASED}`, `x\r\n${RELEASED}\r\ny`, RELEASED, `x\n   ${RELEASED}  `, [fence, RELEASED, fence, fence].join('\n'),
+    { fields: { Done: 'ran `node x', 'In progress': `use <!-- in the body \` \n${RELEASED}` }, names: 'In progress' }];
+  for (const value of refused) {
+    const { fields, names } = typeof value === 'string' ? { fields: { Gotchas: value, Open: value }, names: 'Gotchas, Open' } : value;
+    const env = setup();
+    await withInput({ ...valid, fields: { ...FIELDS, ...fields } }, async (file) => {
+      await assert.rejects(run(env, options(file)), (error) => error.exitCode === 1
+        && new RegExp(`released marker alone on a line.*: ${names}; put it in backticks inside a sentence or remove it$`).test(error.message), value);
+      assert.equal(existsSync(file), true);
+    });
+    assert.deepEqual([env.gitCalls.length, env.bodies], [1, []], value);
+  }
+});
+
+test('a released marker in a sentence, in backticks or in a closed fence passes, also on a released PR', async () => {
+  const pr = { number: 5, draft: true, body: PR_BODY.replace(FOOTER, `${RELEASED}\n\n${FOOTER}`) };
+  for (const value of [`see ${RELEASED} here`, `x\n\`${RELEASED}\``, `x\n\`\`\`\n${RELEASED}\n\`\`\``]) {
+    await withInput({ ...valid, fields: { ...FIELDS, Gotchas: value } }, async (file) => {
+      assert.equal((await run(setup({ pr }), options(file))).checkpoint, 3, value);
+    });
+  }
+});
+
+test('the PR of a fork is not read or written, and later pages are searched', async () => {
+  const forks = [{ repo: { full_name: 'o/fork' } }, { repo: null }].map((head) => ({ number: 4, draft: true, body: PR_BODY, head }));
+  for (const pr of forks) {
+    const env = setup({ pr });
+    await assert.rejects(run(env, options('x.json')), /no open PR/);
+    assert.deepEqual([env.gitCalls.length, env.bodies], [1, []]);
+  }
+  const own = { number: 5, draft: true, body: PR_BODY, base: { ref: 'main' }, head: { repo: { full_name: 'o/r' } } };
+  const client = createFixtureClient({
+    'GET /repos/o/r/pulls?head=o%3Aissue%2F87&per_page=100&state=open': { status: 200, data: forks, headers: { link: '<https://api.github.com/page2>; rel="next"' } },
+    'GET /page2': { status: 200, data: [own], headers: {} },
+  });
+  assert.equal((await run({ ...setup(), client }, options('x.json', { auto: true }))).pr, 5);
 });

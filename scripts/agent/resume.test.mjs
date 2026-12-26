@@ -13,6 +13,7 @@ const config = {
   trustedAuthors: [{ actor: 'owner', scope: 'any' }, { actor: 'agent', scope: 'any' }],
   labelActors: {},
   limits: { resumeLines: 300 },
+  legacyEpics: [1],
 };
 const found = (data) => ({ status: 200, data, headers: {} });
 const missing = { status: 404, data: {}, headers: {} };
@@ -27,6 +28,7 @@ const issueBody = '## Outcome\nShip the briefing.\n\n## Acceptance criteria\n- [
 
 function routes(overrides = {}) {
   return {
+    [`GET ${REPO}/contents/.github%2Fgroundwork%2Fadoption.json`]: missing,
     [`GET ${REPO}/issues/5`]: found({ number: 5, title: 'resume.mjs', type: { name: 'Feature' }, state: 'open', user: { login: 'owner1' }, body: issueBody, labels: [] }),
     [`GET ${REPO}/issues/5/timeline?per_page=100`]: found([]),
     [`GET ${REPO}/issues/5/parent`]: found({ number: 1, type: { name: 'Epic' }, labels: [], repository_url: 'https://api.github.com/repos/acme/app' }),
@@ -40,6 +42,7 @@ function routes(overrides = {}) {
     [`GET ${REPO}/pulls?head=acme:issue/5&per_page=100&state=all`]: found([
       { number: 7, state: 'open', draft: true, created_at: '2026-11-20T01:00:00Z', head: { ref: 'issue/5', repo: { full_name: 'acme/app' } }, body: STATE_BODY },
     ]),
+    [`GET ${REPO}/pulls?head=acme:plan/1&per_page=100&state=all`]: found([]),
     [`GET ${REPO}/issues/7/comments?per_page=100`]: found([
       journal(1, 'oldest'), journal(2, 'second'), journal(3, 'third'), journal(4, 'fourth'), journal(5, 'forged', 'intruder'),
       { user: { login: 'agent-bot[bot]' }, created_at: '2026-11-20T06:00:00Z', body: 'plain comment' },
@@ -233,4 +236,16 @@ test('R4/R6: resumeLines below the format minimum is refused; check names stay o
   const runs = { check_runs: [{ id: 1, name: 'a\nINJECT', status: 'completed', conclusion: 'success' }] };
   const { briefing } = (await run({ [`GET ${REPO}/commits/headsha/check-runs?per_page=100`]: found(runs) })).result;
   assert.ok(briefing.includes('a INJECT: success'));
+});
+
+test('#573 AC3: resume judges a baselined issue by the baseline it is given', async () => {
+  const adoption = { adopted: true, adoptedAt: Date.parse('2026-02-01T00:00:00Z'), baselined: new Set([5]) };
+  const { result } = await resume(createFixtureClient(routes()), TARGET, { config, adoption });
+  assert.match(result.briefing, /Status: proposed \(in the adoption baseline\. .*pick-up --issue N/);
+});
+
+test('#573 AC4: the Epic section of a picked-up Epic reads above its old text only', async () => {
+  const body = '<!-- groundwork:picked-up -->\n## Goal\nnew\n\n## Original text\n## Decisions\nold decision';
+  const { result } = await run({ [`GET ${REPO}/issues/1`]: found({ number: 1, title: 'Phase 3', user: { login: 'owner1' }, body }) });
+  assert.match(result.briefing, /## Goal\nnew\n\n## Decisions\n\(missing\)/);
 });

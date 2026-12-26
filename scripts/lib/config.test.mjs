@@ -1,10 +1,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { mkdtemp, mkdir, readFile, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { CONFIG_DIR, ConfigError, loadConfig, loadHotspots, repoRoot } from './config.mjs';
+import { CONFIG_DIR, ConfigError, loadConfig, loadHotspots, repoRoot, withoutGroundworkOnlyKeys } from './config.mjs';
 
 const realRoot = repoRoot(import.meta.url);
 
@@ -309,4 +310,281 @@ test('loadConfig rejects labelActors keys that differ only by case', async () =>
 
 test('repoRoot throws ConfigError for a non-file URL', () => {
   assert.throws(() => repoRoot('https://example.com/scripts/x.mjs'), ConfigError);
+});
+
+const GATE_DEFAULTS = { legacyEpics: [], checks: { required: [] }, protected: [], dependency: { majorApproval: 'on' } };
+const STATUS_DEFAULTS = { staleHours: 4, failureAttempts: 3 };
+// Gate replaces these, so naming one as a project check would block what Gate accepts.
+const REPLACED_CHECKS = ['Check', 'test-integrity', 'PR metadata', 'pr-size'];
+const REQUIRED_CHECKS = [
+  'verify / verify', 'scripts', 'settings-plan', 'security / actionlint', 'security / dependency-review',
+  'security / gitleaks', 'security / osv-scanner', 'security / zizmor',
+];
+// Projects run these tests on their own config, and only the control repo has scripts/groundwork/.
+const isControlRepo = existsSync(path.join(realRoot, 'scripts', 'groundwork'));
+
+async function loadFixture(extra) {
+  let loaded;
+  await withTempRoot({ 'config.json': { ...fixtureConfig(), ...extra } }, async (root) => {
+    loaded = await loadConfig({ root });
+  });
+  return loaded;
+}
+
+async function assertRejectsValues(key, values, pattern) {
+  for (const value of values) {
+    await assertRejectsConfig((config) => { config[key] = value; }, pattern);
+  }
+}
+
+test('#382 AC4: an old config loads with the Gate defaults and its existing values unchanged', async () => {
+  assert.deepEqual(await loadFixture({}), { ...fixtureConfig(), ...GATE_DEFAULTS, ...STATUS_DEFAULTS });
+});
+
+test('#382 AC4: a new config keeps every Gate value and the agent account', async () => {
+  const gate = {
+    legacyEpics: [334, 7],
+    checks: { required: ['verify / verify', 'scripts'] },
+    protected: ['migrations/'],
+    dependency: { majorApproval: 'off' },
+  };
+  const loaded = await loadFixture(gate);
+  assert.deepEqual(loaded, { ...fixtureConfig(), ...STATUS_DEFAULTS, ...gate });
+  assert.equal(loaded.accounts.agent, 'acme-agent');
+});
+
+test('#382 AC4: an empty dependency section keeps major approval on', async () => {
+  assert.deepEqual((await loadFixture({ dependency: {} })).dependency, { majorApproval: 'on' });
+});
+
+test('#382 AC4: unknown Gate keys are refused, nested ones too', async () => {
+  await assertRejectsConfig((config) => { config.legacyEpic = [334]; }, /unknown top-level key "legacyEpic"/);
+  await assertRejectsConfig(
+    (config) => { config.checks = { required: ['scripts'], optional: [] }; },
+    /unknown checks key "optional"/,
+  );
+  await assertRejectsConfig(
+    (config) => { config.dependency = { minorApproval: 'on' }; },
+    /unknown dependency key "minorApproval"/,
+  );
+});
+
+test('#382 AC4: malformed legacyEpics is refused', async () => {
+  const values = [null, 334, ['334'], [0], [-1], [1.5], [334, 334], [2 ** 53]];
+  await assertRejectsValues('legacyEpics', values, /legacyEpics must be an array of unique positive integers/);
+});
+
+test('#382 AC4: a present checks key needs a non-empty list of unique, non-blank names', async () => {
+  await assertRejectsValues('checks', [null, []], /checks must be an object/);
+  const lists = [undefined, [], 'scripts', [''], ['  '], [1], ['scripts', 'scripts']];
+  await assertRejectsValues('checks', lists.map((required) => ({ required })), /checks\.required must be a non-empty array/);
+});
+
+test('#382 AC4: malformed protected and dependency values are refused', async () => {
+  await assertRejectsValues('protected', [null, 'src/', [''], [1]], /protected must be an array of non-blank paths/);
+  await assertRejectsValues('dependency', [null, 'on', []], /dependency must be an object/);
+  const approvals = [null, true, 'maybe'].map((majorApproval) => ({ majorApproval }));
+  await assertRejectsValues('dependency', approvals, /dependency\.majorApproval must be one of on, off/);
+});
+
+test('#382: a refused Gate setting says WHAT, WHY and NEXT', async () => {
+  await assertRejectsConfig(
+    (config) => { config.legacyEpics = 'all'; },
+    /WHAT: .+ WHY: .+ NEXT: fix legacyEpics in \.github\/groundwork\/config\.json/,
+  );
+});
+
+test('#382: checks.required refuses padded names and the checks Gate replaces', async () => {
+  const padded = [' scripts', 'scripts '].map((name) => ({ required: [name] }));
+  await assertRejectsValues('checks', padded, /WHAT: .+ has spaces at an end\. WHY: .+ NEXT: fix checks\.required/);
+  const replaced = REPLACED_CHECKS.map((name) => ({ required: ['scripts', name] }));
+  await assertRejectsValues('checks', replaced, /WHAT: .+, which Gate replaces\. WHY: .+ NEXT: fix checks\.required/);
+});
+
+test('#382 AC3, AC8: the control repo config holds groundwork\'s own Gate settings', async () => {
+  if (!isControlRepo) return;
+  const raw = JSON.parse(await readFile(path.join(realRoot, '.github', 'groundwork', 'config.json'), 'utf8'));
+  const { checks, dependency } = await loadConfig({ root: realRoot });
+  assert.deepEqual(checks.required, REQUIRED_CHECKS);
+  // #440 removes the key once no Epic needs it.
+  if (Object.hasOwn(raw, 'legacyEpics')) assert.deepEqual(raw.legacyEpics, [334]);
+  assert.equal(dependency.majorApproval, 'on');
+});
+
+test('#382: spec 7.2 names both Gate checks and the owner exception lines', async () => {
+  if (!isControlRepo) return;
+  const spec = await readFile(path.join(realRoot, 'docs', 'spec.md'), 'utf8');
+  assert.ok(spec.includes('the check `Gate` for a pull request to `main` and for a merge group, `Gate (epic)` for a pull request to `epic/*`'));
+  assert.ok(spec.includes('`size-exception: LINES/FILES` and `integrity-exception: PATH`'));
+  assert.ok(spec.includes('a keeper `Gate (epic)` on `epic/*`'));
+});
+
+test('#382 AC2: CODEOWNERS gives scripts/gate/ to the repository owner', async () => {
+  // kit-update never copies CODEOWNERS to a project.
+  if (!isControlRepo) return;
+  const text = await readFile(path.join(realRoot, '.github', 'CODEOWNERS'), 'utf8');
+  const { accounts } = await loadConfig({ root: realRoot });
+  const rule = text.split('\n').map((line) => line.trim().split(/\s+/)).find(([pattern]) => pattern === '/scripts/gate/');
+  assert.deepEqual(rule?.slice(1).map((owner) => owner.toLowerCase()), [`@${accounts.owner}`]);
+});
+
+const DEAD_WORK_KINDS = ['stale-draft', 'branch-without-pr', 'stalled-pr', 'stalled-green-child', 'approved-landing'];
+const LEGACY_LIMIT_KEYS = ['activeWorkers', 'reviewRounds', 'sameFailureAttempts', 'ciReruns'];
+const readRepoFile = (...segments) => readFile(path.join(realRoot, ...segments), 'utf8');
+
+async function statusSection() {
+  const [, section] = (await readRepoFile('AGENTS.md')).split(/^## Status and stale work \(6\.9\)\r?$/m);
+  assert.ok(section, 'AGENTS.md has no "Status and stale work (6.9)" section');
+  return section.split(/^## /m)[0];
+}
+
+test('#402 AC1: AGENTS.md orders answered items, dead work and owner waits, with both notices', async () => {
+  if (!isControlRepo) return;
+  const section = await statusSection();
+  assert.match(section, /prints notices, then answered items, dead work and owner waits, in that order/);
+  assert.match(section, /An answered question is not waiting/);
+  assert.match(section, /`github-unreachable`/);
+  assert.match(section, /`sweep-down`/);
+});
+
+test('#402 AC2: an old config loads with the stale-work and failure defaults', async () => {
+  const { staleHours, failureAttempts } = await loadFixture({});
+  assert.deepEqual({ staleHours, failureAttempts }, STATUS_DEFAULTS);
+});
+
+test('#402 AC2: a new config loads at both bounds of each key', async () => {
+  for (const bounds of [{ staleHours: 1, failureAttempts: 2 }, { staleHours: 168, failureAttempts: 5 }]) {
+    const { staleHours, failureAttempts } = await loadFixture(bounds);
+    assert.deepEqual({ staleHours, failureAttempts }, bounds);
+  }
+});
+
+test('#402 AC2: out-of-range and non-integer values are refused', async () => {
+  await assertRejectsValues('staleHours', [0, 169, 1.5, '4', null], /staleHours must be an integer from 1 to 168/);
+  await assertRejectsValues('failureAttempts', [1, 6, 2.5, '4', null], /failureAttempts must be an integer from 2 to 5/);
+});
+
+test('#402 AC2: a misspelled key is refused', async () => {
+  await assertRejectsConfig((config) => { config.staleHour = 4; }, /unknown top-level key "staleHour"/);
+});
+
+test('#402 AC2: a refused value says WHAT, WHY and NEXT without claiming it decides merges', async () => {
+  await assertRejectsConfig(
+    (config) => { config.staleHours = 0; },
+    /WHAT: .+ WHY: (?!.*decides merges).+ NEXT: fix staleHours in \.github\/groundwork\/config\.json through a PR the owner reviews\./,
+  );
+});
+
+test('#402 AC3: locked tasks, unanswered questions and owner-only work are never stale', async () => {
+  if (!isControlRepo) return;
+  const section = await statusSection();
+  const rule = section.split('\n').find((line) => line.startsWith('- Never stale'));
+  assert.match(rule ?? '', /locked future tasks/);
+  assert.match(rule, /unanswered `needs-decision`/);
+  assert.match(rule, /only missing item is the owner/);
+  assert.match(section, /has no result while no check on the head is queued or running/);
+  assert.match(section, /A PR with a queued or running check is not dead work/);
+  assert.match(section, /issue N is closed while its PR is open.+`issue closed`.+owner action: reopen #N, or close the PR/);
+  assert.match(section, /`claim` refuses a closed issue/);
+  assert.match(
+    section,
+    /^- Sync: .+`git switch -c sync\/E origin\/epic\/E`, `W git merge origin\/main`, `W git push origin sync\/E`.+`W gh pr merge <PR> --merge`/m,
+  );
+});
+
+test('#402 AC4: the size:S and size:M labels keep their names and the one-of rule', async () => {
+  if (!isControlRepo) return;
+  const { labels } = JSON.parse(await readRepoFile('.github', 'groundwork', 'labels.json'));
+  const sizes = labels.map((label) => label.name).filter((name) => name === 'size:S' || name === 'size:M');
+  assert.deepEqual(sizes, ['size:S', 'size:M']);
+  assert.match(await readRepoFile('AGENTS.md'), /exactly one of `size:S` or `size:M`/);
+});
+
+test('#402 AC5: the control repo config loads every limit, the agent account and the Gate keys', async () => {
+  if (!isControlRepo) return;
+  const raw = JSON.parse(await readRepoFile('.github', 'groundwork', 'config.json'));
+  const config = await loadConfig({ root: realRoot });
+  assert.deepEqual(Object.keys(config.limits).sort(), Object.keys(fixtureConfig().limits).sort());
+  assert.equal(config.accounts.agent, raw.accounts.agent.toLowerCase());
+  for (const key of Object.keys(GATE_DEFAULTS).filter((name) => Object.hasOwn(raw, name))) {
+    assert.deepEqual(config[key], raw[key]);
+  }
+  for (const key of Object.keys(STATUS_DEFAULTS)) {
+    assert.ok(Object.hasOwn(raw, key), `config.json does not set ${key}`);
+    assert.equal(config[key], raw[key]);
+  }
+});
+
+test('#402 AC5: removing a legacy limit key is still refused', async () => {
+  for (const key of LEGACY_LIMIT_KEYS) {
+    await assertRejectsConfig((config) => { delete config.limits[key]; }, new RegExp(`limits\\.${key} must be`));
+  }
+});
+
+test('#402 AC6: every dead-work kind has a row with all five cells and a next step', async () => {
+  if (!isControlRepo) return;
+  const section = await statusSection();
+  assert.match(section, /Each row shows kind, age in hours, link, holder or evidence, and next step/);
+  const rows = section.split('\n')
+    .filter((line) => line.startsWith('| `'))
+    .map((line) => line.trim().split('|').slice(1, -1).map((cell) => cell.trim()));
+  assert.deepEqual(rows.map(([kind]) => kind), DEAD_WORK_KINDS.map((kind) => `\`${kind}\``));
+  for (const cells of rows) {
+    assert.equal(cells.length, 5);
+    assert.ok(cells.every(Boolean), `empty cell in ${cells[0]}`);
+    assert.match(cells[4], /`[^`]+`|chained merge and handover/);
+  }
+  const nextSteps = Object.fromEntries(rows.map((cells) => [cells[0], cells[4]]));
+  assert.match(nextSteps['`branch-without-pr`'], /gh pr create --draft .+--body-file <file>`, then `claim N`/);
+  assert.match(nextSteps['`stalled-pr`'], /gh pr ready <PR> --undo/);
+  assert.match(nextSteps['`approved-landing`'], /gh pr merge <PR> --auto --squash --subject "<title> \(#<PR>\)" --body/);
+});
+
+const TYPE_LABELS = { 'type:epic': 'Epic', 'type:feature': 'Feature', 'type:bug': 'Bug', 'type:chore': 'Chore', 'type:spike': 'Spike' };
+
+const withRawMapping = (mapping, extra = {}) => JSON.stringify({ ...fixtureConfig(), ...extra })
+  .replace(/}$/, `,"issueTypeLabels":${mapping}}`);
+
+test('#412 AC2: an old config stays without the key, and a valid or empty mapping is kept', async () => {
+  const old = await loadFixture({});
+  assert.equal(Object.hasOwn(old, 'issueTypeLabels'), false);
+  assert.equal(old.accounts.agent, 'acme-agent');
+  for (const issueTypeLabels of [TYPE_LABELS, {}]) {
+    assert.deepEqual(await loadFixture({ issueTypeLabels }), { ...fixtureConfig(), ...GATE_DEFAULTS, ...STATUS_DEFAULTS, issueTypeLabels });
+  }
+});
+
+test('#412 AC2: a non-object mapping, a wrong type and a blank or padded label are refused', async () => {
+  const problem = (text) => new RegExp(`WHAT: ${text}.+ NEXT: fix issueTypeLabels `);
+  await assertRejectsValues('issueTypeLabels', [null, [], 'Epic', 1, true], problem('issueTypeLabels must be an object'));
+  const types = ['epic', 'Task', null, 1, ['Epic']].map((type) => ({ 'type:x': type }));
+  await assertRejectsValues('issueTypeLabels', types, problem('.+"type:x" must map to one of Epic, Feature, Bug, Chore, Spike'));
+  const labels = ['', '  ', ' type:epic', 'type:epic '].map((label) => ({ [label]: 'Epic' }));
+  await assertRejectsValues('issueTypeLabels', labels, problem('.+non-blank, without spaces at an end'));
+});
+
+test('#412 AC2: two labels that differ only by case are refused', async () => {
+  await assertRejectsValues('issueTypeLabels', [{ 'type:epic': 'Epic', 'Type:Epic': 'Epic' }], /"Type:Epic" differs from another label only by case/);
+});
+
+test('#412 AC2: a label written twice in the file is refused, also with a JSON escape', async () => {
+  const mappings = ['{"type:epic":"Epic","type:epic":"Bug"}', '{"a}\\"{":"Bug", "type:epic" : "Epic",\n"type\\u003aepic":"Epic"}'];
+  for (const mapping of mappings) {
+    await withTempRoot({ 'config.json': withRawMapping(mapping) }, async (root) => {
+      await assert.rejects(loadConfig({ root }), /label "type:epic" is written twice.+NEXT: fix issueTypeLabels /);
+    });
+  }
+  const elsewhere = { labelActors: { 'type:epic': 'owner', issueTypeLabels: 'owner' } };
+  await withTempRoot({ 'config.json': withRawMapping('{"a}\\"{":"Bug","type:epic":"Epic"}', elsewhere) }, async (root) => {
+    assert.equal((await loadConfig({ root })).issueTypeLabels['type:epic'], 'Epic');
+  });
+});
+
+test('#412 AC3: the control repo config demonstrates the type:* mapping', async () => {
+  if (!isControlRepo) return;
+  assert.deepEqual((await loadConfig({ root: realRoot })).issueTypeLabels, TYPE_LABELS);
+});
+
+test('#412 AC2: a new project does not inherit the mapping', () => {
+  assert.deepEqual(withoutGroundworkOnlyKeys({ org: 'acme', issueTypeLabels: TYPE_LABELS }), { org: 'acme' });
 });

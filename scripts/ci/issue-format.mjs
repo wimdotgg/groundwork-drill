@@ -1,19 +1,21 @@
 import { pathToFileURL } from 'node:url';
+import { adoptionStateOf, readAdoption } from '../lib/adoption.mjs';
 import { runValidator } from '../lib/ci.mjs';
 import { apiPath } from '../lib/github.mjs';
-import { validateIssueSyntax } from '../lib/issue-model.mjs';
+import { IssueTypeError, resolveIssueType, validateIssueSyntax } from '../lib/issue-model.mjs';
 import { hasMarker } from '../lib/markdown.mjs';
 import { sameLogin } from '../lib/trust.mjs';
 
 /** @typedef {import('../lib/ci.mjs').ValidatorContext} ValidatorContext */
 /** @typedef {import('../lib/ci.mjs').ValidatorResult} ValidatorResult */
-/** @typedef {{ eventName: string, action: string, issue: { number: number|null, author: string, type: string|null, body: string, labels: string[] },
- *   markerCommentExists: boolean }} IssueFormatFacts   markerCommentExists is false without a read for skipped events */
+/** @typedef {{ eventName: string, action: string, issue: { number: number|null, author: string, type: string|null, body: string, labels: string[], typeConflict?: string },
+ *   markerCommentExists: boolean, checkedLabelEvent?: boolean, baselined?: true }} IssueFormatFacts   markerCommentExists is false without a read for skipped events */
 
 export const name = 'issue-format';
 
 const ISSUES_EVENT = 'issues';
 const HANDLED_ACTIONS = ['opened', 'edited', 'reopened', 'typed', 'untyped'];
+const LABEL_ACTIONS = ['labeled', 'unlabeled'];
 const BOT_LOGIN = 'github-actions[bot]';
 const MARKER = 'issue-format';
 const NEEDS_FORMAT_LABEL = 'needs-format';
@@ -22,8 +24,24 @@ const NO_ERRORS_BODY = 'No format errors.';
 const MAX_RENDERED_ERRORS = 20;
 const MAX_ERROR_LENGTH = 200;
 
-function isSkipped(eventName, action, author) {
-  return eventName !== ISSUES_EVENT || !HANDLED_ACTIONS.includes(action) || sameLogin(author, BOT_LOGIN);
+function isSkipped({ eventName, action, issue, checkedLabelEvent }) {
+  if (eventName !== ISSUES_EVENT || sameLogin(issue.author, BOT_LOGIN)) return true;
+  return !HANDLED_ACTIONS.includes(action) && !checkedLabelEvent;
+}
+
+// A label cannot change a native type, and needs-format is the result of the check itself.
+function isCheckedLabelEvent({ action, issue, label }) {
+  return LABEL_ACTIONS.includes(action) && !issue?.type && label?.name !== NEEDS_FORMAT_LABEL;
+}
+
+// Returned, not thrown: a skipped event must not fail on a conflict.
+function typeOf(raw, config) {
+  try {
+    return { type: resolveIssueType(raw, config) };
+  } catch (error) {
+    if (!(error instanceof IssueTypeError)) throw error;
+    return { type: null, typeConflict: error.message };
+  }
 }
 
 /**
@@ -36,13 +54,14 @@ export async function collect(ctx) {
   const issue = {
     number: raw.number ?? null,
     author: raw.user?.login ?? '',
-    type: raw.type?.name ?? null,
+    ...typeOf(raw, ctx.config),
     body: raw.body ?? '',
     labels: (raw.labels ?? []).map((label) => label.name),
   };
-  const facts = { eventName: ctx.eventName, action, issue, markerCommentExists: false };
-  if (isSkipped(ctx.eventName, action, issue.author)) return facts;
+  const facts = { eventName: ctx.eventName, action, issue, markerCommentExists: false, checkedLabelEvent: isCheckedLabelEvent(ctx.payload ?? {}) };
+  if (isSkipped(facts)) return facts;
   if (!Number.isInteger(issue.number)) throw new Error('issues payload has no issue.number');
+  if (adoptionStateOf(await readAdoption({ root: ctx.root }), raw) === 'baselined') return { ...facts, baselined: true };
   const comments = await ctx.client.paginate(apiPath(COMMENTS_PATH, { ...ctx.repo, number: issue.number }));
   facts.markerCommentExists = comments.some((comment) => sameLogin(comment.user?.login, BOT_LOGIN) && hasMarker(comment.body ?? '', MARKER));
   return facts;
@@ -79,10 +98,11 @@ function invalidResult(number, errors) {
  */
 export function evaluate(facts) {
   const { issue } = facts;
-  if (isSkipped(facts.eventName, facts.action, issue.author)) {
+  if (isSkipped(facts)) {
     return result('skip', `Nothing to check for ${facts.eventName} ${facts.action}.`);
   }
-  const validation = validateIssueSyntax({ type: issue.type, body: issue.body });
+  if (facts.baselined) return result('skip', `Issue ${issue.number} is in the adoption baseline.`);
+  const validation = issue.typeConflict ? { ok: false, errors: [issue.typeConflict] } : validateIssueSyntax({ type: issue.type, body: issue.body });
   if (!validation.ok) return invalidResult(issue.number, validation.errors);
   // Always clear: the payload labels can be stale, and applyActions tolerates a missing label (404).
   const actions = [{ kind: 'remove-label', number: issue.number, label: NEEDS_FORMAT_LABEL }];

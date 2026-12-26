@@ -7,7 +7,7 @@ import { collectInbox, formatOutput, isProtectedPath, parseArgs, parseProtectedP
 
 const root = repoRoot(import.meta.url);
 const configRoot = fileURLToPath(new URL('../lib/fixtures/config-root/', import.meta.url));
-const config = await loadConfig({ root: configRoot });
+const config = { ...await loadConfig({ root: configRoot }), legacyEpics: [10, 11, 12, 13, 50] };
 const repoRef = { owner: 'wimdotgg', repo: 'groundwork' };
 const BASE = '/repos/wimdotgg/groundwork';
 const HTML = 'https://github.com/wimdotgg/groundwork';
@@ -34,6 +34,7 @@ const alertTitle = (number) => `\`\`\`untrusted github-actions[bot]\n#${number} 
 function inboxClient(overrides = {}, options = {}) {
   const ok = (data) => ({ status: 200, data });
   return createFixtureClient({
+    [`GET ${BASE}/contents/.github%2Fgroundwork%2Fadoption.json`]: { status: 404, data: {} },
     [`GET ${BASE}/issues?per_page=100&state=open`]: ok([]),
     [`GET ${BASE}/pulls?per_page=100&state=open`]: ok([]),
     [`GET ${BASE}/actions/runs?per_page=100&status=waiting`]: ok({ total_count: 0, workflow_runs: [] }),
@@ -167,6 +168,15 @@ test('lists runs waiting on a production or admin approval', async () => {
   ]);
 });
 
+test('#403: when several sections fail, the first one in order names the error, not the fastest', async () => {
+  const paginate = async (path) => {
+    const isSlow = path.endsWith('/pulls');
+    await new Promise((resolve) => { setTimeout(resolve, isSlow ? 20 : 0); });
+    throw new GitHubError(isSlow ? 'slow' : 'fast');
+  };
+  await assert.rejects(collectInbox({ client: { paginate }, repoRef, config, root, openIssues: async () => [] }), /^GitHubError: slow$/);
+});
+
 test('lists open issues authored by github-actions[bot] as alerts', async () => {
   const sections = await collect(inboxClient({
     [`GET ${BASE}/issues?per_page=100&state=open`]: { status: 200, data: [
@@ -184,7 +194,7 @@ function orphanClient(openPulls = [], options = {}) {
     [`GET ${BASE}/git/matching-refs/heads/issue/?per_page=100`]: { status: 200, data: [
       { ref: 'refs/heads/issue/60' }, { ref: 'refs/heads/issue/61' },
     ] },
-    [`GET ${own}`]: { status: 200, data: issue(60, { type: { name: 'Feature' }, state: 'open', body: '' }) },
+    [`GET ${own}`]: { status: 200, data: options.claimed ?? issue(60, { type: { name: 'Feature' }, state: 'open', body: '' }) },
     [`GET ${own}/timeline?per_page=100`]: { status: 200, data: [] },
     [`GET ${own}/parent`]: { status: 404, data: {} },
     [`GET ${own}/dependencies/blocked_by?per_page=100`]: { status: 200, data: [] },
@@ -195,6 +205,7 @@ function orphanClient(openPulls = [], options = {}) {
       number: 960, state: 'closed', draft: true, head: { ref: 'issue/60', repo: { full_name: 'wimdotgg/groundwork' } }, created_at: LONG_AGO, body: '',
     }] },
     [`GET ${BASE}/issues/960/comments?per_page=100`]: { status: 200, data: [] },
+    ...options.routes,
   };
   for (const openPull of openPulls) {
     routes[`GET ${BASE}/pulls/${openPull.number}/files?per_page=100`] = { status: 200, data: [] };
@@ -448,4 +459,79 @@ test('--json keeps the shape and carries the untrusted-reports key', async () =>
   assert.deepEqual(Object.keys(json), ['ok', 'empty', 'sections']);
   assert.equal(json.empty, false);
   assert.equal(json.sections.at(-1).key, 'untrusted-reports');
+});
+
+const labelConfig = { ...config, issueTypeLabels: Object.fromEntries(['Epic', 'Feature', 'Bug', 'Chore', 'Spike'].map((type) => [`type:${type.toLowerCase()}`, type])) };
+const collectLabelled = (client) => collectInbox({ client, repoRef, config: labelConfig, root });
+const typed = (number, names, extra = {}) => issue(number, { type: null, labels: names.map((name) => ({ name })), ...extra });
+
+test('#413 AC4: native and label-mapped epics list the same; a label conflict is listed with the reason', async () => {
+  const epics = [[10, []], [11, ['accepted'], OWNER], [12, ['accepted'], 'stranger'], [13, [], undefined, { user: { login: 'stranger' } }]];
+  const timelines = Object.fromEntries([...epics, [14], [15]].map(([number, , actor]) => [`GET ${BASE}/issues/${number}/timeline?per_page=100`,
+    { status: 200, data: actor ? [{ event: 'labeled', label: { name: 'accepted' }, actor: { login: actor }, created_at: LONG_AGO }] : [] }]));
+  const list = async (data, run) => sectionOf(await run(inboxClient({
+    [`GET ${BASE}/issues?per_page=100&state=open`]: { status: 200, data }, ...timelines,
+  })), 'proposed-epics').items;
+  const native = epics.map(([number, names, , extra]) => typed(number, names, { type: { name: 'Epic' }, ...extra }));
+  const labelled = epics.map(([number, names, , extra]) => typed(number, [...names, 'type:epic'], extra));
+  const expected = await list(native, collect);
+  assert.deepEqual(expected.map((item) => item.title), ['#10 issue 10', '#12 issue 12', '```untrusted stranger\n#13 issue 13\n```']);
+  assert.deepEqual(await list(native, collectLabelled), expected);
+  assert.deepEqual(await list(labelled, collectLabelled), expected);
+  const [conflict, ...others] = await list([typed(14, ['type:epic', 'type:bug']), typed(15, ['type:epic'], { type: { name: 'Task' } })], collectLabelled);
+  assert.deepEqual([conflict.title, others], ['#14 issue 14', []]);
+  assert.match(conflict.detail, /issue #14 has type labels type:epic, type:bug; .+keep exactly one/);
+});
+
+test('#413 AC4: a claimed issue with a type conflict is shown with the reason and the inbox goes on', async () => {
+  const [item] = sectionOf(await collectLabelled(orphanClient([], { claimed: typed(60, ['type:epic', 'type:bug']) })), 'orphaned-claims').items;
+  assert.equal(item.title, '#60 issue 60');
+  assert.match(item.detail, /issue #60 has type labels type:epic, type:bug; /);
+});
+
+test('#398 AC5: an unlisted Epic is listed with its plan step, a listed one by its label, and no other section changes', async () => {
+  const ok = (data) => ({ status: 200, data });
+  const epic = (number, names = []) => issue(number, { type: { name: 'Epic' }, labels: names.map((name) => ({ name })) });
+  const plan = (number, merged_at) => pull(number, { state: merged_at ? 'closed' : 'open', merged_at, base: { ref: 'epic/70' }, head: { ...pull(number).head, ref: 'plan/70' } });
+  const file = (ref, text) => ({ [`GET ${BASE}/contents/docs%2Fplans%2F70.md?ref=${ref}`]: ok({ sha: text, encoding: 'base64', content: Buffer.from(text).toString('base64') }) });
+  const [approved, open] = [plan(90, LONG_AGO), plan(91, null)];
+  const cases = [[[], /^open a plan\/70 PR/], [[open], /^the owner approves .*#91/], [[approved], null], [[approved, open], /^the owner approves .*#91/]];
+  for (const [pulls, step] of cases) {
+    const [{ items }, ...others] = await collect(inboxClient({
+      [`GET ${BASE}/issues?per_page=100&state=open`]: ok([epic(10), epic(11, ['accepted']), epic(70, ['accepted'])]),
+      [`GET ${BASE}/issues/10/timeline?per_page=100`]: ok([]),
+      [`GET ${BASE}/issues/11/timeline?per_page=100`]: ok([{ event: 'labeled', label: { name: 'accepted' }, actor: { login: OWNER }, created_at: LONG_AGO }]),
+      [`GET ${BASE}/pulls?head=wimdotgg:plan/70&per_page=100&state=all`]: ok(pulls),
+      [`GET ${BASE}/pulls/90/reviews?per_page=100`]: ok([{ state: 'APPROVED', commit_id: 'head90', submitted_at: LONG_AGO, user: { login: OWNER } }]),
+      [`GET ${BASE}/pulls/91/reviews?per_page=100`]: ok([]), ...file('epic/70', '- a\n- b'), ...file('head90', '- a\n- b'), ...file('head91', '- b\n- a'),
+    }));
+    assert.deepEqual(items.map(({ title }) => title), ['#10 issue 10', ...(step ? ['#70 issue 70'] : [])]);
+    assert.equal(items[0].detail, undefined);
+    if (step) assert.match(items[1].detail, step);
+    assert.ok(others.every((section) => section.items.length === 0 && !section.unreadable));
+  }
+});
+
+test('#573 AC3: a baselined Epic waits for nobody, and the branch of a baselined issue is not listed for deletion', async () => {
+  const manifest = JSON.stringify({ schemaVersion: 1, adoptedAt: '2026-02-01T00:00:00Z', issues: [{ number: 60 }, { number: 70 }] });
+  const contents = { status: 200, data: { encoding: 'base64', content: Buffer.from(manifest).toString('base64') } };
+  const baseline = { [`GET ${BASE}/contents/.github%2Fgroundwork%2Fadoption.json`]: contents };
+  const orphans = sectionOf(await collect(orphanClient([], { routes: baseline })), 'orphaned-claims');
+  assert.deepEqual(orphans.items, []);
+  const epics = { [`GET ${BASE}/issues?per_page=100&state=open`]: { status: 200, data: [issue(70, { type: { name: 'Epic' } })] }, ...baseline };
+  assert.deepEqual(sectionOf(await collect(inboxClient(epics)), 'proposed-epics').items, []);
+});
+
+test('#573 AC3: a baseline the token cannot read marks its section unreadable, and an outage stays a GitHubError', async () => {
+  const contents = (status) => ({ [`GET ${BASE}/contents/.github%2Fgroundwork%2Fadoption.json`]: { status, data: {} } });
+  const forbidden = sectionOf(await collect(orphanClient([], { routes: contents(403) })), 'orphaned-claims');
+  assert.match(forbidden.unreadable, /adoption\.json could not be read from the default branch/);
+  await assert.rejects(collect(orphanClient([], { routes: contents(500) })),
+    (error) => error instanceof GitHubError && error.name === 'AdoptionError' && error.status === 500 && error.method === 'GET');
+});
+
+test('#573 AC4: a Reported in line in the old text of a picked-up task does not link', async () => {
+  const body = '<!-- groundwork:picked-up -->\n## Scope\nx\n\n## Original text\n## Context\n- Reported in #150\n';
+  const sections = await collect(reportsClient([report(150)], { 150: [mention({ number: 903, body })] }));
+  assert.deepEqual(reportTitles(sections), [reportTitle(150)]);
 });

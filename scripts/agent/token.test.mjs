@@ -81,16 +81,117 @@ test('createAppJwt: RS256, client ID as issuer, verifiable signature, key never 
   assert.throws(() => createAppJwt({ clientId: 'Iv1', privateKey: 'secret-ish' }), (error) => !error.message.includes('secret-ish'));
 });
 
-test('mintInstallationToken: org installation lookup, then token; failures are one line', async () => {
-  const calls = [];
-  const client = createFixtureClient({
-    'GET /orgs/acme/installation': { status: 200, data: { id: 7 } },
-    'POST /app/installations/7/access_tokens': { status: 201, data: { token: 'ghs_x' } },
-  }, { onCall: (record) => calls.push(`${record.method} ${record.path}`) });
-  assert.equal(await mintInstallationToken(client, 'acme'), 'ghs_x');
-  assert.deepEqual(calls, ['GET /orgs/acme/installation', 'POST /app/installations/7/access_tokens']);
-  const noInstallation = createFixtureClient({ 'GET /orgs/acme/installation': { status: 200, data: {} } });
-  await assert.rejects(mintInstallationToken(noInstallation, 'acme'), /acme has no installation/);
+const installationRoutes = (owner, data = { id: 7, account: { login: owner } }, status = 200) => ({
+  [`GET /repos/${owner}/repo/installation`]: { status, data },
+  'POST /app/installations/7/access_tokens': { status: 201, data: { token: 'ghs_x' } },
+});
+
+test('mintInstallationToken: organization and personal repositories use the repository installation', async () => {
+  for (const owner of ['Acme-Org', 'some-person']) {
+    const calls = [];
+    const client = createFixtureClient(installationRoutes(owner, { id: 7, account: { login: owner.toLowerCase() } }),
+      { onCall: (record) => calls.push(`${record.method} ${record.path}`) });
+    assert.equal(await mintInstallationToken(client, { owner, repo: 'repo' }), 'ghs_x');
+    assert.deepEqual(calls, [`GET /repos/${owner}/repo/installation`, 'POST /app/installations/7/access_tokens']);
+  }
+});
+
+test('mintInstallationToken: failures are one line naming the repository and the next action', async () => {
+  const install = (problem) => new RegExp(`^token: acme/repo: .*${problem}.*install the agent App on acme with access to repo, then rerun$`);
+  const moved = /^token: acme\/repo: .*update the origin remote or GITHUB_REPOSITORY$/;
+  const denied = { message: 'Not\nallowed' };
+  const post = (status, data) => ({ ...installationRoutes('acme'), 'POST /app/installations/7/access_tokens': { status, data } });
+  const cases = [
+    [installationRoutes('acme', denied, 403), install('403 Not allowed')],
+    [installationRoutes('acme', { message: 'Not Found' }, 404), install('404 Not Found')],
+    [installationRoutes('acme', {}), install('200')],
+    [installationRoutes('acme', { id: '7', account: { login: 'acme' } }), install('200')],
+    [installationRoutes('acme', { id: 7, account: { login: 'other' } }), moved],
+    [installationRoutes('acme', { id: 7 }), moved],
+    [post(403, denied), install('403 Not allowed')],
+    [post(404, {}), install('404')],
+    [post(201, {}), install('201')],
+    [installationRoutes('acme', { message: 'Bad credentials' }, 401), /401 Bad credentials/],
+  ];
+  for (const [routes, expected] of cases) {
+    const calls = [];
+    const client = createFixtureClient(routes, { onCall: (record) => calls.push(record.method) });
+    await assert.rejects(mintInstallationToken(client, { owner: 'acme', repo: 'repo' }), (error) => expected.test(error.message));
+    if (expected === moved) assert.deepEqual(calls, ['GET']);
+  }
+});
+
+const git = (cwd, ...args) => assert.equal(spawnSync('git', args, { cwd }).status, 0, args.join(' '));
+
+async function withCheckout(run) {
+  const directory = await mkdtemp(path.join(tmpdir(), 'token-origin-'));
+  const env = { ...process.env, GIT_CONFIG_GLOBAL: path.join(directory, 'none'), GIT_CONFIG_NOSYSTEM: '1' };
+  delete env.GITHUB_REPOSITORY;
+  try {
+    git(directory, 'init', '-q');
+    await run({ root: directory, env });
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+}
+
+test('resolveRepository: GITHUB_REPOSITORY wins and is validated', async () => {
+  const resolve = (value) => tokenModule.resolveRepository({ env: { GITHUB_REPOSITORY: value }, root: 'unused' });
+  assert.deepEqual(await resolve('Some-Person/my.repo_1'), { owner: 'Some-Person', repo: 'my.repo_1' });
+  for (const value of ['acme', 'acme/repo/extra', '../repo', 'acme/..', 'acme/.', 'ac_me/repo', 'ac.me/repo']) {
+    await assert.rejects(resolve(value), /^GitHubError: token: GITHUB_REPOSITORY must be <owner>\/<repo>; correct or unset it$/, value);
+  }
+});
+
+test('resolveRepository: accepts github.com origins and refuses the rest without echoing them', async () => {
+  await withCheckout(async (checkout) => {
+    git(checkout.root, 'remote', 'add', 'origin', 'https://github.com/acme/repo');
+    const accepted = [
+      'https://github.com/acme/repo', 'https://GitHub.com/acme/repo.git', 'https://github.com/acme/repo/',
+      'https://user:s3cret@github.com/acme/repo.git/', 'git@github.com:acme/repo', 'git@github.com:acme/repo.git',
+      'ssh://git@github.com/acme/repo', 'ssh://git@github.com:22/acme/repo.git', 'ssh://git@ssh.github.com:443/acme/repo.git',
+      'https://github.com:443/acme/repo.git', 'git@github.com:acme/repo.git/', 'ssh://git@github.com/acme/repo.git/', 'ssh://git@ssh.github.com:443/acme/repo/',
+    ];
+    for (const url of accepted) {
+      git(checkout.root, 'config', 'remote.origin.url', url);
+      assert.deepEqual(await tokenModule.resolveRepository(checkout), { owner: 'acme', repo: 'repo' }, url);
+    }
+    const refused = [
+      'http://github.com/acme/repo', 'https://github.com.evil.test/acme/repo', 'https://evil.test/github.com/acme/repo', 'https://github.com@evil.test/acme/repo',
+      'https://user:s3cret@gitlab.com/acme/repo', 'https://github.com/acme', 'https://github.com/acme/repo/extra', 'https://github.com/acme/repo?x=1',
+      'https://github.com/acme/repo#x', 'https://github.com/acme/..', 'https://github.com/ac_me/repo', 'git@evil.test:acme/repo', 'git@github.com:/acme/repo',
+      'ssh://git@ssh.github.com/acme/repo', 'ssh://git@github.com:443/acme/repo', 'ssh://s3cret@github.com/acme/repo',
+      'https://github.com:8443/acme/repo', 'https://github.com:443@evil.test/acme/repo', 'git@github.com:acme/repo//', 'ssh://git@github.com/acme/repo.git/extra',
+      'https://evil.test\\@github.com/acme/repo', 'https://evil.test\\@github.com:443/acme/repo',
+    ];
+    for (const url of refused) {
+      git(checkout.root, 'config', 'remote.origin.url', url);
+      await assert.rejects(tokenModule.resolveRepository(checkout),
+        (error) => /^token: origin is not .*set GITHUB_REPOSITORY=<owner>\/<repo>$/.test(error.message) && !error.message.includes('s3cret'), url);
+    }
+    // The variables git exports to a credential helper must not redirect the lookup.
+    git(checkout.root, 'config', 'remote.origin.url', accepted[0]);
+    await withCheckout(async (other) => {
+      git(other.root, 'remote', 'add', 'origin', 'https://github.com/other/other');
+      const gitDir = path.join(other.root, '.git');
+      const env = { ...checkout.env, GIT_DIR: gitDir, GIT_COMMON_DIR: gitDir, GIT_WORK_TREE: other.root,
+        GIT_CONFIG_PARAMETERS: "'remote.origin.url=https://github.com/other/other'",
+        GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'url.https://github.com/other/.insteadOf', GIT_CONFIG_VALUE_0: 'https://github.com/acme/' };
+      assert.deepEqual(await tokenModule.resolveRepository({ ...checkout, env }), { owner: 'acme', repo: 'repo' });
+    });
+  });
+});
+
+test('resolveRepository: no origin or no git is one line with the next action', async () => {
+  await withCheckout(async (checkout) => {
+    const expected = /^GitHubError: token: cannot read the origin remote; add it, or set GITHUB_REPOSITORY=<owner>\/<repo>$/;
+    await assert.rejects(tokenModule.resolveRepository(checkout), expected);
+    await assert.rejects(tokenModule.resolveRepository({ ...checkout, env: { PATH: checkout.root } }), expected);
+  });
+});
+
+test('CODEOWNERS protects the token wrapper', async () => {
+  assert.match(await readFile(path.join(ROOT, '.github/CODEOWNERS'), 'utf8'), /^\/scripts\/agent\/token\* +@\S+\r?$/m);
 });
 
 test('fetchBotUserId: reads the bot user id', async () => {
@@ -110,7 +211,9 @@ const AUTO = ['node', 'scripts/agent/checkpoint.mjs', '--auto'];
 const HOOK_COMMAND = 'node scripts/agent/token.mjs exec -- node scripts/agent/checkpoint.mjs --auto';
 const CREDENTIAL_ERROR = 'token: set GROUNDWORK_AGENT_CLIENT_ID to the App client ID\n';
 
-async function runToken(args, configure) {
+const runToken = (args, configure) => runWrapper(['exec', '--', ...args], configure);
+
+async function runWrapper(argv, configure, script = TOKEN_SCRIPT) {
   const directory = await mkdtemp(path.join(tmpdir(), 'token-wrapper-'));
   const childFile = path.join(directory, 'child');
   const fetchFile = path.join(directory, 'fetch');
@@ -120,7 +223,8 @@ async function runToken(args, configure) {
     globalThis.fetch = async (input) => {
       appendFileSync(${JSON.stringify(fetchFile)}, String(input) + '\\n');
       const pathname = new URL(input).pathname;
-      const data = pathname.endsWith('/installation') ? { id: 7 } : pathname.endsWith('/access_tokens') ? { token: 'test' } : { id: 42 };
+      const installation = { id: 7, account: { login: pathname.split('/')[2] } };
+      const data = pathname.endsWith('/installation') ? installation : pathname.endsWith('/access_tokens') ? { token: 'test' } : { id: 42 };
       return new Response(JSON.stringify(data), { status: 200, headers: { 'content-type': 'application/json' } });
     };`;
   await writeFile(recorder, stub);
@@ -130,7 +234,7 @@ async function runToken(args, configure) {
   };
   if (process.platform === 'win32') env.SystemRoot = process.env.SystemRoot;
   try {
-    const result = spawnSync(process.execPath, [TOKEN_SCRIPT, 'exec', '--', ...args], { cwd: ROOT, env, encoding: 'utf8', timeout: 15_000 });
+    const result = spawnSync(process.execPath, [script, ...argv], { cwd: ROOT, env, encoding: 'utf8', timeout: 15_000 });
     const fetches = existsSync(fetchFile) ? (await readFile(fetchFile, 'utf8')).trim().split('\n') : [];
     return { result, child: existsSync(childFile), fetches };
   } finally {
@@ -195,12 +299,45 @@ test('exact automatic checkpoint with usable credentials still runs', async () =
   const { result, child, fetches } = await runToken(AUTO, async (directory) => {
     const keyFile = path.join(directory, 'test-key.pem');
     await writeFile(keyFile, privateKey, { mode: 0o600 });
-    return { GROUNDWORK_AGENT_CLIENT_ID: 'Iv1', GROUNDWORK_AGENT_KEY_FILE: keyFile };
+    return { GROUNDWORK_AGENT_CLIENT_ID: 'Iv1', GROUNDWORK_AGENT_KEY_FILE: keyFile, GITHUB_REPOSITORY: 'some-person/project' };
   });
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, /checkpoint skipped: no session id/);
   assert.equal(child, true);
   assert.equal(fetches.length, 3);
+  assert.equal(fetches[0], 'https://api.github.com/repos/some-person/project/installation');
+});
+
+async function usableCredentials(directory) {
+  const keyFile = path.join(directory, 'test-key.pem');
+  await writeFile(keyFile, privateKey, { mode: 0o600 });
+  return { GROUNDWORK_AGENT_CLIENT_ID: 'Iv1', GROUNDWORK_AGENT_KEY_FILE: keyFile };
+}
+
+test('credential get uses the same repository', async () => {
+  const { result, fetches } = await runWrapper(['credential', 'get'],
+    async (directory) => ({ ...await usableCredentials(directory), GITHUB_REPOSITORY: 'some-person/project' }));
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, credentialOutput('get', 'test'));
+  assert.equal(fetches[0], 'https://api.github.com/repos/some-person/project/installation');
+});
+
+test('the wrapper takes origin and the setup hint from its own checkout, not the cwd', async () => {
+  await withCheckout(async ({ root }) => {
+    for (const name of ['scripts/agent', 'scripts/lib', '.github/groundwork']) await mkdir(path.join(root, name), { recursive: true });
+    for (const file of ['scripts/agent/token.mjs', 'scripts/lib/github.mjs', 'scripts/lib/config.mjs']) {
+      await writeFile(path.join(root, file), await readFile(path.join(ROOT, file)));
+    }
+    const config = JSON.parse(await readFile(path.join(ROOT, '.github/groundwork/config.json'), 'utf8'));
+    await writeFile(path.join(root, '.github/groundwork/config.json'), JSON.stringify({ ...config, org: 'fixture-org' }));
+    git(root, 'remote', 'add', 'origin', 'git@github.com:fixture-org/fixture-repo.git');
+    const script = path.join(root, 'scripts/agent/token.mjs');
+    const skipped = await runWrapper(['exec', '--', ...AUTO], undefined, script);
+    assert.ok(skipped.result.stdout.includes(`see https://github.com/fixture-org/${config.controlRepo}/blob/main/docs/setup.md`), skipped.result.stdout);
+    const found = await runWrapper(['credential', 'get'], async (directory) => ({ ...await usableCredentials(directory), PATH: process.env.PATH }), script);
+    assert.equal(found.result.status, 0, found.result.stderr);
+    assert.equal(found.fetches[0], 'https://api.github.com/repos/fixture-org/fixture-repo/installation');
+  });
 });
 
 test('credential source configuration distinguishes absence from an access failure', () => {

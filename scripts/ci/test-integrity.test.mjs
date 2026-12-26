@@ -255,3 +255,48 @@ for (const [label, patch] of [
 ]) {
   test(`${label} masking stays below quadratic`, () => assertFinishes(label, patch));
 }
+
+const OMITTED = 'patch omitted by GitHub, cannot verify';
+
+function omitted(overrides, validLabels = []) {
+  const file = { filename: TEST_FILE, previousFilename: null, status: 'modified', additions: 0, deletions: 9, patch: null, patchSource: 'github', ...overrides };
+  return evaluate({ eventName: 'pull_request', validLabels, files: [file] }, config);
+}
+
+for (const [label, overrides] of [
+  ['modified test file -9', {}],
+  ['modified threshold file -9', { filename: 'vitest.config.ts' }],
+  ['renamed test to test with deletions', { filename: 'scripts/b.test.mjs', previousFilename: TEST_FILE, status: 'renamed' }],
+  ['test file with one addition and many deletions', { additions: 1, deletions: 500 }],
+  ['modified add-only file', { filename: 'src/a.mjs', additions: 9, deletions: 0 }],
+]) {
+  test(`omitted patch: ${label} fails`, () => {
+    const result = omitted(overrides);
+    assert.equal(result.conclusion, 'fail');
+    assert.equal(result.errors.length, 1);
+    assert.ok(result.errors[0].includes(OMITTED), result.errors[0]);
+  });
+}
+
+test('omitted patch: message says what, why and next', () => {
+  const [error] = omitted({ additions: 1 }).errors;
+  assert.ok(error?.startsWith(`${TEST_FILE}: ${OMITTED} (+1 -9).`), error);
+  assert.match(error, /file's change or the whole PR is too large, so the check cannot see which lines changed/);
+  assert.match(error, /Split the change over smaller PRs until GitHub shows the diff, or ask the owner for the integrity-exception label/);
+});
+
+test('omitted patch: integrity-exception turns the deletions failure into a warning', () => {
+  const result = omitted({}, ['integrity-exception']);
+  assert.equal(result.conclusion, 'pass');
+  assert.equal(result.warnings.length, 1);
+  assert.ok(result.warnings[0].includes(OMITTED), result.warnings[0]);
+});
+
+for (const [label, overrides] of [
+  ['pure rename test to test', { filename: 'scripts/b.test.mjs', previousFilename: TEST_FILE, status: 'renamed', deletions: 0 }],
+  ['binary fixture with no line counts', { filename: 'scripts/fixtures/logo.png', deletions: 0 }],
+  ['non-guarded file with deletions', { filename: 'src/a.mjs' }],
+  ['added test file read from content', { status: 'added', additions: 1, deletions: 0, patch: "@@ -0,0 +1,1 @@\n+test('a', run);", patchSource: 'content' }],
+]) {
+  test(`omitted patch: ${label} passes`, () => assert.equal(omitted(overrides).conclusion, 'pass'));
+}

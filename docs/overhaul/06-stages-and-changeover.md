@@ -1,18 +1,18 @@
 # Context part 06: Stages and changeover
-This document defines the 12 approved overhaul stages (`S0` through `S6D`), the 95 tasks (six not planned), stage locks, transition bridges (`B1` through `B35`), changeover rules, stop/finish procedures, and baseline module disposition agreed on 2026-12-22.
+This document defines the 12 approved overhaul stages (`S0` through `S6D`), the 105 tasks (six not planned), stage locks, transition bridges (`B1` through `B35`), changeover rules, stop/finish procedures, and baseline module disposition agreed on 2026-12-22.
 
 ## Approved scope and epic shape
 
-The owner approved the entire overhaul plan (`S0` through `S6D`) on 2026-12-22: **1 Epic, 12 stage issues, and 95 tasks (108 issues total)**. Six tasks are not planned. Depth 3 is allowed because the Epic has more than 12 tasks.
+The owner approved the entire overhaul plan (`S0` through `S6D`) on 2026-12-22: **1 Epic, 12 stage issues, and 95 tasks (108 issues total)**, now 105 tasks and 118 issues since #464, #467, #477, #480, #481, #484, #485, #488, #489 and #491 (2026-12-25T21:59Z). Six tasks are not planned. Depth 3 is allowed because the Epic has more than 12 tasks.
 
 The collecting branch is `epic/334`. The task tables below are historical, including their `Lands on` and `Blocked by` columns: every task collects on `epic/334` except `#426`, which lands on `main` before the conversion, and `#440`, which lands on `main` at the end. Live issues give current blockers and scope. `epic/339`, `epic/340`, `epic/342`, `epic/343` and `epic/344` in the tables below were planned and never created.
-`S2-8` (#368), `S3-LD` (#378), `S4A-6` (#386), `S5-LD` (#407), `S6A-LD` (#417) and `S6D-10` (#439) are not planned. Their rows record the replaced plan; do not claim them or create another collecting branch.
+`S2-8` (#368), `S3-LD` (#378), `S4A-6` (#386), `S5-LD` (#407), `S6A-LD` (#417) and `S6D-10` (#439) are not planned. Their rows record the replaced plan; do not claim them or create another collecting branch. The id `S4A-6` is used twice: without a number it means #386, and the Bug `S4A-6` (#480) is always named with its number.
 `S0-3` (#442, claim base) joins stage 0; `S4A-LD` (#389) moved to 6B as `S6B-A`, the live activation; `S4B-9` (#397) moved to 6D after #389.
 
-**Identifier legend:** `S0`–`S6D` name the 12 stages (and `<stage>-<n>`, `<stage>-G` gate, `<stage>-P` probe, `<stage>-LD` landing, `<stage>-C` closing, `<stage>-F` final task); a stage branch is named `epic/<stage issue number>`, for example `epic/339` for stage 3. `E1`–`E10` are this Epic's success criteria; `B1`–`B35` are rule-transition bridges; `A1`–`A19` are live platform probes (Context part 07); `D1`–`D5` and `Q1`–`Q7` are owner roadmap decisions and design questions (Context parts 01 and 02); `K1`–`K2`, `C1`–`C12`, and `SS-1`–`SS-8` are baseline defects, and `RE1`–`RE12` are baseline review issues (Context part 08); `D7` is the current spec decision requiring PRs to target `main`.
+**Identifier legend:** `S0`–`S6D` name the 12 stages (and `<stage>-<n>`, `<stage>-G` gate, `<stage>-P` probe, `<stage>-LD` landing, `<stage>-C` closing, `<stage>-F` final task); stage branches were dropped on 2026-12-23. `E1`–`E10` are this Epic's success criteria; `B1`–`B35` are rule-transition bridges; `A1`–`A19` are live platform probes (Context part 07); `D1`–`D5` and `Q1`–`Q7` are owner roadmap decisions and design questions (Context parts 01 and 02); `K1`–`K2`, `C1`–`C12`, and `SS-1`–`SS-8` are baseline defects, and `RE1`–`RE12` are baseline review issues (Context part 08); `D7` is the current spec decision requiring PRs to target `main`.
 
 - **Stage issue type:** `Feature` (from `.github/groundwork/templates/feature.md`), never `Epic` (`next` stops walking at nested Epics, and `inbox` would list every stage under epics awaiting acceptance). No `size:*` label goes on a stage issue.
-- **Task types:** `Feature`, `Bug`, or `Chore`. No `Spike` is used in this Epic because `release --merged` requires a Spike's direct parent to be an `Epic` until `S2-5` updates that check.
+- **Task types:** `Feature`, `Bug`, `Chore` or `Spike`. `release --merged` accepts a standalone Spike or one with any Epic ancestor; it requires the Spike's decision record and appends the dated `## Decisions` line only when a nearest Epic exists.
 - **Stage order:** `S0 -> S1A -> S1B -> S2 -> S3 -> S4A -> S4B -> S5 -> S6A -> S6B -> S6C -> S6D`.
 - **Stage closing:** the session that merges the closing task runs `node scripts/agent/token.mjs exec -- gh issue close <stage> --reason completed` right after `release.mjs --merged`. The next gate verifies it and closes it if missed. The closing task gets one second-agent review of the stage's whole diff before it merges. Never close a stage issue early (`next` skips children of closed issues). `#427` is the exception: its PR merge closes stage 6B, but `#427` stays open until its release is published.
 
@@ -90,7 +90,7 @@ CI validators run from the PR base commit, so a PR is judged by existing base ru
 | `B19` | Config keys | `S4A-1`, `S5-1`, `S6B-3`, `S6D-8`, `S6D-F` | Unknown/missing key breaks config loader | `S4A-1` accepts old and new; keys leave config before loader; `accounts.agent` never changes; `S6D-8` removes `apps.admin` and `app:admin` together; `S6D-F` removes `legacyEpics` from config and loader | `S4A-1`, `S6B-3`, `S6D-8`, `S6D-F` |
 | `B20` | Settings keys | `S4B-8`, `S6B-1`, `S6B-3` | `settings-plan` reads PR settings with base loader | Land loader support one PR before new key (`S6B-1` before `S6B-3`) | `S6B-1` |
 | `B21` | Scripts run from worktree | `S2-2`, `S2-5`, `S4B-10`, `S6D-1` | Stale worktree uses old claim/check scripts | Always `git fetch`, then merge `origin/epic/334`, before claim/resume/ready | `S0-1`, all gates |
-| `B22` | `next` API call load | Epic size (95 tasks, 6 not planned) | ~11 calls per task risks API budget without retry | `S1A-3` skips blocked tasks from list payload; until then use `claim N` from the Epic | `S1A-3` |
+| `B22` | `next` API call load | Epic size (105 tasks, 6 not planned) | ~11 calls per task risks API budget without retry | `S1A-3` skips blocked tasks from list payload; until then use `claim N` from the Epic | `S1A-3` |
 | `B23` | `release --decision` | `S1A-2` | Never checks/sets `needs-decision` label | Refuse with next step if issue lacks `needs-decision` | `S1A-2` |
 | `B24` | Actions policy (`K2`) | `S1B-K2`, `S2-C` | Full settings sync could overwrite manual policy | Policy-as-code lands in `S1B-K2` before the `S2-C` drill import and the live apply in `#389`; read back after each | `S1B-K2`, `S2-C` |
 | `B25` | Edit hook (`S1B-H`) | `S1B-H` | Could block workers or probe notes | Allow on `issue/N`, `epic/N`, `plan/N`, `sync/N`, ignored paths, and outside repo; fail open with warning | `S1B-H` |
@@ -105,7 +105,7 @@ CI validators run from the PR base commit, so a PR is judged by existing base ru
 | `B34` | Landing lock | `S2-9`, `S4A-6` | A landing closes while sibling work remains open | `-LD` follows the branch tasks; `-C` follows `-LD`; the next stage follows `-C`; a landing closes only an open, unblocked leaf that blocks every other open stage task. Dropped 2026-12-23 with the stage branches | Every `-LD`, `S2-9`, `S4A-6` |
 | `B35` | Landing PR lifecycle | `S2-8`, `S2-9` | A landing is drafted, leased, or lost after a branch child merges | Landing PR is ready with no lease; `claim` and `release --decision` print the next step without changing it; `resolve-thread` accepts it; branch children close through `release --merged` and are not offered while open. Dropped 2026-12-23 with the stage branches | `S2-8` |
 
-## Stage breakdown and 95-task index (6 not planned)
+## Stage breakdown and 105-task index (6 not planned)
 
 Line numbers in `Touches` (`X*` expands to `X.mjs` and `X.test.mjs`) are estimated changed lines; `!` marks PRs exceeding 400 lines that require an exception.
 
@@ -170,7 +170,7 @@ Line numbers in `Touches` (`X*` expands to `X.mjs` and `X.test.mjs`) are estimat
 - **Interim trade-off (`D5 = A`, accepted by owner):** Until Stage 4 introduces keeper Gate, `epic/*` workflows run from the epic head and `.github/` changes rely on the owner's landing review.
 - **Owner steps:** sitting for `S2-P` (disposable repos + two test Apps, 7 steps). No child approvals; the closing task gets one second-agent review of the whole stage. In `S2-C`, in the drill repository, export rulesets, run `check`, import `main.json` and `epic-branches.json`, set repository options by hand, read back `allow_merge_commit: true`, squash-only `main`, `epic/*` and K2, and accept and close the classic drill Epic after its one-squash landing. The live apply is in `#389`. **Back-out:** stop creating new `epic/*` branches. Before `#426`, ask the owner whether to land merged work or discard `epic/334`; after landing, revert its one squash. Restore exported rulesets/settings and revert code in reverse.
 
-### Stage 3 (`S3`): Defect repairs (8 tasks)
+### Stage 3 (`S3`): Defect repairs (11 tasks)
 
 **Goal:** Repair all accepted baseline defects (`K1`, `C1`, `C2`, `C5`, `C8`, `SS-3`, `SS-4`, `SS-8`, `RE11`, `RE12`) and record PR `#333` as waiting for `#426` and recovery in `#389` (`E4`).
 
@@ -182,13 +182,16 @@ Line numbers in `Touches` (`X*` expands to `X.mjs` and `X.test.mjs`) are estimat
 | `S3-4` | Unclosed comments and invalid hotspots | Bug M | 180 | `S3-1` | `scripts/lib/markdown*`, `scripts/lib/config*` | 3 PR 4; `C2`, `C5` | `epic/339` |
 | `S3-5` | Orphan branches behind fork refs | Bug S | 100 | `S3-1` | `scripts/human/inbox*` | 3 PR 5; `SS-3` | `epic/339` |
 | `S3-6` | Clustered flags, Git Bash commands, setup wording | Bug S | 120 | `S3-1` | `.claude/settings.json`, `scripts/groundwork/deny-rules.test.mjs`, `README.md`, `docs/setup.md`, `docs/adopt.md`, `docs/spec.md` | 3 PR 6; `SS-4`, `SS-8`, `RE12` | `epic/339` |
-| `S3-7` | Fresh-clone hooks skip with a next step | Bug M | 180 | `S3-2`, `S3-3`, `S3-4`, `S3-5`, `S3-6` | `scripts/agent/token*`, `scripts/agent/checkpoint*`, `.claude/settings.json`, `docs/setup.md` | 3 PR 7; `RE11` | `epic/339` |
+| `S3-7` | Fresh-clone hooks skip with a next step | Bug M | 180 | `S3-2`, `S3-3`, `S3-4`, `S3-5`, `S3-6`, `S3-8`, `S3-9` | `scripts/agent/token*`, `scripts/agent/checkpoint*`, `.claude/settings.json`, `docs/setup.md` | 3 PR 7; `RE11` | `epic/339` |
+| `S3-8` | fix(settings): keep kit-updated projects without event policies green (S3-8) | Bug S | - | #371 | `scripts/lib/settings.test.mjs`, `scripts/owner/setup.test.mjs` | #464 | `epic/334` |
+| `S3-9` | fix(agent): close five gaps in the epic-branch scripts (S3-9) | Bug M | 250 | `S3-2`, `S3-6` | `scripts/agent/next*`, `scripts/agent/resolve-thread*`, `scripts/ci/pr-metadata*`, `scripts/ci/fixtures/pr-metadata.json`, `docs/spec.md` | #467 | `epic/334` |
+| `S3-10` | fix(agent): repair eight findings of the stage 3 review (S3-10) | Bug M | 360 | - | `scripts/agent/token.test.mjs`, `scripts/groundwork/deny-rules.test.mjs`, `scripts/agent/claim.mjs`, `scripts/agent/claim.test.mjs`, `scripts/agent/checkpoint.test.mjs`, `scripts/agent/release.mjs`, `scripts/agent/release.test.mjs`, `scripts/lib/issue-model.mjs`, `scripts/lib/issue-model.test.mjs`, `scripts/lib/markdown.mjs`, `scripts/lib/markdown.test.mjs`, `scripts/ci/test-integrity.mjs`, `scripts/ci/test-integrity.test.mjs` | #477 | `epic/334` |
 | `S3-LD` | Land stage 3 on `main` | Chore S | 0 | `S3-7` | none of its own; lands `epic/339` | Stage landing | `main` |
-| `S3-C` | Stage 3 evidence and `#333` recovery (closes `S3`) | Chore S | 100 | `S3-LD` | `docs/spec.md`, `docs/adopt.md`, `docs/overhaul/log.md` | 3 PR 8; PR `#333` | `main` |
+| `S3-C` | Stage 3 evidence and `#333` recovery (closes `S3`) | Chore S | 100 | `S3-LD`, `S3-10` | `docs/spec.md`, `docs/adopt.md`, `docs/overhaul/log.md` | 3 PR 8; PR `#333` | `main` |
 
 - **Owner steps:** no stage approval or PR `#333` recovery here. The owner reviews this stage at `#426`; `#389` recovers PR `#333` after that landing. **Back-out:** before `#426`, revert child squashes on `epic/334` in reverse. After `#426`, revert the landing squash on `main`; rolling back its K1 repair restores the PR `#333` block until re-applied.
 
-### Stage 4A (`S4A`): Build Gate beside today's checks (9 tasks)
+### Stage 4A (`S4A`): Build Gate beside today's checks (11 tasks)
 
 **Goal:** Build the keeper `Gate` evaluators and trusted `workflow_run` workflows (`E5`), off by default unless `GATE_MODE` is `shadow` or `active`. Includes `S4A-Q1` (second-agent review on `main` PRs including Dependabot PRs, not release PRs). Absorbs gate check into `S4A-P1`.
 
@@ -203,18 +206,22 @@ Line numbers in `Touches` (`X*` expands to `X.mjs` and `X.test.mjs`) are estimat
 | `S4A-6` | Judge stage landings for label-accepted epics | Feature S | 220 | `S4A-4` | `scripts/gate/metadata*`, `checks*`, `scripts/ci/fixtures/gate.json`, `docs/spec.md` | Stage landing support | `epic/340` |
 | `S4A-Q1` | Second-agent review evidence in `Gate` | Feature M | 180 | `S4A-4` | `scripts/gate/review*` | `Q5 = B` PR a (Dependabot yes, release no; config supports both) | `epic/340` |
 | `S4A-5` | Trusted workflows and CLI, off by default | Feature M | 400 | `S4A-Q1`, `S4A-6` | `scripts/gate/main*`, `.github/workflows/gate-signal.yml`, `.github/workflows/gate.yml`, `scripts/ci/fixtures/pr-metadata.json`, `docs/spec.md` | 4 PR 5 | `epic/340` |
+| `S4A-6` | fix(agent): apply the footer rule and close gaps in the agent scripts (S4A-6) (#480) | Bug M | - | none | `scripts/agent/claim*`, `release*`, `review-queue*`, `checkpoint*`, `resolve-thread*`, `scripts/lib/issue-model*`, `markdown*` | #480 | `epic/334` |
+| `S4A-3b` | feat(gate): refuse incomplete landings and hidden release notes (S4A-3b) (#481) | Feature M | 300 | #383 | `scripts/gate/landing*` | #481 | `epic/334` |
 | `S4A-LD` | Land stage 4A on `main` | Chore S | 0 | `S4A-5` | none of its own; lands `epic/340` | Stage landing | `main` |
 | `S4A-C` | Stage 4A evidence (closes `S4A`) | Chore S | 80 | `S4A-LD` | `docs/workflow.md`, `docs/overhaul/log.md` | Closing | `main` |
 
 - **Owner steps:** probe sittings for `S4A-P1` and `S4A-P2`; review this stage at `#426`. Children merge on checks alone with no separate child `CODEOWNERS` approvals. Old checks still decide until `#389`. **Back-out:** before `#426`, revert child squashes on `epic/334` in reverse. After `#426`, revert the landing squash on `main`; `GATE_MODE` remains unset and the old checks still decide until `#389`.
 
-### Stage 4B (`S4B`): Switch to Gate (9 tasks)
+### Stage 4B (`S4B`): Switch to Gate (11 tasks)
 
 **Goal:** Enable keeper sweep shadow, drill the cutover to `Gate` (`S4B-8` -> `S4B-A`), switch readiness to approved `plan/E` PRs (`S4B-10`), and add Gate kit paths and guarded deletions (`S4B-11`). All tasks target `epic/334`. `S4B-9` (#397) removes the old checks and label automation in 6D after `#389`.
 
 | ID | Task | Type, size | Lines | Blocked by | Touches | Source | Lands on |
 |---|---|---|---|---|---|---|---|
 | `S4B-G` | Stage 4B gate | Chore S | 40 | `S4A-C` | `docs/overhaul/log.md` | Gate (records widened keeper permissions) | `main` |
+| `S4A-3c` | feat(gate): judge legacy epics and grouping issues in Gate (S4A-3c) (#484); built with stage 4A | Feature M | 315 | #382, #384 | `scripts/gate/metadata*`, `scripts/ci/pr-metadata.mjs`, `docs/spec.md` | #484 | `epic/334` |
+| `S4A-4b` | feat(gate): add Gate owner approvals (S4A-4b) (#485); built with stage 4A | Feature S | 178 | #381, #383 | `scripts/gate/approvals*`, `scripts/ci/fixtures/gate-approvals.json` | #485 | `epic/334` |
 | `S4B-6` | Keeper setup and shadow | Feature M | 360 | `S4B-G` | `.github/groundwork/settings.json`, `docs/setup.md`, `scripts/gate/sweep*`, `.github/workflows/gate-sweep.yml`, `scripts/ci/fixtures/gate-sweep.json` | 4 PR 6 | `main` |
 | `S4B-7` | Missing-result recovery and status | Feature M | 360 | `S4B-6` | `scripts/human/inbox*`, `scripts/gate/sweep*`, `docs/spec.md` | 4 PR 7 | `main` |
 | `S4B-Q2` | Reviewer role and queue under `Gate` | Feature S | 120 | `S4B-7` | `scripts/agent/review-queue*`, `.claude/skills/groundwork-reviewer/SKILL.md`, `AGENTS.md` | `Q5 = B` PR b | `main` |
@@ -246,7 +253,7 @@ Line numbers in `Touches` (`X*` expands to `X.mjs` and `X.test.mjs`) are estimat
 
 - **Owner steps:** sitting for `S5-P`; in `S5-C`, import the queue-free `main` ruleset with strict updates in the drill repository and drill each sweep lane one at a time. No landing approval or live lane activation happens here; `#389` performs the live steps. **Back-out:** revert child squashes on `epic/334` in reverse. No live settings are applied here; the live rollback belongs to `#389`.
 
-### Stage 6A (`S6A`): Look and additive install (10 tasks)
+### Stage 6A (`S6A`): Look and additive install (11 tasks)
 
 **Goal:** Build read-only `Look`, run Early Look on `wianvdm/winzelle-projects` (`S6A-L`), support personal-account label-mapped issue types through one resolver (`S6A-3`, `S6A-7`), authenticate Apps through repository installation lookup (`S6A-8`), add adoption issue baselines (`S6A-4`), and build additive install and `On` rules (`E7`).
 
@@ -254,6 +261,7 @@ Line numbers in `Touches` (`X*` expands to `X.mjs` and `X.test.mjs`) are estimat
 |---|---|---|---|---|---|---|---|
 | `S6A-1` | Entry gate, target re-read, and Look/On/additive-adoption contract; creates `epic/343` before enqueue | Chore M | 300 | `S5-C` | `docs/adopt.md`, `docs/setup.md`, `docs/spec.md`, `docs/overhaul/log.md` | Gate; 6A | `main` |
 | `S6A-2` | Read-only Look | Feature M | 400 | `S6A-1` | `scripts/look*` | 6A; `RE10` | `epic/343` |
+| `S6A-2b` | feat(look): inspect workflows and colliding files (S6A-2b) (#489) | Feature M | 400 | #410, #491 | `scripts/look-files*`, `scripts/look*` | #489 | `epic/334` |
 | `S6A-L` | Early Look run on `winzelle-projects`; separate-session review of `scripts/look.mjs` first | Chore S | 150 | `S6A-2` | `docs/overhaul/conversion/look.md` | Target pre-check | `epic/343` |
 | `S6A-3` | Shared native-type-first issue-type resolver | Feature M | 350 | `S6A-L` | `scripts/lib/issue-model*`, `scripts/agent/next*`, `scripts/lib/config*`, `.github/groundwork/config.json` | Personal-account fallback | `epic/343` |
 | `S6A-7` | Move remaining issue-type readers and adoption rules to the resolver | Feature M | 300 | `S6A-3` | `scripts/agent/claim*`, `plan-lint*`, `release*`, `scripts/human/inbox*`, `scripts/ci/issue-format*`, `AGENTS.md` | Found by the final review | `epic/343` |
@@ -266,17 +274,19 @@ Line numbers in `Touches` (`X*` expands to `X.mjs` and `X.test.mjs`) are estimat
 
 - **Owner steps:** the fresh-template sitting in `S6A-C`; no separate protected-path approvals on children. `S6A-8` gets second-agent review before merging into `epic/334`. `S6A-L` uses a separate comment review of the exact Look commit and never the owner's login. The owner reviews this stage at `#426`. **Back-out:** revert child squashes on `epic/334` in reverse; `S6A-8` reverts separately if needed. Existing repositories and the external target remain unaffected.
 
-### Stage 6B (`S6B`): Two Apps, drift, and migrations (9 tasks)
+### Stage 6B (`S6B`): Two Apps, drift, and migrations (11 tasks)
 
 **Goal:** Move ruleset exporter into `scripts/lib/settings*`, fix drift comparison defects (`C3`, `C4`, `C6`), migrate `teamAccess` and dead limits, fix `kit-update` exclusions (`SS-7`), and add keeper drift checks (`E7`). Absorbs gate check into `S6B-P`.
 
 | ID | Task | Type, size | Lines | Blocked by | Touches | Source | Lands on |
 |---|---|---|---|---|---|---|---|
 | `S6B-P` | Stage 6B gate; Keeper reads and pinned action probes | Chore M | 250 | `S6A-C` | `docs/overhaul/probes/stage-6.md`, `docs/overhaul/log.md` | Gate + `A15` `A18` | `main` |
+| `S6A-2a` | feat(look): list issues, pull requests and colliding names (S6A-2a) (#491); built with stage 6A | Feature M | 380 | #410 | `scripts/look-lists*`, `scripts/look*` | #491 | `epic/334` |
 | `S6B-1` | Move ruleset exporter; loader accepts both key sets; creates `epic/344` before enqueue | Chore M | 250 | `S6B-P` | `scripts/lib/settings*`, `scripts/groundwork/bootstrap-repo*` | 6B (`B20`) | `main` |
 | `S6B-2` | Truthful drift comparison | Bug M | 300 | `S6B-1` | `scripts/lib/settings*`, `scripts/ci/settings-plan*` | 6B; `C3`, `C4`, `C6` | `epic/344` |
 | `S6B-3` | Migrate `teamAccess` and dead limits | Feature M | 250 | `S6B-2` | `scripts/lib/config*`, `.github/groundwork/config.json`, `.github/groundwork/settings.json` | 6B (`B19`, `B32`) | `epic/344` |
 | `S6B-4` | Kit exclusions and guarded deletions | Bug M | 250 | `S6B-1` | `scripts/kit-update*` | 6B; `SS-7` | `epic/344` |
+| `S6B-4b` | fix(kit): handle tracked and ignored exclusions in kit-update (S6B-4b) (#488) | Bug M | - | #424 | `scripts/kit-update*` | #488 | `epic/334` |
 | `S6B-5` | Keeper drift report, owner import | Feature M | 380 | `S6B-3` | `scripts/gate/sweep*`, `scripts/ci/settings-plan*`, `scripts/ci/fixtures/settings-plan.json`, `.github/workflows/ci.yml` | 6B | `epic/344` |
 | `S6B-LD` | Land stage 6B on `main` | Chore S | 0 | `S6B-4`, `S6B-5` | none of its own; lands `epic/344` | Stage landing | `main` |
 | `S6B-C` | Stage 6B evidence (closes `S6B`) | Chore M | 200 | `S6B-LD` | `docs/setup.md`, `docs/adopt.md`, `docs/overhaul/log.md` | 6B closing | `main` |
@@ -337,7 +347,7 @@ Line numbers in `Touches` (`X*` expands to `X.mjs` and `X.test.mjs`) are estimat
 
 ## Normal finish, stop after a stage, and pause
 
-- **Normal finish:** `S6D-F` closes or migrates every other `legacyEpics` entry before removing the key and removes the remaining transition bridges. It removes `accepted` from `labels.json` and `labelActors` only if `S4B-9`, `S4B-10` and `S4B-11` have merged into `epic/334`; otherwise both stay. It skips absent files and removes only existing bridges. Its PR is built on `issue/440` from `epic/334`, retargeted to `main`, and judged by `main`'s Gate. After it merges, the session records all 95 tasks closed, six of them as not planned, closes `S6D`, posts the `acceptance-comment.md` mapping `E1`..`E10`, and passes `plan-lint <epic> --close`; the owner closes the Epic.
+- **Normal finish:** `S6D-F` closes or migrates every other `legacyEpics` entry before removing the key and removes the remaining transition bridges. It removes `accepted` from `labels.json` and `labelActors` only if `S4B-9`, `S4B-10` and `S4B-11` have merged into `epic/334`; otherwise both stay. It skips absent files and removes only existing bridges. Its PR is built on `issue/440` from `epic/334`, retargeted to `main`, and judged by `main`'s Gate. After it merges, the session records all 105 tasks closed, six of them as not planned, closes `S6D`, posts the `acceptance-comment.md` mapping `E1`..`E10`, and passes `plan-lint <epic> --close`; the owner closes the Epic.
 - **Stop after any stage:** follow Epic resume step 12. Apply `needs-decision` to `S6D-F` and the first task of the first parked stage (or its next open unclaimed task if that first task is already closed); when several tasks of that stage are open, apply it to every one with no open blocker. Use `node scripts/agent/token.mjs exec -- gh issue edit <n> --add-label needs-decision`, then finish stage X through its closing task. Everything up to the stop is on `epic/334`. Run the landing dry run. If it is green and the work is switched off or harmless on `main`, recommend one landing; otherwise recommend leaving it unlanded, and record the head SHA under `## Decisions`. Ask once. Finish or close remaining open PRs and delete only child `issue/N` branches. Add `- YYYY-MM-DD: Stages <list> not planned, parked after stage <Y> by the owner: #..., #...` to `## Decisions`. Do not delete dropped criteria: keep each id, mark it `(dropped <date>)`, and give its final acceptance row "not planned, see Decisions". Close parked tasks last-to-first, removing the label from whichever parked task holds it, then close parked stage issues. Keep `S6D` open with `S6D-F`; close `S6D-9`, `S6D-8`, `S6D-3`, `S6D-2`, `S6D-1`, `S4B-9` and `S6D-G` in that order as not planned and unlink `S6D-F` from `S6D-9` with `node scripts/agent/token.mjs exec -- gh issue edit 440 --remove-blocked-by 438`; if `gh` refuses the flag, stop and ask the owner to remove the link on the `S6D-F` issue page (never `gh api`). `#440` is also blocked by the six closed tasks; this holds nothing up. The old checks (`S4B-9`, `#397`) then stay in the repository. Then remove the `S6D-F` label and claim it in the same session. After it cleans up and merges into `main`, close `S6D`, post acceptance evidence, run `plan-lint --close`, and ask the owner to close the Epic and delete disposable resources by the Owner steps in S6D-F.
 - **Pause:** label the next stage's first task `needs-decision` with the reason and add a `## Decisions` line (before Stage 1a, label `S0-2`); everything downstream stays locked. Resume only when the owner removes the label or the sitting session records the answer, removes it, and claims in the same step.
 

@@ -1,16 +1,25 @@
 import { spawn } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
-import { REQUIRED_HEADINGS, STANDALONE_TYPES, TITLE_TYPES, loadIssueFacts, normalizeIssueBody,
-  parseConventionalTitle, validateIssueSyntax } from './lib/issue-model.mjs';
+import { ISSUE_TYPES, IssueTypeError, REQUIRED_HEADINGS, STANDALONE_TYPES, TITLE_TYPES, loadIssueFacts, normalizeIssueBody,
+  parseConventionalTitle, resolveIssueType, validateIssueSyntax } from './lib/issue-model.mjs';
+import { adoptionStateOf, baselineRefusal, loadAdoption } from './lib/adoption.mjs';
 import { parseSections, templatePlaceholders } from './lib/markdown.mjs';
-import { apiPath, createClient, currentRepo, repoFromEnv } from './lib/github.mjs';
+import { GitHubError, apiPath, createClient, currentRepo, repoFromEnv } from './lib/github.mjs';
 import { loadConfig, repoRoot } from './lib/config.mjs';
 import { unmetReadiness } from './agent/next.mjs';
+import { pickUp } from './agent/pick-up.mjs';
+import { collectStatus, formatStatus, outageOf, unreachableStatus } from './human/status.mjs';
 import './agent/token.mjs';
 
-const USAGE = 'usage: gw.mjs start (--issue N [--type T] | --type T --size S|M --title TITLE --body-file PATH)';
+const PICK_UP_USAGE = 'usage: gw.mjs pick-up --issue N [--type T] [--size S|M] [--sections FILE] [--write --seen FINGERPRINT]';
+const USAGE = 'usage: gw.mjs start (--issue N [--type T] | --type T --size S|M --title TITLE --body-file PATH) | status [--json] | pick-up --issue N'
+  + ' | install OWNER/REPO --clone DIR --issue N [--label NAME]...';
+const STATUS_USAGE = 'usage: gw.mjs status [--json]';
+const INSTALL_USAGE = 'usage: gw.mjs install OWNER/REPO --clone DIR --issue N [--label NAME]...';
 const CHECK_USAGE = 'usage: gw.mjs check-issue --issue N [--type T]';
 const SETUP = 'see docs/setup.md';
 const ISSUE_URL = /https:\/\/github\.com\/\S+\/issues\/(\d+)/;
@@ -87,7 +96,7 @@ export function processOptions({ root, env }) {
 
 function runProcess(args, context) {
   return new Promise((resolve) => {
-    const child = spawn(process.execPath, args, processOptions(context));
+    const child = spawn(context.command ?? process.execPath, args, processOptions(context));
     let stdout = '';
     let stderr = '';
     child.stdout.setEncoding('utf8').on('data', (chunk) => { stdout += chunk; });
@@ -103,16 +112,31 @@ function createReason(result, env) {
   return detail || `child exited ${result.code} without an error`;
 }
 
-export async function checkIssue({ client, repo, config, number, type, now = new Date() }) {
+export const checkIssue = (request) => refusalReason(request).catch((error) => {
+  if (!(error instanceof IssueTypeError)) throw error;
+  return `#${request.number}: ${error.message}`;
+});
+
+async function refusalReason({ client, repo, config, number, type, now = new Date() }) {
   const target = { ...repo, number };
   const issue = (await client.request('GET', apiPath('/repos/{owner}/{repo}/issues/{number}', target))).data;
   if (issue.pull_request) return `#${number} is a pull request; choose an issue instead`;
   const suffix = `/repos/${repo.owner}/${repo.repo}`.toLowerCase();
   if (!String(issue.repository_url ?? '').toLowerCase().endsWith(suffix)) return `#${number} is in another repository; choose an issue in ${repo.owner}/${repo.repo}`;
-  if (type && issue.type?.name !== type) return `#${number} is ${issue.type?.name ?? 'untyped'}, not ${type}; omit --type or choose another issue`;
-  const facts = await loadIssueFacts(client, target, { config });
+  const adoption = await loadAdoption(client, repo);
+  // Ahead of the type, whose repair would edit an issue that has to stay untouched.
+  if (adoptionStateOf(adoption, issue) === 'baselined') return baselineRefusal(number);
+  const actual = resolveIssueType(issue, config);
+  if (type && actual !== type) return `#${number} is ${actual ?? 'untyped'}, not ${type}; omit --type or choose another issue`;
+  const facts = await loadIssueFacts(client, target, { config, adoption });
   const unmet = unmetReadiness(facts, { config, now });
-  return unmet ? `#${number} is not ready (${unmet.code}): ${unmet.reason}; resolve it or choose another issue` : null;
+  return unmet ? `#${number} is not ready (${unmet.code}): ${unmet.reason.replace(/\.$/, '')}; resolve it or choose another issue` : null;
+}
+
+/** Runs this script again with the bot token, which the reads and writes need. */
+function runWithToken(argv, context) {
+  const command = [process.execPath, path.join(context.root, 'scripts/gw.mjs'), ...argv];
+  return context.runWrapped([path.join(context.root, 'scripts/agent/token.mjs'), 'exec', '--', ...command]);
 }
 
 async function checkMain(values, context) {
@@ -127,9 +151,7 @@ async function checkMain(values, context) {
 }
 
 async function startReuse(values, context) {
-  const args = [path.join(context.root, 'scripts/agent/token.mjs'), 'exec', '--', process.execPath, path.join(context.root, 'scripts/gw.mjs'),
-    'check-issue', '--issue', values.issue, ...(values.type ? ['--type', values.type] : [])];
-  const result = await context.runWrapped(args);
+  const result = await runWithToken(['check-issue', '--issue', values.issue, ...(values.type ? ['--type', values.type] : [])], context);
   if (result.code === 0) {
     context.writeOut(result.stdout);
     return 0;
@@ -185,11 +207,119 @@ async function start(argv, context) {
   return argv[0] === 'check-issue' ? checkMain(values, context) : startReuse(values, context);
 }
 
+async function localBranches(context) {
+  const args = ['for-each-ref', '--format=%(refname:lstrip=2) %(committerdate:iso-strict)', 'refs/heads/issue/'];
+  const result = await runProcess(args, { ...context, command: 'git' });
+  if (result.code !== 0) throw new Error(`cannot list the local issue branches: ${firstLine(result.stderr)}`);
+  return result.stdout.split(/\r?\n/).filter(Boolean).map((line) => line.split(' ')).map(([name, committedAt]) => ({ name, committedAt }));
+}
+
+async function readStatus(context, local) {
+  try {
+    const client = context.client ?? createClient({ env: context.env });
+    const repoRef = context.repo ?? await currentRepo(context.env);
+    const config = context.config ?? await loadConfig({ root: context.root });
+    return await collectStatus({ client, repoRef, config, root: context.root, ...local });
+  } catch (error) {
+    if (!(error instanceof GitHubError)) throw error;
+    return unreachableStatus({ reason: error.message, ...local });
+  }
+}
+
+async function status(argv, context) {
+  if (argv.slice(1).some((arg) => arg !== '--json')) return refuse(context, STATUS_USAGE);
+  const local = { now: context.now ?? new Date(), listLocalBranches: context.listLocalBranches ?? (() => localBranches(context)) };
+  const print = (report) => {
+    context.writeOut(`${redact(formatStatus(report, { json: argv.includes('--json') }), context.env)}\n`);
+    return outageOf(report) ? 1 : 0;
+  };
+  if (context.env.GH_TOKEN) return print(await readStatus(context, local));
+  const result = await runWithToken(argv, context);
+  if (result.stdout.trim() !== '') {
+    context.writeOut(redact(result.stdout, context.env));
+    return result.code;
+  }
+  const reason = firstLine(redact(result.stderr, context.env)) || `status exited ${result.code} without output`;
+  return print(await unreachableStatus({ reason: `${reason}${setupHint(reason)}`, ...local }));
+}
+
+async function pickUpMain(argv, context) {
+  let values;
+  try {
+    const options = Object.fromEntries(['issue', 'type', 'size', 'sections', 'seen'].map((name) => [name, { type: 'string' }]));
+    values = parseArgs({ args: argv.slice(1), strict: true, allowPositionals: false, options: { ...options, write: { type: 'boolean' } } }).values;
+  } catch (error) {
+    return refuse(context, `${firstLine(error.message)} ${PICK_UP_USAGE}`);
+  }
+  const errors = [
+    !/^[1-9]\d*$/.test(values.issue ?? '') && '--issue must be a plain positive integer',
+    values.type && !ISSUE_TYPES.includes(values.type) && `type must be one of ${ISSUE_TYPES.join(', ')}`,
+    values.size && !['S', 'M'].includes(values.size) && 'size must be S or M',
+    values.write && !values.seen && '--write needs --seen with the fingerprint of the preview',
+  ].filter(Boolean);
+  if (errors.length > 0) return refuse(context, [...errors, PICK_UP_USAGE].join('\n'));
+  if (!context.env.GH_TOKEN) {
+    // The wrapped run starts in the repository root, so a relative file is resolved here.
+    const forwarded = values.sections ? [...argv, '--sections', path.resolve(values.sections)] : argv;
+    const result = await runWithToken(forwarded, context);
+    context.writeOut(redact(result.stdout, context.env));
+    const reason = redact(result.stderr, context.env);
+    context.writeErr(setupHint(reason) ? `${firstLine(reason)}${setupHint(reason)}\n` : reason);
+    return result.code;
+  }
+  const sectionsText = values.sections ? await readFile(values.sections, 'utf8') : undefined;
+  const request = { ...values, number: Number(values.issue), sectionsFile: values.sections, sectionsText };
+  const client = context.client ?? createClient({ env: context.env });
+  const repo = context.repo ?? await currentRepo(context.env);
+  const config = context.config ?? await loadConfig({ root: context.root });
+  const { code, text } = await pickUp(request, { client, repo, config, checkBody: observableErrors, claimCommand });
+  (code === 0 ? context.writeOut : context.writeErr)(`${redact(text, context.env)}\n`);
+  return code;
+}
+
+function installRequest(argv) {
+  const options = { clone: { type: 'string' }, issue: { type: 'string' }, label: { type: 'string', multiple: true, default: [] } };
+  try {
+    const { values: { clone, issue, label }, positionals } = parseArgs({ args: argv.slice(1), strict: true, allowPositionals: true, options });
+    if (positionals.length !== 1 || !clone || !/^[1-9]\d*$/.test(issue)) return null;
+    // The wrapped run starts in the checkout, where a relative path would mean another folder.
+    return { target: positionals[0], clone: path.resolve(clone), issue: Number(issue), labels: label };
+  } catch {
+    return null;
+  }
+}
+
+async function install(argv, context) {
+  // The installer does not ship to projects, so it cannot be a static import.
+  const installer = path.join(context.root, 'scripts/groundwork/install-preview.mjs');
+  if (!existsSync(installer)) return refuse(context, 'install runs from a groundwork checkout at a release tag, not from a project; run it there');
+  const request = installRequest(argv);
+  if (!request) return refuse(context, INSTALL_USAGE);
+  const { target, clone, issue, labels } = request;
+  if (!context.env.GH_TOKEN) {
+    const result = await runWithToken(['install', target, '--clone', clone, '--issue', String(issue), ...labels.map((label) => `--label=${label}`)], context);
+    context.writeOut(redact(result.stdout, context.env));
+    const failure = redact(result.stderr, context.env).trimEnd() || `install exited ${result.code} without a reason; run the same command again`;
+    return result.code === 0 ? 0 : refuse(context, `${failure}${setupHint(failure)}`);
+  }
+  const { previewInstall, refusalText } = await import(pathToFileURL(installer).href);
+  try {
+    const { text } = await previewInstall(request, { client: context.client ?? createClient({ env: context.env }), root: context.root, now: context.now });
+    context.writeOut(redact(text, context.env));
+    return 0;
+  } catch (error) {
+    return refuse(context, redact(refusalText(error), context.env));
+  }
+}
+
 export async function main(options) {
   const { argv, env = process.env, root = repoRoot(import.meta.url) } = options;
   const context = { ...options, env, root, runWrapped: options.runWrapped ?? ((args) => runProcess(args, { env, root })),
     writeOut: options.stdout ?? ((text) => process.stdout.write(text)), writeErr: options.stderr ?? ((text) => process.stderr.write(text)) };
   if (['start', 'check-issue'].includes(argv[0])) return start(argv, context);
+  if (argv[0] === 'status') return status(argv, context);
+  if (argv[0] === 'pick-up') return pickUpMain(argv, context);
+  if (argv[0] === 'install') return install(argv, context);
   return refuse(context, USAGE);
 }
 
