@@ -177,8 +177,8 @@ test('landing title combines rank and breaking corrections without duplicate adv
 test('every parentless issue base refuses non-main once with retarget advice', () => {
   for (const baseRef of ['dev', 'plan/50', 'sync/50', 'issue/9', 'epic/3']) {
     const input = structuredClone(BASES.hotfix.facts); input.pr.baseRef = baseRef;
-    const errors = evaluate(input, config).errors.filter((error) => error.includes('gh pr edit 7 --base main'));
-    assert.equal(errors.length, 1, baseRef); assert.match(errors[0], /base must be main|has no Epic ancestor/);
+    const errors = evaluate(input, config).errors.filter((error) => error.includes('the PR base must be main'));
+    assert.equal(errors.length, 1, baseRef); assert.match(errors[0], /has no Epic ancestor/); assert.ok(errors[0].includes(`not \`${baseRef}\``));
   }
   const main = structuredClone(BASES.hotfix.facts); main.pr.baseRef = 'main';
   assert.equal(evaluate(main, config).conclusion, 'pass');
@@ -190,7 +190,7 @@ test('Dependabot base checks apply only to standalone issues', () => {
   assert.equal(evaluate(base, config).conclusion, 'pass');
   Object.assign(base.issue, { ancestors: [], labels: ['size:S'], validLabels: ['size:S'], subIssueCount: 0 });
   base.expectedBase = null; base.pr.baseRef = 'dev';
-  const errors = evaluate(base, config).errors.filter((error) => error.includes('gh pr edit 7 --base main'));
+  const errors = evaluate(base, config).errors.filter((error) => error.includes('the PR base must be main'));
   assert.equal(errors.length, 1);
 });
 
@@ -613,7 +613,7 @@ test('#537 AC2, AC5: collect reads the baseline from its own checkout, refuses a
     const facts = await collect({ eventName: 'pull_request', payload: { pull_request }, env: {}, repo: REPO, client: createFixtureClient(routes), config, root: at });
     return evaluateMetadata({ ...facts, gate: { prUrl: 'https://github.com/wimdotgg/groundwork/pull/7' } }, config);
   };
-  assert.deepEqual((await judge(6)).failures.map((failure) => failure.what), ['Issue #6 is in the adoption baseline']);
+  assert.deepEqual((await judge(6)).failures.map((failure) => failure.what), ['Issue #6 is in the adoption baseline.']);
   assert.equal((await judge(9)).conclusion, 'pass');
   await writeFile(manifest, '{');
   await assert.rejects(pairCollect('plan', 'same', {}, at), /adoption\.json is not valid JSON/);

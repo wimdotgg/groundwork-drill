@@ -7,6 +7,7 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { loadConfig } from '../lib/config.mjs';
 import { createFixtureClient } from '../lib/github.mjs';
+import { assertVoice } from './assert-voice.mjs';
 import { judge, parseMode, run } from './main.mjs';
 import { readVerdict, textHash } from './post.mjs';
 
@@ -34,6 +35,7 @@ async function judged(routes, { trigger, judgement = passing, subjects = [] } = 
     return judgement;
   };
   const outcome = await judge(inputFor(routes, trigger), { judgePull });
+  if (judgement === passing) outcome.verdict?.failures.forEach(assertVoice);
   if (outcome.verdict) assert.ok(readVerdict(JSON.stringify(outcome.verdict), { mode: 'active' }), JSON.stringify(outcome.verdict));
   return outcome;
 }
@@ -41,7 +43,7 @@ const kinds = ({ verdict }) => verdict.failures.map((failure) => failure.kind);
 
 test('the command exits before any read when Gate is off, and refuses an unknown mode by naming both', async () => {
   assert.deepEqual([undefined, '', 'shadow', 'active'].map(parseMode), ['off', 'off', 'shadow', 'active']);
-  for (const value of ['off', 'Active', 'on']) assert.throws(() => parseMode(value), /WHAT:.*WHY:.*NEXT:.*shadow or active/);
+  for (const value of ['off', 'Active', 'on']) assert.throws(() => parseMode(value), /WHAT:.*WHY:.*NEXT:.*`shadow` or `active`/);
   const folder = await mkdtemp(path.join(os.tmpdir(), 'gate-main-'));
   const [event, output] = [path.join(folder, 'event.json'), path.join(folder, 'output')];
   await writeFile(event, JSON.stringify(signal({ event: 'push' })));
@@ -49,7 +51,7 @@ test('the command exits before any read when Gate is off, and refuses an unknown
     env: { PATH: process.env.PATH, ...env, GITHUB_ACTIONS: 'true', GITHUB_TOKEN: 'read', GITHUB_OUTPUT: output, ...extra } });
   assert.equal(start({}).status, 0);
   const unknown = start({ GATE_MODE: 'on' });
-  assert.deepEqual([unknown.status, /shadow or active/.test(unknown.stderr)], [1, true]);
+  assert.deepEqual([unknown.status, /`shadow` or `active`/.test(unknown.stderr)], [1, true]);
   for (const GATE_MODE of ['shadow', 'active']) assert.equal(start({ GATE_MODE, GITHUB_EVENT_PATH: event }).status, 0);
   assert.equal(await readFile(output, 'utf8'), 'verdict=none\nverdict=none\n');
   await rm(folder, { recursive: true });
@@ -87,11 +89,14 @@ test('several open PRs on one head and a merge group of the wrong name are refus
   const two = await judged(prRoutes({ [OPEN]: ok([livePull(), livePull({ number: 12 })]) }));
   assert.deepEqual([two.verdict.result, two.verdict.pull, two.verdict.commentOn, kinds(two)], ['fail', null, [7, 12], ['pull-several']]);
   assert.match(two.verdict.failures[0].what, /#7, #12/);
+  assert.match(two.verdict.failures[0].next, /^Close all but one of these PRs, then close and reopen the one that stays/);
   // post.mjs accepts five PRs to comment on, so a longer list is cut and the refusal still names each.
   const many = await judged(prRoutes({ [OPEN]: ok([7, 8, 9, 10, 11, 12].map((number) => livePull({ number }))) }));
   assert.deepEqual([many.verdict.commentOn, /#12/.test(many.verdict.failures[0].what)], [[7, 8, 9, 10, 11], true]);
   const unnamed = await judged({}, { trigger: { ...GROUP, head_branch: 'main' } });
   assert.deepEqual([unnamed.verdict.pull, unnamed.verdict.headSha, kinds(unnamed)], [null, OTHER, ['merge-group-name']]);
+  // The name of the branch stays what it is, so the same run would end the same way.
+  assert.match(unnamed.verdict.failures[0].next, /^Enqueue the PR again/);
 });
 
 test('a PR that cannot be read is refused on the judged commit', async () => {
@@ -168,7 +173,7 @@ test('an error of the command itself is printed like a refusal, with the rerun c
       GITHUB_EVENT_PATH: event, GATE_MODE: 'shadow', ...extra } });
   const retry = /\nNEXT: Fix what WHAT names\. Re-run Gate /;
   const cases = [
-    [start({ GATE_MODE: 'on' }), /unknown value `on`/, /\nNEXT: the owner sets the repository variable GATE_MODE to shadow or active/],
+    [start({ GATE_MODE: 'on' }), /unknown value `on`/, /\nNEXT: Ask the owner to set the repository variable `GATE_MODE` to `shadow` or `active`/],
     [start({ GITHUB_EVENT_PATH: empty }), /payload is malformed/, retry],
     [start({}, folder), /config\.json: file not found/, retry],
     [start({ GITHUB_OUTPUT: folder }), /EISDIR|EPERM|EACCES/, retry],

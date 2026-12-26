@@ -1,4 +1,5 @@
 // The owner's approval of an Epic's plan, read from its plan/E PRs.
+import { commitsInView, readActivity } from './approval-view.mjs';
 import { GitHubError, apiPath } from './github.mjs';
 import { isOrderOnlyChange, planSequence } from './plan-text.mjs';
 import { sameLogin } from './trust.mjs';
@@ -16,13 +17,36 @@ function readTime(value, pull) {
   return time;
 }
 
-async function isPlanApproved({ client, repoRef, config }, pull) {
+/** The commits that arrived on the plan branch up to the merge. Later activity is ignored: a new version may reuse the branch, and it cannot change the merged PR. */
+async function readPlanArrivals({ client, repoRef, epic }, pull) {
+  const end = pull.merged_at ? readTime(pull.merged_at, pull) : Infinity;
+  const arrivals = (await readActivity(client, repoRef, `plan/${epic}`)).filter((entry) => entry.activity_type !== 'branch_deletion')
+    .map(({ after, timestamp }) => ({ after, time: Date.parse(timestamp) })).filter(({ time }) => time <= end);
+  const newest = Math.max(...arrivals.map(({ time }) => time));
+  const endsAtHead = arrivals.length > 0 && arrivals.every(({ after, time }) => time < newest || after === pull.head.sha);
+  if (!endsAtHead) throw new GitHubError(`the branch activity of plan PR #${pull.number} does not end at its head; rerun`);
+  return arrivals;
+}
+
+/** GitHub moves the commit_id of an approval with a push, so every version the owner can have read has to be the one at the head. */
+async function coversHead(source, pull, approvals) {
+  const arrivals = await readPlanArrivals(source, pull);
+  const views = approvals.map((review) => commitsInView({ commitId: review.commit_id, submittedAt: review.submitted_at }, arrivals));
+  if (views.includes(null)) return false;
+  const earlier = [...new Set(views.flat())].filter((sha) => sha !== pull.head.sha);
+  if (earlier.length === 0) return true;
+  const files = await Promise.all([pull.head.sha, ...earlier].map((sha) => readPlanFile(source, sha)));
+  return files.every(({ sha }) => sha !== null && sha === files[0].sha);
+}
+
+async function isPlanApproved(source, pull) {
+  const { client, repoRef, config } = source;
   const reviews = await client.paginate(apiPath(`${REPO_PATH}/pulls/{number}/reviews`, { ...repoRef, number: pull.number }));
   const decisions = reviews.filter(({ state, user }) => DECIDING_REVIEWS.includes(state) && sameLogin(user?.login, config.accounts.owner));
   const newest = Math.max(...decisions.map((review) => readTime(review.submitted_at, pull)));
   // Decisions made at the same time cannot be ordered, so each of them has to approve.
-  return decisions.length > 0 && decisions.filter((review) => readTime(review.submitted_at, pull) === newest)
-    .every((review) => review.state === 'APPROVED' && review.commit_id === pull.head.sha);
+  const deciding = decisions.filter((review) => readTime(review.submitted_at, pull) === newest);
+  return deciding.length > 0 && deciding.every((review) => review.state === 'APPROVED') && coversHead(source, pull, deciding);
 }
 
 async function readPlanFile({ client, repoRef, epic }, ref) {

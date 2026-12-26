@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { assertVoice } from './assert-voice.mjs';
 import { RERUN_STEP } from './guidance.mjs';
 import { readFile } from 'node:fs/promises';
 import { evaluateApprovals } from './approvals.mjs';
@@ -24,7 +25,7 @@ function assertRefused(result, why) {
     assert.equal(failure.kind, `approval-${needed[index].kind}`);
     assert.ok(failure.what.includes(needed[index].item), failure.what);
     assert.ok(failure.why.includes(why), failure.why);
-    assert.ok(failure.next);
+    assertVoice(failure);
     assert.equal(failure.item, prUrl);
   });
 }

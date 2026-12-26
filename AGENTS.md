@@ -184,7 +184,7 @@ Comment the question and options on the issue, apply `needs-decision` to the iss
 - Red means a required check failed, or has no result while no check on the head is queued or running. A PR with a queued or running check is not dead work. A check that only waits for the owner is not red.
 - Never stale, however old: an issue without a branch or PR (locked future tasks included), an unanswered `needs-decision`, and work whose only missing item is the owner.
 - Owner waits are the `inbox` sections, minus items already shown.
-- Notices are never an empty inbox: `github-unreachable` when a GitHub read fails, with what is known locally; `sweep-down` when `gate-sweep.yml` is on `main` and its newest scheduled run is missing, failed or `staleHours` old or older, naming that workflow.
+- Notices are never an empty inbox: `github-unreachable` when a GitHub read fails, with what is known locally; `sweep-down` when `gate-sweep.yml` is on `main` and its newest scheduled run is missing, failed or `staleHours` old or older, naming that workflow. A cancelled run is passed over for the newest other one; when every run is cancelled, the age of the oldest one read decides. A skipped run means Gate is off, so there is no notice.
 
 ## Trust boundary (6.7)
 
@@ -206,6 +206,7 @@ Comment the question and options on the issue, apply `needs-decision` to the iss
 - For a new Epic, the planner creates `epic/E` at `main`'s head, then opens the plan-only `plan/E` PR. The owner approves its current head; the planner squashes it and opens the draft `epic/E`-to-`main` landing PR.
 - Approved plan: the newest merged `plan/E` PR has the owner's approval on its final head, `docs/plans/E.md` on `epic/E` is that version, and no open `plan/E` PR changes more than the order. `accepted` counts for readiness only on an Epic in `legacyEpics` (#334); until #389 `PR metadata` asks for it on every Epic as well.
 - The owner reviews every `.github/` change and the other protected paths at each landing.
+- A clean `sync/E` keeps the owner's approval of `epic/E`; a conflict solved by hand, a further commit on `sync/E`, a squashed sync or a sync made from an older epic head needs a new one.
 - Branch pairs, order, commands and release notes: [spec 7.1](docs/spec.md#71-epic-branches).
 
 ## Gate (7.2)

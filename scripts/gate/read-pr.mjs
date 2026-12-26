@@ -8,6 +8,8 @@ const REPO_PATH = '/repos/{owner}/{repo}';
 const PULL_REQUEST_EVENT = 'pull_request';
 const CONTENT_STATUSES = ['changed', 'renamed', 'copied'];
 const MAX_COMPARED_FILES = 100;
+const MAX_NODES = 100;
+const EDITS_QUERY = 'query($ids: [ID!]!) { nodes(ids: $ids) { ... on PullRequestReview { id lastEditedAt } } }';
 const BASE_CHANGE_EVENTS = ['base_ref_changed', 'automatic_base_change_succeeded', 'base_ref_force_pushed'];
 const MERGE_GROUP_BRANCH = /^gh-readonly-queue\/(\S+)\/pr-([1-9]\d{0,14})-[0-9a-f]{40}$/;
 // Wider than parseFooter on purpose: a footer that is hidden or misspelt must not count as no footer.
@@ -19,7 +21,7 @@ const isEvent = (item) => isString(item?.event);
 const isCount = (value) => Number.isSafeInteger(value) && value >= 0;
 const isListedPull = (pull) => isId(pull?.number) && isSha(pull.head?.sha);
 // The branch and repository of a run are null once they are deleted.
-const isWorkflowRun = (run) => isId(run?.id) && isString(run.event) && isSha(run.head_sha) && isTime(run.created_at)
+const isWorkflowRun = (run) => [run?.id, run?.workflow_id, run?.run_number].every(isId) && isText(run.status) && isNullOr(run.conclusion, isText) && isString(run.event) && isSha(run.head_sha) && isTime(run.created_at)
   && isNullOr(run.head_branch, isString) && isNullOr(run.head_repository, (repository) => isString(repository?.full_name));
 const isJob = (job) => [job?.name, job?.status].every(isText) && isNullOr(job.conclusion, isText) && isNullOr(job.html_url, isText);
 const isFile = (file) => isText(file?.filename) && isText(file.status) && isCount(file.additions) && isCount(file.deletions)
@@ -71,8 +73,8 @@ export function newestBaseChange(timeline) {
 }
 
 async function readReviews(client, repo, pull) {
-  return (await readList(client, pullPath('pulls/{number}/reviews', repo, pull), { isItem: isReview })).map(({ user, state, commit_id: commitId, submitted_at: submittedAt, body }) => (
-    { author: user?.login ?? null, state, commitId, submittedAt: submittedAt ?? null, body: body ?? '' }));
+  return (await readList(client, pullPath('pulls/{number}/reviews', repo, pull), { isItem: isReview })).map(({ user, state, commit_id: commitId, submitted_at: submittedAt, body, node_id: nodeId }) => (
+    { author: user?.login ?? null, state, commitId, submittedAt: submittedAt ?? null, body: body ?? '', nodeId }));
 }
 
 async function readBaseChange(client, repo, pull) {
@@ -86,9 +88,25 @@ async function readBaseChange(client, repo, pull) {
 async function readJobs(client, repo, run) {
   const path = apiPath(`${REPO_PATH}/actions/runs/{id}/jobs`, { ...repo, id: run.id });
   const jobs = await readList(client, path, { isItem: isJob, itemsKey: 'jobs' });
-  // The run's creation time stands for each job: a rerun gives a job a new start but tests the same base.
-  return jobs.map(({ name, status, conclusion, html_url: url }) => (
-    { name, headSha: run.head_sha, event: run.event, status, conclusion, url, startedAt: run.created_at }));
+  return jobs.map((job) => jobFacts(run, job));
+}
+
+// The run's creation time stands for each job: a rerun gives a job a new start but tests the same base.
+const jobFacts = (run, { name, status, conclusion, html_url: url }) => (
+  { name, headSha: run.head_sha, event: run.event, status, conclusion, url, startedAt: run.created_at,
+    workflowId: run.workflow_id, runNumber: run.run_number, runId: run.id, runConclusion: run.conclusion });
+
+// GitHub lists a job only once the jobs it needs have ended. Until then the newest run answers for it, or an older success would count.
+function unlistedJobs(runs, jobs) {
+  const newest = new Map(runs.toSorted((a, b) => a.run_number - b.run_number).map((run) => [run.workflow_id, run]));
+  return [...newest.values()].flatMap((run) => {
+    const known = jobs.filter((job) => job.workflowId === run.workflow_id);
+    const listed = known.filter((job) => job.runId === run.id).map((job) => job.name);
+    const missing = new Set(known.map((job) => job.name).filter((name) => !listed.includes(name)));
+    // The success of a run says nothing about a job it never had.
+    const conclusion = run.conclusion === 'success' ? 'missing' : run.conclusion;
+    return [...missing].map((name) => jobFacts(run, { name, status: run.status, conclusion, html_url: run.html_url ?? null }));
+  });
 }
 
 function headOf(pull) {
@@ -116,7 +134,9 @@ async function readRuns(client, repo, pull) {
   const isOwn = (run) => run.event === PULL_REQUEST_EVENT && run.head_sha === head.sha && run.head_branch === head.ref
     && run.head_repository?.full_name === head.repository
     && Date.parse(run.created_at) >= Date.parse(pull.created_at) && Date.parse(run.created_at) > otherClosedAt;
-  return (await Promise.all(runs.filter(isOwn).map((run) => readJobs(client, repo, run)))).flat();
+  const own = runs.filter(isOwn);
+  const jobs = (await Promise.all(own.map((run) => readJobs(client, repo, run)))).flat();
+  return [...jobs, ...unlistedJobs(own, jobs)];
 }
 
 async function readMergeBase(client, repo, pull) {
@@ -179,12 +199,30 @@ function readHeadArrivals(client, pull) {
   return readArrivals(client, { owner, repo }, { branch: head.ref, headSha: head.sha });
 }
 
-// Only an approval needs the activity, so a PR without one does not depend on it.
+// The agent App may edit a review of the owner, and REST does not say so. Returns the IDs of the reviews that nobody edited.
+async function readUnedited(client, reviews) {
+  const ids = reviews.map((review) => review.nodeId);
+  if (!ids.every(isText)) throw new Error('a review has no readable node ID');
+  const unedited = new Set();
+  for (let start = 0; start < ids.length; start += MAX_NODES) {
+    const batch = ids.slice(start, start + MAX_NODES);
+    const { nodes } = await client.graphql(EDITS_QUERY, { ids: batch });
+    const editOf = new Map(nodes?.map((node) => [node?.id, node?.lastEditedAt]));
+    if (nodes?.length !== batch.length || !batch.every((id) => isNullOr(editOf.get(id), isTime))) throw new Error('GitHub did not say whether a review was edited');
+    for (const id of batch) if (editOf.get(id) === null) unedited.add(id);
+  }
+  return unedited;
+}
+
+// Only an approval needs the activity, so a PR without one does not depend on it. Only the text of one can hold an exception line.
 async function addViews(client, pull, reviews) {
   const isApproval = (review) => review.state === 'APPROVED';
   const read = reviews?.some(isApproval) ? await attempt('reviewActivity', () => readHeadArrivals(client, pull)) : {};
   const viewOf = (review) => (isApproval(review) && read.value ? commitsInView(review, read.value) : null);
-  return { reviews: reviews?.map((review) => ({ ...review, givenFor: viewOf(review) })), unread: 'message' in read ? [read] : [] };
+  const worded = reviews?.filter((review) => isApproval(review) && review.body.trim() !== '') ?? [];
+  const edits = worded.length > 0 ? await attempt('reviewEdits', () => readUnedited(client, worded)) : {};
+  const viewed = reviews?.map(({ nodeId, ...review }) => ({ ...review, givenFor: viewOf(review), isUnedited: edits.value?.has(nodeId) ?? false }));
+  return { reviews: viewed, unread: [read, edits].filter((entry) => 'message' in entry) };
 }
 
 const READS = { reviews: readReviews, baseChangedAt: readBaseChange, runs: readRuns, files: readFiles };

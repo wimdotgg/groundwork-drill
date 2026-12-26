@@ -26,9 +26,11 @@ const MAJOR_APPROVALS = ['on', 'off'];
 const REPLACED_CHECKS = ['Check', 'test-integrity', 'PR metadata', 'pr-size'];
 const LIMIT_KEYS = [
   'hierarchyDepth', 'hierarchyDepthWithIntermediate', 'subIssuesPerParent', 'prChangedLines',
-  'prFiles', 'tasksPerWorker', 'activeWorkers', 'draftLeaseMinutes', 'claimWithoutPrMinutes',
-  'reviewRounds', 'sameFailureAttempts', 'ciReruns', 'stateLines', 'journalLines', 'resumeLines',
+  'prFiles', 'tasksPerWorker', 'draftLeaseMinutes', 'claimWithoutPrMinutes',
+  'stateLines', 'journalLines', 'resumeLines',
 ];
+// No longer read. Configs written before their removal still carry them.
+const LEGACY_LIMIT_KEYS = ['activeWorkers', 'reviewRounds', 'sameFailureAttempts', 'ciReruns'];
 const TEST_INTEGRITY_KEYS = ['testGlobs', 'testDeclarationPatterns', 'suppressionPatterns', 'thresholdGlobs'];
 const REGEX_LISTS = ['testDeclarationPatterns', 'suppressionPatterns'];
 const ACCOUNT_KEYS = ['owner', 'agent'];
@@ -46,9 +48,8 @@ export const withoutGroundworkOnlyKeys = (config) => Object.fromEntries(
 /** @typedef {'owner'|'agent'|string} ActorRef   'owner', 'agent', 'app:<apps key>', or a literal login */
 /** @typedef {{ actor: ActorRef, scope: 'any'|'issues'|'pull-requests' }} TrustedAuthor */
 /** @typedef {{ hierarchyDepth: number, hierarchyDepthWithIntermediate: number, subIssuesPerParent: number,
- *   prChangedLines: number, prFiles: number, tasksPerWorker: number, activeWorkers: number,
- *   draftLeaseMinutes: number, claimWithoutPrMinutes: number, reviewRounds: number,
- *   sameFailureAttempts: number, ciReruns: number, stateLines: number, journalLines: number, resumeLines: number }} Limits */
+ *   prChangedLines: number, prFiles: number, tasksPerWorker: number, draftLeaseMinutes: number,
+ *   claimWithoutPrMinutes: number, stateLines: number, journalLines: number, resumeLines: number }} Limits */
 /** @typedef {{ schemaVersion: 1, org: string, controlRepo: string,
  *   accounts: { owner: string, agent: string }, apps: Record<string, string>,
  *   trustedAuthors: TrustedAuthor[], labelActors: Record<string, ActorRef>,
@@ -209,9 +210,10 @@ async function checkIssueTypeLabels(file, raw) {
 
 function checkLimits(file, raw) {
   if (!isPlainObject(raw.limits)) fail(file, 'limits must be an object');
-  const unknown = Object.keys(raw.limits).filter((key) => !LIMIT_KEYS.includes(key));
+  const unknown = Object.keys(raw.limits).filter((key) => ![...LIMIT_KEYS, ...LEGACY_LIMIT_KEYS].includes(key));
   if (unknown.length > 0) fail(file, `unknown limits key "${unknown[0]}"`);
-  for (const key of LIMIT_KEYS) {
+  const present = LEGACY_LIMIT_KEYS.filter((key) => Object.hasOwn(raw.limits, key));
+  for (const key of [...LIMIT_KEYS, ...present]) {
     if (!Number.isInteger(raw.limits[key]) || raw.limits[key] < 0) {
       fail(file, `limits.${key} must be a non-negative integer`);
     }
@@ -298,6 +300,7 @@ function checkBoundedSettings(file, raw) {
 function normalize(raw) {
   return {
     ...raw,
+    limits: Object.fromEntries(Object.entries(raw.limits).filter(([key]) => !LEGACY_LIMIT_KEYS.includes(key))),
     accounts: { owner: lowerLogin(raw.accounts.owner), agent: lowerLogin(raw.accounts.agent) },
     apps: Object.fromEntries(Object.entries(raw.apps).map(([key, slug]) => [key, lowerLogin(slug)])),
     trustedAuthors: raw.trustedAuthors.map((entry) => ({ ...entry, actor: canonicalActorRef(entry.actor) })),

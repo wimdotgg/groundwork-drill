@@ -17,9 +17,9 @@ import './agent/token.mjs';
 
 const PICK_UP_USAGE = 'usage: gw.mjs pick-up --issue N [--type T] [--size S|M] [--sections FILE] [--write --seen FINGERPRINT]';
 const USAGE = 'usage: gw.mjs start (--issue N [--type T] | --type T --size S|M --title TITLE --body-file PATH) | status [--json] | pick-up --issue N'
-  + ' | install OWNER/REPO --clone DIR --issue N [--label NAME]...';
+  + ' | install OWNER/REPO --clone DIR --issue N [--label NAME]... [--write]';
 const STATUS_USAGE = 'usage: gw.mjs status [--json]';
-const INSTALL_USAGE = 'usage: gw.mjs install OWNER/REPO --clone DIR --issue N [--label NAME]...';
+const INSTALL_USAGE = 'usage: gw.mjs install OWNER/REPO --clone DIR --issue N [--label NAME]... [--write]';
 const CHECK_USAGE = 'usage: gw.mjs check-issue --issue N [--type T]';
 const SETUP = 'see docs/setup.md';
 const ISSUE_URL = /https:\/\/github\.com\/\S+\/issues\/(\d+)/;
@@ -134,9 +134,9 @@ async function refusalReason({ client, repo, config, number, type, now = new Dat
 }
 
 /** Runs this script again with the bot token, which the reads and writes need. */
-function runWithToken(argv, context) {
+function runWithToken(argv, context, extraEnv) {
   const command = [process.execPath, path.join(context.root, 'scripts/gw.mjs'), ...argv];
-  return context.runWrapped([path.join(context.root, 'scripts/agent/token.mjs'), 'exec', '--', ...command]);
+  return context.runWrapped([path.join(context.root, 'scripts/agent/token.mjs'), 'exec', '--', ...command], extraEnv);
 }
 
 async function checkMain(values, context) {
@@ -278,12 +278,13 @@ async function pickUpMain(argv, context) {
 }
 
 function installRequest(argv) {
-  const options = { clone: { type: 'string' }, issue: { type: 'string' }, label: { type: 'string', multiple: true, default: [] } };
+  const options = { clone: { type: 'string' }, issue: { type: 'string' }, label: { type: 'string', multiple: true, default: [] },
+    write: { type: 'boolean', default: false } };
   try {
-    const { values: { clone, issue, label }, positionals } = parseArgs({ args: argv.slice(1), strict: true, allowPositionals: true, options });
+    const { values: { clone, issue, label, write }, positionals } = parseArgs({ args: argv.slice(1), strict: true, allowPositionals: true, options });
     if (positionals.length !== 1 || !clone || !/^[1-9]\d*$/.test(issue)) return null;
     // The wrapped run starts in the checkout, where a relative path would mean another folder.
-    return { target: positionals[0], clone: path.resolve(clone), issue: Number(issue), labels: label };
+    return { target: positionals[0], clone: path.resolve(clone), issue: Number(issue), labels: label, write };
   } catch {
     return null;
   }
@@ -295,16 +296,23 @@ async function install(argv, context) {
   if (!existsSync(installer)) return refuse(context, 'install runs from a groundwork checkout at a release tag, not from a project; run it there');
   const request = installRequest(argv);
   if (!request) return refuse(context, INSTALL_USAGE);
-  const { target, clone, issue, labels } = request;
-  if (!context.env.GH_TOKEN) {
-    const result = await runWithToken(['install', target, '--clone', clone, '--issue', String(issue), ...labels.map((label) => `--label=${label}`)], context);
+  const { write, ...options } = request;
+  const { target, clone, issue, labels } = options;
+  // The token goes wherever this variable points, in this run and in the wrapper's.
+  if (write && !/^(https:\/\/api\.github\.com\/*)?$/.test(context.env.GITHUB_API_URL ?? '')) return refuse(context, 'install refused\nGITHUB_API_URL points elsewhere than GitHub; unset it, then rerun');
+  // A write needs the token of the target's own installation, and the wrapper takes the repository from this variable.
+  const hasToken = context.env.GH_TOKEN && (!write || context.env.GITHUB_REPOSITORY === target);
+  if (!hasToken) {
+    const args = ['install', target, '--clone', clone, '--issue', String(issue), ...labels.map((label) => `--label=${label}`), ...(write ? ['--write'] : [])];
+    const result = await runWithToken(args, context, write ? { GITHUB_REPOSITORY: target } : {});
     context.writeOut(redact(result.stdout, context.env));
     const failure = redact(result.stderr, context.env).trimEnd() || `install exited ${result.code} without a reason; run the same command again`;
     return result.code === 0 ? 0 : refuse(context, `${failure}${setupHint(failure)}`);
   }
   const { previewInstall, refusalText } = await import(pathToFileURL(installer).href);
+  const run = write ? (await import(new URL('install-write.mjs', pathToFileURL(installer)).href)).writeInstall : previewInstall;
   try {
-    const { text } = await previewInstall(request, { client: context.client ?? createClient({ env: context.env }), root: context.root, now: context.now });
+    const { text } = await run(options, { client: context.client ?? createClient({ env: context.env, token: context.env.GH_TOKEN }), root: context.root, now: context.now });
     context.writeOut(redact(text, context.env));
     return 0;
   } catch (error) {
@@ -314,7 +322,7 @@ async function install(argv, context) {
 
 export async function main(options) {
   const { argv, env = process.env, root = repoRoot(import.meta.url) } = options;
-  const context = { ...options, env, root, runWrapped: options.runWrapped ?? ((args) => runProcess(args, { env, root })),
+  const context = { ...options, env, root, runWrapped: options.runWrapped ?? ((args, extraEnv) => runProcess(args, { env: { ...env, ...extraEnv }, root })),
     writeOut: options.stdout ?? ((text) => process.stdout.write(text)), writeErr: options.stderr ?? ((text) => process.stderr.write(text)) };
   if (['start', 'check-issue'].includes(argv[0])) return start(argv, context);
   if (argv[0] === 'status') return status(argv, context);

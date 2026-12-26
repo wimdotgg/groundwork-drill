@@ -103,14 +103,30 @@ async function fetchCommits(repository, { remoteUrl, headSha, baseRef }) {
   if (problem !== null) throw new Error(problem);
 }
 
+async function isOnBase(repository, commit) {
+  const { code } = await git(repository, ['merge-base', '--is-ancestor', commit, BASE], { answers: [0, 1] });
+  return code === 0;
+}
+
+/**
+ * The base commit that a merge brings in, or null. An Epic takes the base in through a sync branch, so the merged commit may also be
+ * one merge of the base into the same previous commit. With the same files it adds nothing that the merge itself does not show.
+ */
+async function mergedBaseCommit(repository, tree, [previous, merged]) {
+  if (await isOnBase(repository, merged)) return merged;
+  const { text } = await git(repository, ['rev-list', '--no-walk', '--no-commit-header', '--format=%T %P', merged]);
+  const [syncTree, ...syncParents] = text.split(' ');
+  if (syncParents.length !== 2 || syncParents[0] !== previous || syncTree !== tree) return null;
+  return await isOnBase(repository, syncParents[1]) ? syncParents[1] : null;
+}
+
 /** Why a commit is not a clean update of its first parent, or null when it is one. */
 async function breakReason(repository, tree, parents) {
   if (parents.length < 2) return 'it is an ordinary commit, not a merge of the base branch';
   if (parents.length > 2) return `it merges ${parents.length} parents; a clean update has exactly two`;
-  const [previous, merged] = parents;
-  const ancestry = await git(repository, ['merge-base', '--is-ancestor', merged, BASE], { answers: [0, 1] });
-  if (ancestry.code === 1) return 'its second parent is not on the base branch';
-  const merge = await git(repository, ['merge-tree', '--write-tree', '--no-messages', previous, merged], { answers: [0, 1] });
+  const baseCommit = await mergedBaseCommit(repository, tree, parents);
+  if (baseCommit === null) return 'its second parent is not on the base branch, nor a merge of it into the first parent with the same files';
+  const merge = await git(repository, ['merge-tree', '--write-tree', '--no-messages', parents[0], baseCommit], { answers: [0, 1] });
   if (merge.code === 1) return 'the merge has a conflict, so its files were decided by hand';
   return merge.text === tree ? null : 'its files differ from the merge that Gate computes';
 }
