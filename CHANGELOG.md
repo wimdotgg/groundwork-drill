@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.11.2](https://github.com/wimdotgg/groundwork-drill/compare/v0.11.1...v0.11.2) (2026-12-27)
+
+
+### Bug Fixes
+
+* **probes:** add the missing patch release note ([#111](https://github.com/wimdotgg/groundwork-drill/issues/111)) ([d982178](https://github.com/wimdotgg/groundwork-drill/commit/d9821787ef8c5d98aee890ab70cff8b38e9902b5))
+
 ## [0.11.1](https://github.com/wimdotgg/groundwork/compare/v0.11.0...v0.11.1) (2026-12-02)
 
 
