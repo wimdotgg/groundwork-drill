@@ -74,7 +74,7 @@ const rerunCommand = (judgeRunId) => `node scripts/agent/token.mjs exec -- gh ru
 
 function missingVerdict({ headSha, event, judgeRunId, runUrl, mode }) {
   const failure = createFailure({ kind: 'no-verdict', what: `Judge run ${judgeRunId} gave no usable verdict for this commit`,
-    why: 'Gate fails closed when the verdict is missing, malformed, too large or made for another commit, base or mode.',
+    why: 'Gate fails closed when the verdict is missing, malformed, too large or made for another commit, base, mode or attempt of the run.',
     next: `Run \`${rerunCommand(judgeRunId)}\`.`, item: runUrl });
   return { mode, headSha, names: checkNames({ mode, pull: null, event }), result: 'fail', commentOn: [], failures: [failure], moreFailures: 0, warnings: [], details: '' };
 }
@@ -138,14 +138,39 @@ function renderReport({ mode, result, rerun, repoUrl, failures, moreFailures }) 
   return withinLimit([...head, ...more, ...failures.map((failure) => renderRefusal(failure, repoUrl))]);
 }
 
-async function postChecks({ client, repo }, report, { runUrl }) {
+export const isUnfinished = ({ status }) => status !== 'completed';
+
+/** The checks of a commit that the keeper posted itself under one of these names. An odd check of another App must not matter, so only its own are validated. */
+export async function readOwnChecks({ client, repo, config }, { headSha, names, isCheckRun }) {
+  const checksPath = apiPath('/repos/{owner}/{repo}/commits/{headSha}/check-runs', { ...repo, headSha });
+  const runs = await client.paginate(checksPath, { query: { filter: 'all' }, itemsKey: 'check_runs' });
+  const own = runs.filter((run) => run?.app?.slug === config.apps.release && names.includes(run.name));
+  if (!isList(own, isCheckRun)) throw new Error(`GET ${checksPath}: GitHub returned a malformed check run`);
+  return own;
+}
+
+function renderCheck(report, { runUrl }) {
   const state = report.mode === 'shadow' ? done('neutral') : STATES[report.result];
   const notes = [...report.warnings, report.details].filter(Boolean).join('\n');
   const output = { title: TITLES[report.result], summary: renderReport(report), text: notes && withinLimit([untrustedBlock(notes, '')]) };
-  for (const name of report.names) {
-    await client.request('POST', apiPath('/repos/{owner}/{repo}/check-runs', repo), { body: { name, head_sha: report.headSha, ...state, details_url: runUrl, output } });
-  }
-  return report.names;
+  return { ...state, details_url: runUrl, output };
+}
+
+// GitHub blocks a PR on an unfinished check even beside a newer pass. Only the names of this result: a pass for main must not become one for an Epic.
+async function closeWaiting(github, { mode, headSha, names }, check) {
+  if (mode === 'shadow' || isUnfinished(check)) return;
+  const own = await readOwnChecks(github, { headSha, names, isCheckRun: ({ id, status }) => isNumber(id) && isText(status) });
+  for (const { id } of own.filter(isUnfinished)) await github.client.request('PATCH', apiPath('/repos/{owner}/{repo}/check-runs/{id}', { ...github.repo, id }), { body: check });
+}
+
+const waitingUnclosed = ({ rerun }, { runUrl }, error) => createFailure({ kind: 'waiting-unclosed',
+  what: `Gate could not close its older waiting checks on this commit: ${quote(error.message)}`,
+  why: 'GitHub blocks a PR on an unfinished check, even beside a newer pass, so Gate posts no pass until they are closed.',
+  next: `Run \`${rerun}\`. For an open PR the hourly sweep tries again too. If it fails again, ask the owner to check that the keeper App has the permission Checks: write.`, item: runUrl });
+
+async function postChecks({ client, repo }, { headSha, names }, check) {
+  for (const name of names) await client.request('POST', apiPath('/repos/{owner}/{repo}/check-runs', repo), { body: { name, head_sha: headSha, ...check } });
+  return names;
 }
 
 async function upsertComment({ client, repo, keeper }, number, report) {
@@ -188,8 +213,15 @@ const renderLog = (failures) => `${inert(failures.map(renderFailure))}${failures
 
 export async function postVerdict({ client, repo, config, verdict, trigger, log = () => {} }) {
   if (!RUN_ID.test(trigger.judgeRunId)) throw new TypeError('the judge run id must be digits');
-  const github = { client, repo, keeper: resolveActor(KEEPER, config) };
-  const { report: found, reason } = isForTrigger(verdict, trigger)
+  const github = { client, repo, config, keeper: resolveActor(KEEPER, config) };
+  // A rerun of the post job alone gets the verdict of an earlier attempt, and the project checks may have changed since.
+  const isCurrent = isText(trigger.attempt) && verdict?.attempt === trigger.attempt;
+  // A failure throws the PR out of the queue; without a new result the merge group keeps waiting.
+  if (verdict && !isCurrent && trigger.event === MERGE_GROUP) {
+    log(renderLog(missingVerdict(trigger).failures));
+    return { posted: [], reason: 'other-attempt', refusals: [], errors: ['the verdict is not of this attempt of the run'] };
+  }
+  const { report: found, reason } = isCurrent && isForTrigger(verdict, trigger)
     ? await lookAgain(github, verdict, trigger.event)
     : { report: missingVerdict(trigger), reason: 'no-verdict' };
   if (found === null) return { posted: [], reason, refusals: [], errors: [] };
@@ -198,15 +230,21 @@ export async function postVerdict({ client, repo, config, verdict, trigger, log 
   const report = { ...found, repoUrl, rerun: rerunCommand(trigger.judgeRunId) };
   // Printed before the first write, so that a failed write does not hide the refusals.
   log(renderLog(report.failures));
-  const posted = await postChecks(github, report, trigger);
-  const errors = await postComments(github, report);
+  const check = renderCheck(report, trigger);
+  const unclosed = await closeWaiting(github, report, check).catch((error) => error);
+  if (unclosed) log(renderLog([waitingUnclosed(report, trigger, unclosed)]));
+  const closeErrors = unclosed ? [`waiting checks: ${unclosed.message}`] : [];
+  // A refusal is posted all the same: an older pass may still stand on this head.
+  if (unclosed && report.result === 'pass') return { posted: [], reason: 'waiting-unclosed', refusals: [], errors: closeErrors };
+  const posted = await postChecks(github, report, check);
+  const errors = [...closeErrors, ...await postComments(github, report)];
   return { posted, reason, refusals: report.failures, errors };
 }
 
 export async function run({ env, readFile = readFileDefault, createClient = createClientDefault, stdout = (text) => process.stdout.write(text) }) {
   const { workflow_run: signal } = JSON.parse(await readFile(env.GITHUB_EVENT_PATH, 'utf8'));
   const runUrl = `${env.GITHUB_SERVER_URL}/${env.GITHUB_REPOSITORY}/actions/runs/${env.GITHUB_RUN_ID}`;
-  const trigger = { headSha: signal?.head_sha, event: signal?.event, judgeRunId: env.GITHUB_RUN_ID, runUrl, mode: env.GATE_MODE };
+  const trigger = { headSha: signal?.head_sha, event: signal?.event, judgeRunId: env.GITHUB_RUN_ID, attempt: env.GITHUB_RUN_ATTEMPT, runUrl, mode: env.GATE_MODE };
   if (!isSha(trigger.headSha)) throw new Error('the workflow_run payload names no head commit');
   // An absent token would make the client fall back to GITHUB_TOKEN, so it is passed as empty and refused.
   const client = createClient({ env, token: env.KEEPER_TOKEN ?? '' });

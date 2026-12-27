@@ -93,7 +93,7 @@ const isTooLarge = (verdict) => Buffer.byteLength(JSON.stringify(verdict)) > MAX
 
 function makeVerdict(context, { pull, commentOn, result, failures, warnings = [], details = '' }) {
   const kept = failures.slice(0, MAX_FAILURES).map(clipFailure);
-  let verdict = { version: 1, mode: context.mode, headSha: context.headSha, result, pull,
+  let verdict = { version: 1, attempt: context.env.GITHUB_RUN_ATTEMPT, mode: context.mode, headSha: context.headSha, result, pull,
     commentOn: commentOn.slice(0, MAX_COMMENTS),
     failures: kept, moreFailures: failures.length - kept.length, warnings, details };
   if (isTooLarge(verdict)) verdict = { ...verdict, warnings: [], details: '' };

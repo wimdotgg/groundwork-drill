@@ -8,17 +8,18 @@ const [HEAD, OTHER] = ['a'.repeat(40), 'b'.repeat(40)];
 const URL_PR = 'https://github.com/o/r/pull/7';
 const COMMAND = 'node scripts/agent/token.mjs exec -- gh run rerun 99';
 const outsideBlocks = (markdown) => markdown.replace(/^(`{3,})[^\n]*\n[\s\S]*?\n\1$/gm, '');
-const trigger = { headSha: HEAD, event: 'pull_request', judgeRunId: '99', runUrl: 'https://github.com/o/r/actions/runs/99' };
+const trigger = { headSha: HEAD, event: 'pull_request', judgeRunId: '99', attempt: '1', runUrl: 'https://github.com/o/r/actions/runs/99' };
 const live = { number: 7, state: 'open', head: { sha: HEAD }, base: { ref: 'main' }, draft: false, title: 'T', body: 'B' };
 const pull = { number: 7, url: URL_PR, headSha: HEAD, baseRef: 'main', draft: false, textHash: textHash(live) };
 const failure = { kind: 'size', what: 'Too large.', why: 'Limit.', next: 'Split it.', item: URL_PR };
-const make = (changes) => ({ version: 1, mode: 'active', headSha: HEAD, result: 'fail', pull, commentOn: [7],
+const make = (changes) => ({ version: 1, attempt: '1', mode: 'active', headSha: HEAD, result: 'fail', pull, commentOn: [7],
   failures: [failure], moreFailures: 0, warnings: [], details: '', ...changes });
 const passing = (changes) => make({ result: 'pass', failures: [], ...changes });
 const [ok, COMMENTS] = [(data) => ({ status: 200, data }), 'GET /repos/o/r/issues/7/comments?per_page=100'];
+const checksAt = (sha) => `GET /repos/o/r/commits/${sha}/check-runs?filter=all&per_page=100`;
 const routes = (changes) => ({
   'GET /repos/o/r/pulls/7': ok(live), [COMMENTS]: ok([]), 'POST /repos/o/r/check-runs': { status: 201 }, 'POST /repos/o/r/issues/7/comments': { status: 201 },
-  'PATCH /repos/o/r/issues/comments/1': ok({}), ...changes,
+  'PATCH /repos/o/r/issues/comments/1': ok({}), [checksAt(HEAD)]: ok({ check_runs: [] }), [checksAt(OTHER)]: ok({ check_runs: [] }), ...changes,
 });
 
 async function post(verdict, changes, triggered = trigger) {
@@ -30,7 +31,7 @@ async function post(verdict, changes, triggered = trigger) {
   };
   const outcome = await postVerdict({ client, repo, config, verdict, trigger: triggered });
   const checks = writes.filter(({ path }) => path.endsWith('/check-runs')).map(({ body }) => body);
-  return { outcome, checks, comments: writes.filter(({ path }) => !path.endsWith('/check-runs')) };
+  return { outcome, checks, writes, comments: writes.filter(({ path }) => !path.includes('/check-runs')) };
 }
 const states = (checks) => checks.map(({ name, status, conclusion }) => [name, status, conclusion]);
 const done = (name, conclusion) => [name, 'completed', conclusion];
@@ -61,6 +62,47 @@ test('each result gives its conclusion and shadow is always neutral', async () =
   for (const verdict of [make({ mode: 'shadow' }), passing({ mode: 'shadow' }), { ...pending, mode: 'shadow' }])
     assert.deepEqual(states((await post(verdict)).checks), [done('Gate (shadow)', 'neutral')]);
   assert.deepEqual(states((await post(null, {}, { ...trigger, mode: 'shadow' })).checks), [done('Gate (shadow)', 'neutral')]);
+});
+
+const stored = (id, changes) => ({ id, name: 'Gate', status: 'in_progress', app: { slug: 'keeper' }, ...changes });
+/** The first check on one page and the others on the next; without any, a listing has no answer. */
+const holding = ([first, ...others], sha = HEAD) => ({ [checksAt(sha)]: first && { ...ok({ check_runs: [first] }), headers: { link: `<https://api.github.com${checksAt(sha).slice(4)}&page=2>; rel="next"` } },
+  [`${checksAt(sha)}&page=2`]: ok({ check_runs: others }), 'PATCH /repos/o/r/check-runs/1': ok({}), 'PATCH /repos/o/r/check-runs/2': ok({}) });
+const queued = { ...trigger, headSha: OTHER, event: 'merge_group' };
+
+test('a final result first closes every waiting check of the keeper under its names, and a waiting or shadow result does not even look', async () => {
+  const [several, passed] = [[stored(1), stored(3, { app: { slug: 'other' } }), stored(2, { status: 'queued' })], stored(3, { status: 'completed' })];
+  const bases = [stored(1, { name: 'Gate (epic)' }), stored(2)];
+  const rows = [
+    ['pass', passing(), several, ['1 success', '2 success', 'new success']], ['refusal', make(), several, ['1 failure', '2 failure', 'new failure']],
+    ['started again after a pass', make({ result: 'pending' }), [], ['new undefined']], ['finished again', passing(), [passed, stored(1)], ['1 success', 'new success']],
+    ['pass for one base', passing(), bases, ['2 success', 'new success']], ['refusal of both', null, bases, ['1 failure', '2 failure', 'new failure', 'new failure']],
+    ['waiting merge group', make({ headSha: OTHER, pull: null, result: 'pending' }), [], ['new undefined'], queued],
+    ['finished merge group', passing({ headSha: OTHER }), [stored(1)], ['1 success', 'new success'], queued], ['shadow', passing({ mode: 'shadow' }), [], ['new neutral']],
+  ];
+  for (const [name, verdict, checks, expected, triggered = trigger] of rows) {
+    const { writes } = await post(verdict, holding(checks, triggered.headSha), triggered);
+    const [first, ...others] = writes.filter(({ path }) => path.includes('/check-runs')).map(({ path, body: { name: _name, head_sha: _sha, ...body } }) => ({ id: path.match(/\d+$/)?.[0] ?? 'new', body }));
+    assert.deepEqual([first, ...others].map(({ id, body }) => `${id} ${body.conclusion}`), expected, name);
+    for (const { body } of others) assert.deepEqual(body, first.body, name);
+  }
+});
+
+test('waiting checks that cannot be read or closed stop a pass, not a refusal', async () => {
+  const answers = [403, 404, 500].flatMap((status) => [{ ...holding([stored(1)]), 'PATCH /repos/o/r/check-runs/1': { status } }, { [checksAt(HEAD)]: { status } }]);
+  for (const changes of [...answers, { [checksAt(HEAD)]: ok({}) }, holding([stored('x')]), holding([stored(1, { status: undefined })])]) {
+    const outcomes = [await post(passing(), changes), await post(make(), changes)];
+    assert.deepEqual(outcomes.map(({ checks, outcome }) => [states(checks), outcome.errors.length]), [[[], 1], [[done('Gate', 'failure')], 1]]);
+  }
+});
+
+test('a pass of another attempt of the run is refused on a PR and leaves a merge group waiting', async () => {
+  for (const [judged, posting] of [['1', '2'], [undefined, '1'], [1, '1'], ['1', undefined], [undefined, undefined]]) {
+    const { checks, writes, outcome } = await post(passing({ attempt: judged }), holding([stored(1)]), { ...trigger, attempt: posting });
+    assert.deepEqual([writes[0].body.conclusion, states(checks), outcome.reason], ['failure', BOTH_FAILED, 'no-verdict']);
+    const group = await post(passing({ headSha: OTHER, attempt: judged }), holding([], OTHER), { ...queued, attempt: posting });
+    assert.deepEqual([group.writes, group.outcome.errors.length], [[], 1]);
+  }
 });
 
 test('a missing, malformed, oversized or foreign verdict is not accepted', () => {
@@ -177,7 +219,7 @@ test('a refusal of several PRs is not posted once all of them closed or moved, a
 
 test('the command posts with the keeper token and logs each refusal as text and annotation', async () => {
   const env = { VERDICT: JSON.stringify(make()), GATE_MODE: 'active', KEEPER_TOKEN: 'k', GITHUB_REPOSITORY: 'o/r',
-    GITHUB_EVENT_PATH: 'event.json', GITHUB_RUN_ID: '99', GITHUB_SERVER_URL: 'https://github.com' };
+    GITHUB_EVENT_PATH: 'event.json', GITHUB_RUN_ID: '99', GITHUB_RUN_ATTEMPT: '1', GITHUB_SERVER_URL: 'https://github.com' };
   const readFile = async () => JSON.stringify({ workflow_run: { head_sha: HEAD, event: 'pull_request' } });
   let [log, failed] = ['', ''];
   const createClient = ({ token }) => (assert.equal(token, 'k'), createFixtureClient(routes({ 'POST /repos/o/r/issues/7/comments': { status: 403 } })));
@@ -187,5 +229,8 @@ test('the command posts with the keeper token and logs each refusal as text and 
   const broken = { env, readFile, createClient: () => createFixtureClient(routes({ 'POST /repos/o/r/check-runs': { status: 422 } })), stdout: (text) => { failed += text; } };
   await assert.rejects(run(broken), /422/);
   assert.match(failed, /::error title=Gate size::WHAT: Too large/);
+  const unclosed = { ...broken, env: { ...env, VERDICT: JSON.stringify(passing()) }, createClient: () => createFixtureClient(routes({ [checksAt(HEAD)]: { status: 403 } })) };
+  assert.equal(await run(unclosed), 1);
+  assert.match(failed, /WHAT: Gate could not close its older waiting checks .+\nWHY: .+\nNEXT: Run `node .+ gh run rerun 99`\. .*hourly sweep.*\n[^]*::error title=Gate waiting-unclosed::[^]*posted: nothing/);
   await assert.rejects(run({ env: { ...env, KEEPER_TOKEN: undefined, GITHUB_TOKEN: 'other' }, readFile }), /token is empty/);
 });
