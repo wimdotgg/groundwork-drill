@@ -126,6 +126,9 @@ const postedWhats = ({ summary }) => summary.split(/\r?\n/).filter((line) => lin
 const saysTheSame = (posted, { result, failures }) => posted.title === TITLES[result]
   && isDeepStrictEqual(postedWhats(posted).sort(), failures.map(({ what }) => `WHAT: ${what}`).sort());
 
+// Only a new post of a final result closes the unfinished checks beside it; until then GitHub blocks the PR.
+const leavesUnfinished = (posted, { result }) => posted.hasUnfinished && result !== 'pending';
+
 const unread = (what, error) => ({ kind: 'result-unread', what: `${what}: ${quote(error.message)}`, why: UNREAD_WHY, next: RERUN_STEP });
 
 async function judgeMissing(context, live) {
@@ -157,6 +160,6 @@ export const judgeForSweep = (judge = judgePull) => async (context, subject, rul
   }
   const { posted, isMissing } = found;
   const judgement = isMissing ? await judgeMissing(context, live) : await judge(context, subject, rules);
-  if (judgement.none || !posted || !saysTheSame(posted, judgement)) return judgement;
+  if (judgement.none || !posted || leavesUnfinished(posted, judgement) || !saysTheSame(posted, judgement)) return judgement;
   return { none: `the posted result still says the same: ${posted.title}` };
 };

@@ -15,13 +15,13 @@ const textOf = (file) => readFileSync(new URL(`../../${file}`, import.meta.url),
 const config = await loadConfig({ root: ROOT });
 const { pulls: PULLS, answers } = JSON.parse(textOf('scripts/ci/fixtures/gate-sweep.json'));
 const REPO = '/repos/wimdotgg/groundwork';
-const env = { GITHUB_ACTIONS: 'true', GITHUB_REPOSITORY: 'wimdotgg/groundwork', GITHUB_SERVER_URL: 'https://github.com', GITHUB_RUN_ID: '99',
+const env = { GITHUB_ACTIONS: 'true', GITHUB_REPOSITORY: 'wimdotgg/groundwork', GITHUB_SERVER_URL: 'https://github.com', GITHUB_RUN_ID: '99', GITHUB_RUN_ATTEMPT: '1',
   GITHUB_TOKEN: 'read', GITHUB_OUTPUT: 'output', GATE_MODE: 'shadow' };
 const [MAIN, CHILD, LANDING, TWO] = ['a', 'b', 'c', 'd'].map((digit) => digit.repeat(40));
 const NAMES = ['Gate (shadow)', 'Gate', 'Gate (epic)'];
 const STORED = /^commits\/(\w+)\/check-runs\?filter=all$/;
 /** One check of the keeper. */
-const check = (sha, name, change = {}) => ({ id: 1, name, head_sha: sha, app: { slug: config.apps.release },
+const check = (sha, name, change = {}) => ({ id: 1, name, status: 'completed', head_sha: sha, app: { slug: config.apps.release },
   output: { title: 'passed', summary: 'text' }, ...change });
 const WAITING = { output: { title: 'waiting for project checks', summary: 'text' } };
 const PENDING = [MAIN, CHILD, LANDING, TWO].flatMap((sha) => NAMES.map((name) => check(sha, name, WAITING)));
@@ -39,6 +39,8 @@ function gitHub({ change = {}, routes = {}, checks: before = PENDING, lastEdited
     calls.push({ method, path, token: headers.Authorization.slice('Bearer '.length), body: body && JSON.parse(body) });
     if (path === '/graphql') return Response.json({ data: { repository: { pullRequest: { isInMergeQueue: false, lastEditedAt } } } });
     if (path.endsWith('/check-runs')) checks.push({ ...JSON.parse(body), id: 1000 + checks.length, app: { slug: config.apps.release } });
+    const edited = method === 'PATCH' && checks.find(({ id }) => path.endsWith(`/check-runs/${id}`));
+    if (edited) Object.assign(edited, JSON.parse(body));
     if (method !== 'GET') return Response.json({}, { status: 201 });
     const name = path.slice(REPO.length + 1), stored = STORED.exec(name);
     const answer = stored && !(name in known) ? { check_runs: checks.filter((run) => run.head_sha === stored[1]) } : known[name];
@@ -67,7 +69,7 @@ async function sweepHead(sha, world, { postWorld = world, GATE_MODE = 'shadow' }
 
 function assertOnlyObserves(worlds) {
   for (const { calls, writes } of worlds) {
-    for (const { method, path, token } of writes()) assert.match(`${token}: ${method} ${path}`, /^keeper: (POST \S+\/check-runs|POST \S+\/issues\/\d+\/comments|PATCH \S+\/issues\/comments\/\d+)$/);
+    for (const { method, path, token } of writes()) assert.match(`${token}: ${method} ${path}`, /^keeper: (POST \S+\/check-runs|PATCH \S+\/check-runs\/\d+|POST \S+\/issues\/\d+\/comments|PATCH \S+\/issues\/comments\/\d+)$/);
     for (const { body } of calls.filter(({ path }) => path === '/graphql')) assert.match(body.query, /^query\((?!.*mutation)/s);
   }
 }
@@ -235,6 +237,22 @@ test('every sweep judges again and writes only a verdict that differs from the p
   }
   for (const options of [{ routes: { [`commits/${MAIN}/check-runs?filter=all`]: null } }, result({ output: { title: '', summary: 'text' } })]) {
     assert.deepEqual(kindsOf(await sweepHead(MAIN, gitHub(options))), ['result-unread']);
+  }
+});
+
+test('a waiting check left beside a newer final result is closed once, and an unchanged waiting result is not posted again', async () => {
+  const jobs = { jobs: config.checks.required.map((name) => ({ name, status: 'in_progress', conclusion: null, html_url: null })) };
+  const closing = [['PATCH', 'success'], ['POST', 'success']];
+  for (const [sha, name] of [[MAIN, 'Gate'], [CHILD, 'Gate (epic)']]) {
+    const [waiting, passed] = [{ ...WAITING, status: 'in_progress' }, { id: 2 }].map((change) => check(sha, name, change));
+    const refused = { ...passed, output: { title: 'refused', summary: 'WHAT: old\nWHY: x' } };
+    for (const [checks, writes, routes] of [[[waiting, passed], closing], [[waiting, refused], closing], [[waiting], closing],
+      [[passed], [['POST', undefined]], { 'actions/runs/1/jobs': jobs, 'actions/runs/2/jobs': jobs }]]) {
+      const world = gitHub({ checks: structuredClone(checks), routes });
+      const verdicts = [await sweepHead(sha, world, { GATE_MODE: 'active' }), await sweepHead(sha, world, { GATE_MODE: 'active' })];
+      assert.deepEqual([JSON.parse(verdicts[0]).result, verdicts[1]], [routes ? 'pending' : 'pass', 'none']);
+      assert.deepEqual(world.writes().map(({ method, body }) => [method, body.conclusion]), writes);
+    }
   }
 });
 

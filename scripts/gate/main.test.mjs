@@ -15,7 +15,7 @@ const ROOT = fileURLToPath(new URL('../../', import.meta.url));
 const config = await loadConfig({ root: ROOT });
 const REPO = 'wimdotgg/groundwork';
 const [HEAD, OTHER, BASE] = ['a', 'b', 'c'].map((digit) => digit.repeat(40));
-const env = { GITHUB_REPOSITORY: REPO, GITHUB_RUN_ID: '99' };
+const env = { GITHUB_REPOSITORY: REPO, GITHUB_RUN_ID: '99', GITHUB_RUN_ATTEMPT: '1' };
 const GROUP = { head_sha: OTHER, event: 'merge_group', head_branch: `gh-readonly-queue/main/pr-7-${BASE}` };
 
 const ok = (data) => ({ status: 200, data });
@@ -60,7 +60,7 @@ test('the command exits before any read when Gate is off, and refuses an unknown
 test('the verdict names the mode, the judged commit and what the judge found, for a PR and a merge group', async () => {
   const subjects = [];
   const { verdict } = await judged(prRoutes(), { subjects });
-  assert.deepEqual(verdict, { version: 1, mode: 'active', headSha: HEAD, result: 'pass', pull, commentOn: [7], failures: [], moreFailures: 0,
+  assert.deepEqual(verdict, { version: 1, attempt: '1', mode: 'active', headSha: HEAD, result: 'pass', pull, commentOn: [7], failures: [], moreFailures: 0,
     warnings: [], details: 'all good' });
   const group = (await judged(prRoutes(), { trigger: GROUP, subjects })).verdict;
   assert.deepEqual([group.headSha, group.pull.headSha], [OTHER, HEAD]);
