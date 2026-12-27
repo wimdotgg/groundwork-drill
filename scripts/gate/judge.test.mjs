@@ -323,7 +323,7 @@ test('a child without an approval is judged without a search for clean updates',
   assert.deepEqual(kinds(await judged(childRoutes(), { evaluators })), []);
 });
 
-const [BOT, RELEASER] = ['dependabot[bot]', 'github-actions[bot]'];
+const [BOT, RELEASER] = ['dependabot[bot]', 'wimdotgg-release[bot]'];
 const labeledBy = (login, name, pull) => ({ [one('issues/7')]: ok({ labels: [{ name }], title: pull.title, body: pull.body }),
   [list('issues/7/timeline')]: ok([{ event: 'labeled', label: { name }, actor: { login }, created_at: OPENED }]) });
 const TRAILER = '---\nupdated-dependencies:\n- dependency-name: foo\n  update-type: version-update:semver-minor\n...';

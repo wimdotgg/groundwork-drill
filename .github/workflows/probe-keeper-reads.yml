@@ -1,0 +1,39 @@
+name: probe-keeper-reads
+
+# Probe A18 of wimdotgg/groundwork#401: what the keeper can read of the desired settings. GET requests only.
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  reads:
+    if: github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: main
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      # Every permission the App holds, as read. GitHub refuses the token when the App lacks one of them.
+      - id: keeper
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          client-id: Iv23liaJleQs0W1ikljd
+          private-key: ${{ secrets.KEEPER_APP_KEY }}
+          permission-actions: read
+          permission-checks: read
+          permission-contents: read
+          permission-issues: read
+          permission-pull-requests: read
+      - env:
+          GH_TOKEN: ${{ steps.keeper.outputs.token }}
+          READER: ${{ steps.keeper.outputs.app-slug }}
+        run: node .github/probes/keeper-reads.mjs | tee -a "${GITHUB_STEP_SUMMARY}"

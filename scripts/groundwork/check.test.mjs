@@ -153,8 +153,8 @@ test('#395 AC3-AC4: each branch class requires only the check that Gate posts fo
   const rulesOf = (name) => rulesets.find((ruleset) => ruleset.name === name).rules;
   const parametersOf = (name, type) => rulesOf(name).find((rule) => rule.type === type).parameters;
   const { required_status_checks: [{ integration_id: keeper }], ...policy } = parametersOf('main', 'required_status_checks');
-  // The drill has no keeper App: its stand-in posts as GitHub Actions.
-  assert.equal(keeper, GITHUB_ACTIONS_APP_ID);
+  // Every organization has its own keeper, so only the App that any workflow can post as is named here.
+  assert.ok(Number.isInteger(keeper) && keeper !== GITHUB_ACTIONS_APP_ID, String(keeper));
   for (const [name, baseRef] of [['main', 'main'], ['epic-branches', 'epic/1']]) {
     const posted = checkNames({ mode: 'active', pull: { baseRef } }).map((context) => ({ context, integration_id: keeper }));
     assert.deepEqual([posted.length, parametersOf(name, 'required_status_checks').required_status_checks], [1, posted]);
