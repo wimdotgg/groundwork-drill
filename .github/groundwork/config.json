@@ -9,7 +9,7 @@
   "apps": {
     "admin": "wimdotgg-admin",
     "agent": "wimdotgg-agent",
-    "release": "github-actions"
+    "release": "wimdotgg-release"
   },
   "trustedAuthors": [
     { "actor": "owner", "scope": "any" },

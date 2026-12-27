@@ -14,7 +14,7 @@ const head = 'a'.repeat(40);
 const owner = 'wianvdm';
 const agent = 'wimdotgg-agent[bot]';
 const dependabot = 'dependabot[bot]';
-const release = 'github-actions[bot]';
+const release = 'wimdotgg-release[bot]';
 const common = ['base', 'metadata', 'approvals', 'checks', 'size', 'integrity'];
 const file = (filename, previousFilename = null) => ({ filename, previousFilename });
 
