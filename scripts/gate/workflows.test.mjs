@@ -80,18 +80,20 @@ test('the three jobs hold only the rights and the time they need', () => {
   assert.match(GATE, /^permissions: \{\}$/m);
   assert.doesNotMatch(job('mode'), /permissions:/);
   assert.deepEqual(entries(job('judge'), '    permissions:'), judgeRights);
-  assert.deepEqual(entries(job('post'), '    permissions:'), ['checks: write', 'contents: read', 'pull-requests: write']);
+  assert.deepEqual(entries(job('post'), '    permissions:'), ['contents: read']);
   const timeouts = ['mode', 'judge', 'post'].map((name) => job(name).match(/^ {4}timeout-minutes: (\d+)$/m)?.[1]);
   assert.deepEqual(timeouts, ['5', '20', '10']);
 });
 
 test('only post names the keeper key or an environment, and its token writes only checks and pull requests', () => {
   for (const name of ['mode', 'judge']) assert.doesNotMatch(job(name), /KEEPER_APP_KEY|secrets|environment:/);
-  // The drill has no keeper App: post writes with the token of its own job.
-  assert.equal(count(GATE, 'secrets'), 0);
-  assert.equal(count(GATE, 'environment:'), 0);
-  assert.equal(count(GATE, APP_TOKEN), 0);
-  assert.deepEqual(GATE.match(/KEEPER.*/g), ['KEEPER_TOKEN: ${{ github.token }}']);
+  assert.equal(count(GATE, 'secrets'), 1);
+  assert.equal(count(GATE, 'environment:'), 1);
+  assert.match(job('post'), /^ {4}environment: main$/m);
+  assert.deepEqual(entries(stepsOf('post').find((step) => step.includes(APP_TOKEN)), '        with:'), [
+    'client-id: Iv23liaJleQs0W1ikljd', 'private-key: ${{ secrets.KEEPER_APP_KEY }}',
+    'permission-checks: write', 'permission-pull-requests: write',
+  ]);
 });
 
 test('the jobs use only pinned actions, and every checkout takes the default branch without credentials', () => {
@@ -104,7 +106,7 @@ test('the jobs use only pinned actions, and every checkout takes the default bra
   const uncached = ['node-version: 24', 'package-manager-cache: false'];
   assert.equal(setups.length, 2);
   for (const setup of setups) assert.deepEqual(entries(setup, '        with:'), uncached);
-  assert.deepEqual(['mode', 'judge', 'post'].map(actionsOf), [[], [CHECKOUT, SETUP_NODE], [CHECKOUT, SETUP_NODE]]);
+  assert.deepEqual(['mode', 'judge', 'post'].map(actionsOf), [[], [CHECKOUT, SETUP_NODE], [CHECKOUT, SETUP_NODE, APP_TOKEN]]);
   for (const line of read('gate').split('\n').filter((each) => each.includes('uses:'))) {
     assert.match(line, /@[0-9a-f]{40} # v\d+\.\d+\.\d+$/);
   }
@@ -126,17 +128,16 @@ test('judge and post run only when the mode is on and a signal event started the
 test('the scripts get their inputs through env, and no expression stands inside a run block', () => {
   const inputsOf = (name) => entries(stepsOf(name).at(-1), '        env:');
   const mode = 'GATE_MODE: ${{ needs.mode.outputs.mode }}';
-  // The drill writes the mode in its own copy; the PR of #396 changes shadow to active here and in gate-sweep.yml.
-  assert.match(entries(stepsOf('mode')[0].replace(/^/, '      '), '        env:').join(), /^GATE_MODE: (shadow|active)$/);
+  assert.deepEqual(entries(stepsOf('mode')[0].replace(/^/, '      '), '        env:'), ['GATE_MODE: active']);
   assert.equal(count(GATE, 'vars.'), 0);
   assert.match(stepsOf('mode')[0], /^id: mode\n/);
   assert.match(stepsOf('judge').at(-1), /^id: judge\n/);
-  assert.match(stepsOf('post').at(-2), /^uses: actions\/setup-node@/);
+  assert.match(stepsOf('post').at(-2), /^id: keeper\n/);
   assert.match(job('mode'), /^ {6}mode: \$\{\{ steps\.mode\.outputs\.mode \}\}$/m);
   assert.match(job('judge'), /^ {6}verdict: \$\{\{ steps\.judge\.outputs\.verdict \}\}$/m);
   assert.deepEqual(runScripts(GATE).slice(1), ['node scripts/gate/main.mjs', 'node scripts/gate/post.mjs']);
   assert.deepEqual(inputsOf('judge'), ['GITHUB_TOKEN: ${{ github.token }}', mode]);
-  const posted = ['KEEPER_TOKEN: ${{ github.token }}', 'VERDICT: ${{ needs.judge.outputs.verdict }}'];
+  const posted = ['KEEPER_TOKEN: ${{ steps.keeper.outputs.token }}', 'VERDICT: ${{ needs.judge.outputs.verdict }}'];
   assert.deepEqual(inputsOf('post'), [...posted, mode]);
   for (const script of [...runScripts(SIGNAL), ...runScripts(GATE)]) assert.ok(!script.includes('${{'), script);
 });

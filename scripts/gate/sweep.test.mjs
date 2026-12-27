@@ -120,7 +120,7 @@ test('a closed PR and a head that moved before or after the judgement get no wri
 });
 
 test('a whole shadow sweep writes only neutral shadow checks and the one keeper comment', async () => {
-  const world = gitHub({ routes: { 'issues/12/comments': [{ id: 900, user: { login: 'github-actions[bot]' }, body: addMarker('old', 'gate') }] } });
+  const world = gitHub({ routes: { 'issues/12/comments': [{ id: 900, user: { login: 'wimdotgg-release[bot]' }, body: addMarker('old', 'gate') }] } });
   for (const { sha } of JSON.parse((await start('plan', world)).output.heads)) await sweepHead(sha, world);
   const check = `keeper: POST ${REPO}/check-runs`;
   assert.deepEqual(world.writes().map(({ method, path, token }) => `${token}: ${method} ${path}`), [check, check, check, `keeper: POST ${REPO}/issues/9/comments`,
@@ -293,24 +293,22 @@ function below(text, header) {
 const entries = (text, header) => below(text, header).split('\n').map((line) => line.trim());
 
 test('the sweep starts hourly or by hand, on the default branch with a mode set, and shares the group of a judged event', () => {
-  assert.deepEqual(entries(SWEEP, 'on:'), ['workflow_dispatch:']);
+  assert.deepEqual(entries(SWEEP, 'on:'), ['schedule:', "- cron: '17 * * * *'", 'workflow_dispatch:']);
   const [plan, sweep] = ['  plan:', '  sweep:'].map((header) => below(SWEEP, header));
   assert.match(plan, /^ {4}if: github\.event_name == 'schedule' \|\| github\.ref_name == github\.event\.repository\.default_branch$/m);
   assert.deepEqual(entries(plan, '    permissions:'), ['contents: read', 'pull-requests: read']);
-  const [, mode] = GATE.match(/^ {10}GATE_MODE: (shadow|active)$/m);
-  assert.deepEqual(entries(plan, '        env:'), ['GITHUB_TOKEN: ${{ github.token }}', `GATE_MODE: ${mode}`]);
   assert.ok(plan.includes(below(GATE, '  judge:').match(/ {4}steps:\n[^]*?(?= {6}- id: judge)/)[0]), 'plan checks out and sets up as gate.yml does');
   assert.match(sweep, /^ {4}if: needs\.plan\.outputs\.heads != ''$/m);
   const judged = GATE.match(/^ {2}group: (.*)$/m)[1].replace(/\$\{\{ github\S+ \}\}/, 'SHA').replace(/\$\{\{ contains\(.*&& '(\w+)' \|\|.*\}\}/, '$1');
   assert.deepEqual(entries(sweep, '    concurrency:'), [`group: ${judged.replace('SHA', '${{ matrix.head.sha }}')}`, 'cancel-in-progress: false']);
-  assert.deepEqual(entries(sweep, '    permissions:'), ['actions: read', 'contents: read', 'issues: read', 'pull-requests: write', 'checks: write']);
+  assert.deepEqual(entries(sweep, '    permissions:'), [...new Set(['  judge:', '  post:'].flatMap((job) => entries(below(CALLED, job), '    permissions:')))]);
 });
 
 test('only post can use the keeper key: the caller passes that one secret by name', () => {
-  // The drill has no keeper App: post writes with the token of its own job, and nothing names a secret or an environment.
-  assert.doesNotMatch(SWEEP, /KEEPER|inherit|environment:|secrets/);
-  assert.deepEqual(CALLED.match(/KEEPER.*|inherit.*|environment:.*|secrets.*/g), ['KEEPER_TOKEN: ${{ github.token }}']);
-  assert.deepEqual(entries(below(CALLED, '  post:'), '    permissions:'), ['checks: write', 'contents: read', 'pull-requests: write']);
+  const passed = 'KEEPER_APP_KEY: ${{ secrets.KEEPER_APP_KEY }}';
+  assert.deepEqual(entries(SWEEP, '    secrets:'), [passed]);
+  assert.doesNotMatch(SWEEP.replace(passed, ''), /KEEPER|inherit|environment:|secrets\./);
+  assert.deepEqual(entries(CALLED, '    secrets:'), ['KEEPER_APP_KEY: { required: true }']);
   assert.doesNotMatch(below(CALLED, '  judge:'), /KEEPER|secrets|environment:/);
   for (const text of [SWEEP, CALLED]) assert.match(text, /^permissions: \{\}$/m);
 });
