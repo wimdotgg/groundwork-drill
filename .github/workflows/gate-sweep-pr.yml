@@ -6,6 +6,8 @@ on:
     inputs:
       head_sha: { type: string, required: true }
       mode: { type: string, required: true }
+    secrets:
+      KEEPER_APP_KEY: { required: true }
 
 permissions: {}
 
@@ -42,10 +44,9 @@ jobs:
     if: always() && needs.judge.outputs.verdict != 'none'
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    environment: main
     permissions:
-      checks: write
       contents: read
-      pull-requests: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -55,9 +56,16 @@ jobs:
         with:
           node-version: 24
           package-manager-cache: false
+      - id: keeper
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          client-id: Iv23liaJleQs0W1ikljd
+          private-key: ${{ secrets.KEEPER_APP_KEY }}
+          permission-checks: write
+          permission-pull-requests: write
       - name: Post the result
         env:
-          KEEPER_TOKEN: ${{ github.token }}
+          KEEPER_TOKEN: ${{ steps.keeper.outputs.token }}
           VERDICT: ${{ needs.judge.outputs.verdict }}
           GATE_MODE: ${{ inputs.mode }}
           HEAD_SHA: ${{ inputs.head_sha }}

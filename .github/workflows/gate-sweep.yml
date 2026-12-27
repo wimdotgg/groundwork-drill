@@ -1,6 +1,8 @@
 name: gate-sweep
 
 on:
+  schedule:
+    - cron: '17 * * * *'
   workflow_dispatch:
 
 permissions: {}
@@ -48,11 +50,14 @@ jobs:
       cancel-in-progress: false
     permissions:
       actions: read
+      checks: read
       contents: read
       issues: read
-      pull-requests: write
-      checks: write
+      pull-requests: read
     uses: ./.github/workflows/gate-sweep-pr.yml # zizmor: ignore[self-repository] called at the commit of this file, as in ci.yml
     with:
       head_sha: ${{ matrix.head.sha }}
       mode: ${{ needs.plan.outputs.mode }}
+    # Empty here: only post, which names the environment, gets the value. Without this line it would be empty there too.
+    secrets:
+      KEEPER_APP_KEY: ${{ secrets.KEEPER_APP_KEY }}

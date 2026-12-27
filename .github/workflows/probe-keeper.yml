@@ -1,0 +1,110 @@
+name: probe-keeper
+
+# Probes A8 and A10 of wimdotgg/groundwork#401. The keeper updates, merges or tries to change a tag; GitHub Actions
+# posts a foreign Gate or tries to create a tag. Every run prints what GitHub answered.
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        type: choice
+        options: [update, merge, change-tag, foreign-gate, foreign-tag]
+        required: true
+      pr: { type: string, required: false }
+      head_sha: { type: string, required: false }
+      method:
+        type: choice
+        options: [squash, merge]
+        default: squash
+      message: { type: string, required: false, description: Commit body; empty sends an empty string }
+      tag: { type: string, required: false }
+
+permissions: {}
+
+concurrency:
+  group: probe-keeper
+  cancel-in-progress: false
+
+env:
+  ACTION: ${{ inputs.action }}
+  PR: ${{ inputs.pr }}
+  HEAD_SHA: ${{ inputs.head_sha }}
+  METHOD: ${{ inputs.method }}
+  MESSAGE: ${{ inputs.message }}
+  TAG: ${{ inputs.tag }}
+
+jobs:
+  keeper:
+    if: "!startsWith(inputs.action, 'foreign-') && github.ref_name == github.event.repository.default_branch"
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: main
+    steps:
+      # Without permission-workflows on purpose: this is question 1 of the probe.
+      - id: keeper
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          client-id: Iv23liaJleQs0W1ikljd
+          private-key: ${{ secrets.KEEPER_APP_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+      - env:
+          GH_TOKEN: ${{ steps.keeper.outputs.token }}
+        run: |
+          repo="repos/${GITHUB_REPOSITORY}"
+          pull="${repo}/pulls/${PR}"
+          echo "action=${ACTION} pr=${PR} head=${HEAD_SHA} tag=${TAG} at=$(date -u +%FT%TZ)"
+          # Passes only on a refusal by a ruleset. Anything else ends the job before the next write.
+          refused() {
+            if out="$(gh api -i "$@" 2>&1)"; then echo "${out}"; echo "::error::GitHub accepted the write."; return 1; fi
+            echo "${out}"
+            grep -q '^HTTP/[0-9.]* 422' <<< "${out}" && grep -qi 'rule violation' <<< "${out}"
+          }
+          case "${ACTION}" in
+            update)
+              gh api -i --method PUT "${pull}/update-branch" -f expected_head_sha="${HEAD_SHA}"
+              ;;
+            merge)
+              title="$(gh api "${pull}" --jq .title)"
+              gh api -i --method PUT "${pull}/merge" -f sha="${HEAD_SHA}" -f merge_method="${METHOD}" \
+                -f commit_title="${title} (#${PR})" -f commit_message="${MESSAGE}"
+              ;;
+            change-tag)
+              gh api "${repo}/git/ref/tags/${TAG}" --jq '"before=" + .object.sha'
+              trap 'gh api "${repo}/git/ref/tags/${TAG}" --jq "\"after=\" + .object.sha"' EXIT
+              parent="$(gh api "${repo}/commits/${TAG}" --jq '.parents[0].sha')"
+              refused --method PATCH "${repo}/git/refs/tags/${TAG}" -f sha="${parent}" -F force=true
+              refused --method DELETE "${repo}/git/refs/tags/${TAG}"
+              exit 0
+              ;;
+          esac
+          sleep 10
+          gh api "${pull}" --jq '{state, merged, merged_by: .merged_by.login, head: .head.sha, merge_commit_sha, mergeable_state}'
+          commit="$(gh api "${pull}" --jq 'if .merged then .merge_commit_sha else .head.sha end')"
+          gh api "${repo}/commits/${commit}" \
+            --jq '{sha, author: .author.login, committer: .committer.login, parents: [.parents[].sha], message: .commit.message}'
+
+  foreign:
+    if: startsWith(inputs.action, 'foreign-') && github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      checks: write
+      contents: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          repo="repos/${GITHUB_REPOSITORY}"
+          # Passes only on a refusal by a ruleset. Anything else ends the job before the next write.
+          refused() {
+            if out="$(gh api -i "$@" 2>&1)"; then echo "${out}"; echo "::error::GitHub accepted the write."; return 1; fi
+            echo "${out}"
+            grep -q '^HTTP/[0-9.]* 422' <<< "${out}" && grep -qi 'rule violation' <<< "${out}"
+          }
+          if [ "${ACTION}" = foreign-tag ]; then
+            refused --method POST "${repo}/git/refs" -f ref=refs/tags/v0.0.0-probe -f sha="${GITHUB_SHA}"
+            exit 0
+          fi
+          gh api --method POST "${repo}/check-runs" -f name=Gate -f head_sha="${HEAD_SHA}" -f status=completed \
+            -f conclusion=success -f "output[title]=Foreign Gate" -f "output[summary]=Posted by GitHub Actions; probe only." \
+            --jq '{id, name, app: .app.id, conclusion, head_sha}'
