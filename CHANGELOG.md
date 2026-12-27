@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.12.0](https://github.com/wimdotgg/groundwork-drill/compare/v0.11.2...v0.12.0) (2026-12-27)
+
+
+### Features
+
+* **probes:** land the release probe Epic ([#124](https://github.com/wimdotgg/groundwork-drill/issues/124)) ([2b8ad46](https://github.com/wimdotgg/groundwork-drill/commit/2b8ad46f247abd2c85a0804fc99a170df37f4c7b))
+
 ## [0.11.2](https://github.com/wimdotgg/groundwork-drill/compare/v0.11.1...v0.11.2) (2026-12-27)
 
 
