@@ -21,7 +21,7 @@ Closes #<issue>
 - Risk: low | medium | high
 - Rollback:
 
-<!-- Only plan/E and epic/E PRs use this section; other PRs leave it empty. An empty section keeps the squash body empty. -->
+<!-- Only plan/E and epic/E PRs use this section; other PRs leave it empty. An empty section keeps the commit body empty. -->
 ## Release notes
 
 ## State  (checkpoint <checkpoint> · <time> · <agent> · session <session>)
