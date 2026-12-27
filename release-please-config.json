@@ -4,5 +4,6 @@
   "bump-minor-pre-major": true,
   "initial-version": "0.1.0",
   "extra-label": "automated",
+  "bootstrap-sha": "6453653cc9f266f3a8766858534ee030af2b8563",
   "packages": { ".": {} }
 }
