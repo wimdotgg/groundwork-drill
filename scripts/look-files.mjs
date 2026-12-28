@@ -1,3 +1,4 @@
+import { existsSync, readFileSync } from 'node:fs';
 import { readField, readText } from './look-read.mjs';
 import { notRead, quote } from './look-report.mjs';
 
@@ -24,6 +25,20 @@ const PERMISSIONS = /^["']?permissions["']?\s*:/m;
 const DEPLOYMENT_OFF = /(^[ \t]*|[{,][ \t]*)(["']?)deployment\2[ \t]*:[ \t]*(["']?)false\3(?=[ \t]*(?:$|[,}]))/gm;
 // An alias, a merge key or an escape can spell anything, so none of them proves that there is no push.
 const OPAQUE = /(?:^|[:[{,-])\s*\*[\w-]|<<|\\/;
+// Every line that a job of Gate has. Its environment holds the keeper key, no deployment. A job with any other line is judged.
+const GATE_RUN = /^\s*(?:- )?run: node scripts\/gate\/(?:(?:main|post|sweep)\.mjs(?: (?:plan|judge|post))?|sweep\.mjs drift|lanes\.mjs (?:choose|act))$/;
+const GATE_LINE = new RegExp(`^\\s*(?:- )?(?:${[
+  'uses: actions/(?:checkout|setup-node|create-github-app-token)@[\\da-f]{40}', 'ref: \\$\\{\\{ github\\.event\\.repository\\.default_branch \\}\\}',
+  'runs-on: ubuntu-latest', 'concurrency:', 'group: gate-sweep-act', 'cancel-in-progress: false', '(?:steps|with|env|permissions|outputs):', '(?:actions|checks|contents|issues|pull-requests): read', '(?:permission-(?:contents|issues)|issues): write', 'permission-(?:actions|contents|issues): read', 'steps: \\$\\{\\{ steps\\.choose\\.outputs\\.steps \\}\\}',
+  '(?:name|id|needs|if|timeout-minutes|environment|verdict|persist-credentials|node-version|package-manager-cache|client-id|private-key): .*',
+  '(?:permission-checks|permission-pull-requests|GITHUB_TOKEN|GATE_MODE|HEAD_SHA|KEEPER_TOKEN|VERDICT|STEPS|GATE_SWEEP_LANES): .*', '(?:always|contains)\\(.*',
+].join('|')})$`);
+// Any other key at the top, such as env or defaults, changes what a job does.
+const GATE_TOP = /^(?:\s|$|(?:name|on|permissions|concurrency|jobs):)/;
+const INSTALLED = '.github/groundwork/config.json';
+// The release lane is one long script, so a target's file is ours only when its whole text equals the kit's copy beside this code.
+const KIT_LANE = new URL('../.github/workflows/release-sweep.yml', import.meta.url);
+const KIT_LANE_TEXT = existsSync(KIT_LANE) ? readFileSync(KIT_LANE, 'utf8').replace(/\r\n?/g, '\n') : undefined;
 const TAG_ONLY_LINE = /^\s*(?:-\s|(?:tags|tags-ignore|paths|paths-ignore)\s*:)/;
 // Only these end the `on:` block: any other unindented line may continue a quoted or flow value.
 const NEXT_TOP_LEVEL_KEY = /^(?:name|run-name|permissions|env|defaults|concurrency|jobs)\s*:/;
@@ -96,9 +111,27 @@ function triggersFor(lines, branch) {
   return { push, afterPush, dispatchable: /\b(?:workflow|repository)_dispatch\b/.test(text), hasTags: word && /\btags\s*:/.test(text) };
 }
 
-function analyze(text, { path, branch }) {
+const isGateJob = ([header, ...job]) => /^\s*[\w-]+:$/.test(header) && job.some((line) => GATE_RUN.test(line))
+  && job.every((line) => !line || GATE_RUN.test(line) || GATE_LINE.test(line));
+
+/** The lines without the jobs that only run Gate; a job is told by its lines, not by the name of the file. */
+function withoutGateJobs(raw) {
+  const lines = raw.map((line) => line.trimEnd());
+  const start = lines.indexOf('jobs:') + 1;
+  const depth = indent(lines.slice(start).find((line) => line.trim()) ?? '');
+  if (start === 0 || depth === 0 || !lines.every((line) => GATE_TOP.test(line))) return raw;
+  const jobs = [];
+  for (const line of lines.slice(start)) {
+    if (jobs.length === 0 || (line.trim() && indent(line) <= depth)) jobs.push([]);
+    jobs.at(-1).push(line);
+  }
+  return [...lines.slice(0, start), ...jobs.filter((job) => !isGateJob(job)).flat()];
+}
+
+function analyze(text, { path, branch, isInstalled }) {
   const lines = text.split(/\r\n?|\n/).map(withoutComment);
-  const body = lines.join('\n');
+  const judged = isInstalled ? withoutGateJobs(lines) : lines;
+  const body = isInstalled && text.replace(/\r\n?/g, '\n') === KIT_LANE_TEXT ? '' : judged.join('\n');
   const jobs = body.slice(Math.max(body.search(/^["']?jobs["']?\s*:/m), 0));
   const releasePlease = /uses["']?\s*:[^\n]*release-please/i.test(jobs);
   const writesContents = /\bcontents["']?\s*:\s*["']?write\b/i.test(body);
@@ -113,6 +146,7 @@ function analyze(text, { path, branch }) {
   const unproven = word && !environment && !access && !writesContents && PERMISSIONS.test(body);
   return {
     ...triggersFor(lines, branch),
+    runsGate: judged.length < lines.length,
     deploy: (environment && !releasePlease) || (word && !unproven),
     unproven,
     access,
@@ -127,12 +161,14 @@ function analyze(text, { path, branch }) {
 
 async function readWorkflows({ read, target, branch }, entries, out) {
   const records = new Map();
+  // Elsewhere scripts/gate/ would be the project's own code.
+  const isInstalled = entries.some((entry) => entry.path === INSTALLED && entry.type === 'blob');
   for (const { path } of entries.filter((entry) => WORKFLOW_PATH.test(entry.path))) {
     const field = `workflow content ${quote(path)}`;
     const content = await readField(field, readText(read, { target, path, branch }));
     const next = `open https://github.com/${target}/actions and verify ${quote(path)}, then rerun Look`;
     if (content.denied) out.unreadable.push(notRead(field, content, next));
-    else records.set(path, { path, ...analyze(content.data, { path, branch }) });
+    else records.set(path, { path, ...analyze(content.data, { path, branch, isInstalled }) });
   }
   return records;
 }
@@ -182,6 +218,8 @@ function judgeWorkflows(context, records, out) {
     const { path, deploy, directRelease } = record;
     if (reached.has(path)) out.findings.push(...startedFindings(record, context.branch));
     if (tagged.has(path) && (deploy || directRelease)) out.findings.push(releaseFinding(`tag-only release workflow ${quote(path)}`));
+    if (record.runsGate && (reached.has(path) || tagged.has(path))) out.unreadable.push(hidden(`code that workflow ${quote(path)} runs`,
+      'it runs scripts/gate/, and Look reads no scripts', 'check once that scripts/gate/ is the folder that groundwork installed; Look keeps this line'));
     if (deploy || !(record.access || record.unproven) || !(reached.has(path) || tagged.has(path))) continue;
     const doubt = record.unproven ? 'a word in it names a deploy, but the file shows no access to make one'
       : 'it has secrets, write access or its own runner';

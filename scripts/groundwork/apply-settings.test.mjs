@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { GitHubError, createFixtureClient } from '../lib/github.mjs';
-import { SettingsError } from '../lib/settings.mjs';
+import { SettingsError, loadDesiredState, resolvePlaceholders } from '../lib/settings.mjs';
 import { OP, PERMISSIONS, SECTION_GROUPS, TOKEN_SCOPE, applySections, run, validateArgs } from './apply-settings.mjs';
 
 const REAL_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -16,6 +16,8 @@ const CONFIG = {
   apps: { admin: 'wimdotgg-admin', release: 'wimdotgg-release' },
   deploy: 'scripts',
 };
+const KEEPER_ID = 5796650;
+const OLD_CHECKS = ['Check', 'PR metadata', 'pr-size'].map((context) => ({ context, integration_id: 15368 }));
 const CONTROL = 'groundwork';
 const PROJECT = 'widget';
 const TOKEN = 'installation-token';
@@ -63,7 +65,8 @@ function readRoutes(repo, { kitInstalled = true, setupState = 'configured', live
     [`GET ${base}/actions/variables?per_page=100`]: { status: 200, data: { variables } },
     [`GET ${base}/labels?per_page=100`]: { status: 200, data: labels },
     'GET /users/wianvdm': { status: 200, data: { id: 11 } },
-    'GET /apps/wimdotgg-release': { status: 200, data: { id: 4242 } },
+    'GET /apps/wimdotgg-release': { status: 200, data: { id: KEEPER_ID } },
+    [`GET ${base}/pulls?direction=desc&per_page=30&sort=updated&state=all`]: { status: 200, data: [] },
   };
   routes[`GET ${base}/contents/.github/groundwork/kit-version.txt`] = kitInstalled ? OK : { status: 404, data: { message: 'Not Found' } };
   for (const summary of liveRulesets) {
@@ -211,6 +214,9 @@ test('exports the admin op contract', () => {
 
 test('validateArgs accepts an empty object and rejects unknown keys and non-objects', () => {
   assert.deepEqual(validateArgs({}), []);
+  assert.deepEqual(validateArgs({ requiredChecks: 'old' }), []);
+  for (const value of ['gate', 'OLD', '', true, null]) assert.deepEqual(validateArgs({ requiredChecks: value }), ['requiredChecks must be "old" when given']);
+  assert.deepEqual(validateArgs({ requiredChecks: 'old', ref: 'abc' }), ['unknown key "ref"']);
   assert.deepEqual(validateArgs({ ref: 'abc' }), ['unknown key "ref"']);
   assert.deepEqual(validateArgs(null), ['args must be a JSON object']);
   assert.deepEqual(validateArgs([]), ['args must be a JSON object']);
@@ -277,6 +283,8 @@ test('project repo: no controlRepository fields and project environments only', 
     `POST ${base}/environments/release/deployment-branch-policies`,
     `PUT ${base}/environments/production`,
     `POST ${base}/environments/production/deployment-branch-policies`,
+    `PUT ${base}/environments/main`,
+    `POST ${base}/environments/main/deployment-branch-policies`,
     `gh secret set RELEASE_APP_KEY --env release --repo wimdotgg/${PROJECT}`,
     `gh variable set RELEASE_APP_CLIENT_ID --env release --repo wimdotgg/${PROJECT}`,
     `POST ${base}/labels`,
@@ -377,7 +385,7 @@ test('rulesets: updated by id when present, created otherwise, placeholders reso
   const outcome = succeeded(await runOp({ root, reads, writes: okWrites(expected) }));
   const rulesetEvents = outcome.events.filter((event) => event.line.includes('/rulesets'));
   assert.deepEqual(rulesetEvents.map((event) => event.line), expected);
-  assert.equal(rulesetEvents[1].body.bypass_actors[0].actor_id, 4242);
+  assert.equal(rulesetEvents[1].body.bypass_actors[0].actor_id, KEEPER_ID);
   assert.equal(Object.hasOwn(rulesetEvents[0].body, 'id'), false);
 });
 
@@ -687,6 +695,61 @@ test('rulesets: a live summary without source_type is kept, not deleted', async 
   assert.match(outcome.result.summary, /rulesets: 1 updated$/m);
 });
 
+const requiredRule = (ruleset) => ruleset.rules.find((rule) => rule.type === 'required_status_checks');
+
+/** The shipped rulesets as a run sends them; `checks`, when given, stand in for the required ones of both branch rulesets. */
+async function shippedBodies(checks) {
+  const { rulesets } = await loadDesiredState({ root: REAL_ROOT });
+  const context = { client: createFixtureClient(readRoutes(CONTROL)), config: CONFIG };
+  const bodies = await Promise.all(rulesets.map((ruleset) => resolvePlaceholders(ruleset, context)));
+  if (checks) for (const rule of bodies.map(requiredRule).filter(Boolean)) rule.parameters.required_status_checks = checks;
+  return bodies;
+}
+
+test('#564 AC1-AC2: a control apply writes the old checks until Gate has passed a pull request, then the files, after a way back too', async () => {
+  const root = await makeShippedRoot(SMALL_LABELS);
+  const base = repoPath(CONTROL);
+  const writes = okWrites([createMain(CONTROL)]);
+  const sent = (outcome) => outcome.events.map((event) => event.body);
+  const without = succeeded(await runOp({ root, groups: ['rulesets'], reads: readRoutes(CONTROL), writes }));
+  assert.deepEqual(sent(without), await shippedBodies(OLD_CHECKS));
+  assert.match(without.result.summary, /^- rulesets: 5 created; .*epic-branches, main.*wimdotgg\/groundwork.*Gate sweep: owner only.*apply-settings.*$/m);
+
+  const passed = { id: 1, name: 'Gate', status: 'completed', app: { slug: CONFIG.apps.release }, output: { title: 'passed', summary: 'Gate' } };
+  const old = (await shippedBodies(OLD_CHECKS)).find((ruleset) => ruleset.name === 'main');
+  const reads = {
+    ...readRoutes(CONTROL, { liveRulesets: [{ id: 5, name: 'main', target: 'branch', enforcement: 'active' }], mainRules: old.rules }),
+    [`GET ${base}/pulls?direction=desc&per_page=30&sort=updated&state=all`]: { status: 200, data: [{ head: { sha: 'a1' }, base: { ref: 'main' } }] },
+    [`GET ${base}/commits/a1/check-runs?filter=all&per_page=100`]: { status: 200, data: { check_runs: [passed] } },
+  };
+  const working = succeeded(await runOp({ root, groups: ['rulesets'], reads, writes: { ...writes, ...okWrites([`PUT ${base}/rulesets/5`]) } }));
+  assert.deepEqual(sent(working), await shippedBodies());
+  assert.match(working.result.summary, /^- rulesets: 4 created, 1 updated$/m);
+});
+
+test('#564: the way back creates missing branch rulesets without a deferred rule, and refuses when no file requires Gate', async () => {
+  const env = { INPUT_ARGS: '{"requiredChecks":"old"}' };
+  const writes = okWrites([createMain(CONTROL)]);
+  const back = succeeded(await runOp({ root: await makeShippedRoot([]), reads: readRoutes(CONTROL, { setupState: 'not_configured' }), writes, env }));
+  const expected = (await shippedBodies(OLD_CHECKS)).filter(requiredRule);
+  for (const ruleset of expected) ruleset.rules = ruleset.rules.filter((rule) => rule.type !== 'code_scanning');
+  assert.deepEqual(back.events, expected.map((sent) => ({ line: createMain(CONTROL), body: sent })));
+  assert.match(back.result.summary, /^- rulesets: 2 created; .*epic-branches, main; only these/m);
+
+  const refused = await runOp({ root: await makeRoot(), reads: readRoutes(CONTROL), env });
+  assert.match(refused.error.message, /no ruleset file requires Gate/);
+  assert.deepEqual(refused.events, []);
+});
+
+test('#564 AC3: a keeper with another App ID stops the run before any ruleset write', async () => {
+  const root = await makeShippedRoot(SMALL_LABELS);
+  const reads = { ...readRoutes(CONTROL), 'GET /apps/wimdotgg-release': { status: 200, data: { id: 4242 } } };
+  const outcome = await runOp({ root, groups: ['rulesets'], reads });
+  assert.ok(outcome.error instanceof SettingsError);
+  assert.match(outcome.error.message, /^step 1\/1 rulesets: .*5796650.*4242/);
+  assert.deepEqual(outcome.events, []);
+});
+
 const PROJECT_BASE = repoPath(PROJECT);
 const SECTION_WRITES = {
   labels: [`POST ${PROJECT_BASE}/labels`],
@@ -702,6 +765,7 @@ const SECTION_WRITES = {
     `POST ${PROJECT_BASE}/environments/release/deployment-branch-policies`,
     `PUT ${PROJECT_BASE}/environments/production`,
     `POST ${PROJECT_BASE}/environments/production/deployment-branch-policies`,
+    `PUT ${PROJECT_BASE}/environments/main`, `POST ${PROJECT_BASE}/environments/main/deployment-branch-policies`,
     `gh secret set RELEASE_APP_KEY --env release --repo wimdotgg/${PROJECT}`,
     `gh variable set RELEASE_APP_CLIENT_ID --env release --repo wimdotgg/${PROJECT}`,
   ],

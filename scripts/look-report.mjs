@@ -8,7 +8,7 @@ const escapeCode = (character) => `\\u${character.charCodeAt(0).toString(16).pad
 export const quote = (value) => JSON.stringify(value ?? null).replace(UNESCAPED, escapeCode);
 export const inline = (value) => String(value).replace(CONTROLS, ' ');
 export const compare = (a, b) => a < b ? -1 : a > b ? 1 : 0;
-export const decisionRow = (name, state) => `${name} | ${state} | decision: open (keep, merge or add-beside)`;
+export const decisionRow = (name, state, decision) => `${name} | ${state} | decision: ${decision}`;
 export const notRead = (field, { status, message }, next) => ({ field, reason: `${status} ${message}`.trim(), by: 'owner', next });
 
 function verdict(findings, unreadable) {

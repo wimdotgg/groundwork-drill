@@ -1,9 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { assertVoice } from './assert-voice.mjs';
 import { RERUN_STEP } from './guidance.mjs';
 import { evaluateIntegrity, evaluateSize } from './limits.mjs';
-import { evaluateBase, neededApprovals, pullKind, recordedExceptions, requiredEvaluators } from './requirements.mjs';
+import { evaluateBase, isReleaseApp, neededApprovals, pullKind, recordedExceptions, requiredEvaluators } from './requirements.mjs';
 import { evaluateReview } from './review.mjs';
 
 const read = (path) => readFileSync(new URL(`../../.github/${path}`, import.meta.url), 'utf8');
@@ -42,7 +43,7 @@ test('no required evaluator answers skip, for any kind of PR', () => {
   for (const [author, headRef, baseRef, pairKind] of [
     [agent, 'issue/5', 'main'], [agent, 'issue/5', 'epic/3'], [agent, 'epic/3', 'main', 'landing'],
     [agent, 'sync/3', 'epic/3', 'sync'], [agent, 'plan/3', 'epic/3', 'plan'],
-    [release, 'release-please--branches--main', 'main'], [dependabot, 'dependabot/npm_and_yarn/x', 'main'],
+    [release, 'sync/3', 'epic/3', 'sync'], [release, 'release-please--branches--main', 'main'], [dependabot, 'dependabot/npm_and_yarn/x', 'main'],
   ]) {
     const kind = pullKind({ author, headRef, headRepo: 'o/r', baseRef, repo: 'o/r' }, config);
     const required = requiredEvaluators({ kind, landing: pairKind === 'landing' ? { epic: 3 } : null });
@@ -70,8 +71,35 @@ test('a Dependabot PR is refused unless its base is main', () => {
   assert.match(base({ kind: 'unknown' }).failures[0].next, /--base main/);
   assert.deepEqual(base({ kind: 'unknown', isRetargeted: true }).failures, []);
   const [stray] = base({ kind: 'unknown', isReleaseApp: true, isRetargeted: true }).failures;
+  assertVoice(stray);
   assert.match(stray.what, /release App .*`issue\/5` into `epic\/3`/);
+  for (const shape of [/release-please branch .* into main/, /sync\/N .* into epic\/N/]) assert.match(stray.why, shape);
   assert.match(stray.next, /token\.mjs exec -- gh pr close https:\S+\/pull\/7/);
+});
+
+test('#601 AC8: only the keeper App itself, from sync/N of this repository into epic/N, gets the rules of a sync PR', () => {
+  const judged = (change) => {
+    const pull = { author: release, headRef: 'sync/9', headRepo: 'o/r', baseRef: 'epic/9', repo: 'o/r', ...change };
+    const kind = pullKind(pull, config);
+    const facts = { kind, isReleaseApp: isReleaseApp(pull.author, config), pair: { kind: 'sync' }, pr: { number: 7, ...pull }, files: [] };
+    const { failures } = base(facts);
+    failures.forEach(assertVoice);
+    return [kind, failures.map((failure) => failure.kind)];
+  };
+  assert.deepEqual(judged({}), ['child', []]);
+  for (const change of [{ headRepo: 'fork/r' }, { headRepo: null }, { headRepo: undefined }, { baseRef: 'main' }, { headRef: 'sync/undefined', baseRef: 'x' },
+    ...['sync/9x', 'xsync/9', 'issue/9', 'plan/9', 'sync/8', undefined].map((headRef) => ({ headRef }))]) {
+    assert.deepEqual(judged(change), ['unknown', ['base-release']], JSON.stringify(change));
+  }
+  // Anybody else is what they were without this rule: the author of an ordinary child, whichever repository the branch is in.
+  for (const author of [owner, agent, 'stranger', 'wimdotgg-release', `${release}x`, `x${release}`]) {
+    for (const headRepo of ['o/r', 'fork/r']) assert.deepEqual([isReleaseApp(author, config), ...judged({ author, headRepo })], [false, 'child', []], author);
+  }
+  // It is a child like any other: no rule falls away, and what it brings besides `main` still counts.
+  assert.deepEqual(requiredEvaluators({ kind: judged({})[0], landing: null }), common);
+  const pair = { kind: 'sync', contractErrors: [], sync: { conflicted: [], changed: [{ path: 'src/a.js', lines: config.limits.prChangedLines + 1 }] } };
+  const facts = { eventName: 'pull_request', author: release, pair, validLabels: [], files: [], changedFiles: 1, pr: { number: 7, headSha: head } };
+  assert.deepEqual(evaluateSize(facts, config, { exception: null, prUrl }).failures.map(({ kind }) => kind), ['size']);
 });
 
 test('a PR into an epic branch may change a plan file only as plan/E or sync/E of that epic', () => {

@@ -2,7 +2,7 @@ import { readdir, readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { CONFIG_DIR, ConfigError } from './config.mjs';
 import { GitHubError, apiPath } from './github.mjs';
-import { resolveActor, sameLogin } from './trust.mjs';
+import { normalizeLabel, resolveActor, sameLogin } from './trust.mjs';
 
 /** @typedef {import('./config.mjs').Config} Config */
 /** @typedef {{ name: string, color: string, description: string }} Label */
@@ -44,6 +44,8 @@ const SETTINGS_KEYS = [
   'schemaVersion', 'repository', 'controlRepository', 'teamAccess', 'security', 'actions', 'variables', 'environments',
 ];
 const ARRAY_SECTIONS = ['teamAccess', 'variables', 'environments', 'labels', 'rulesets'];
+const KEEPER_ENVIRONMENT = 'main';
+const GATE_SWITCH = 'GATE_MODE';
 const ENVIRONMENT_STRING_LISTS = ['reviewers', 'secrets', 'variables'];
 const ENVIRONMENT_REPOS =['all', 'projects', 'control'];
 const ASSERT_WHEN_VALUES =['kitInstalled', 'deployReady'];
@@ -229,7 +231,7 @@ export async function loadDesiredState({ root }) {
   return { settings, labels: labelsJson.labels, rulesets };
 }
 
-async function lookupAppId(key, { client, config }) {
+export async function lookupAppId(key, { client, config }) {
   if (!Object.hasOwn(config.apps, key)) throw new SettingsError(`placeholder {{app-id:${key}}}: unknown app key "${key}"`);
   const slug = config.apps[key];
   let response;
@@ -462,7 +464,13 @@ function sameMembers(live, desired, same) {
   return live.length === desired.length && desired.every((item) => live.some((candidate) => same(candidate, item)));
 }
 
-function compareEnvironment(name, spec, liveEnvironment, config) {
+/** Gate alone uses the keeper values, so they are due once it is switched on; an unreadable switch counts as on. */
+function absentValueResult(name, live) {
+  const read = name === KEEPER_ENVIRONMENT ? readableSection(live, 'variables') : null;
+  return read && !read.value.some((variable) => variable?.name === GATE_SWITCH) ? 'deferred' : 'missing';
+}
+
+function compareEnvironment({ name, spec, liveEnvironment, config, absent }) {
   const rows = [];
   const add = (key, desired, live, matches) => rows.push(row('environments', `${name}.${key}`, desired, live, matches ? 'match' : 'differ'));
   add('can_admins_bypass', spec.can_admins_bypass, liveEnvironment.can_admins_bypass, liveEnvironment.can_admins_bypass === spec.can_admins_bypass);
@@ -476,7 +484,7 @@ function compareEnvironment(name, spec, liveEnvironment, config) {
   for (const kind of ['secrets', 'variables']) {
     for (const entry of spec[kind] ?? []) {
       const present = (liveEnvironment[kind] ?? []).includes(entry);
-      rows.push(row('environments', `${name}.${kind}.${entry}`, entry, present ? entry : null, present ? 'match' : 'missing'));
+      rows.push(row('environments', `${name}.${kind}.${entry}`, entry, present ? entry : null, present ? 'match' : absent));
     }
   }
   return rows;
@@ -489,7 +497,7 @@ function compareEnvironments(settings, live, { repoKind: kind, config }) {
   return selected.flatMap(([name, spec]) => {
     const liveEnvironment = read.value.find((candidate) => candidate?.name === name);
     if (!liveEnvironment) return [row('environments', name, spec, null, 'missing')];
-    return compareEnvironment(name, spec, liveEnvironment, config);
+    return compareEnvironment({ name, spec, liveEnvironment, config, absent: absentValueResult(name, live) });
   });
 }
 
@@ -829,4 +837,19 @@ export async function readSignals(client, repo, { repoKind: kind }) {
   });
   const pass2Ran = await nullWhenUnreadable(() => readPass2Ran(client, repo));
   return { kitInstalled, codeScanningConfigured, pass2Ran };
+}
+
+/**
+ * Spec 14.4: before the kit merge an adopted repository only gains the kit labels it lacks (Dependabot needs
+ * `dependencies`), so a refused commit leaves no project label changed or deleted.
+ * @param {{ client: import('./github.mjs').GitHubClient, org: string, repo: string, labels: Label[] }} options the kit labels
+ * @returns {Promise<number>} how many were created
+ */
+export async function createMissingLabels({ client, org, repo, labels }) {
+  const live = new Set((await list(client, `${REPO_PATH}/labels`, { owner: org, repo })).map((label) => normalizeLabel(label.name)));
+  const missing = labels.filter((label) => !live.has(normalizeLabel(label.name)));
+  for (const { name, color, description } of missing) {
+    await client.request('POST', apiPath(`${REPO_PATH}/labels`, { owner: org, repo }), { body: { name, color, description } });
+  }
+  return missing.length;
 }

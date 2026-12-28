@@ -8,6 +8,7 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import { createFixtureClient } from '../lib/github.mjs';
 import { loadConfig, repoRoot } from '../lib/config.mjs';
+import { assertVoice } from '../gate/assert-voice.mjs';
 import { evaluateMetadata } from '../gate/metadata.mjs';
 import { collect, dependabotUpdateType, evaluate, landingSquashMessage, measureSyncMerge, mergeMethod } from './pr-metadata.mjs';
 
@@ -617,4 +618,59 @@ test('#537 AC2, AC5: collect reads the baseline from its own checkout, refuses a
   assert.equal((await judge(9)).conclusion, 'pass');
   await writeFile(manifest, '{');
   await assert.rejects(pairCollect('plan', 'same', {}, at), /adoption\.json is not valid JSON/);
+});
+
+test('#409: a trusted PR from before the adoption keeps its branch name, and every other rule stays', async (t) => {
+  const at = await mkdtemp(path.join(os.tmpdir(), 'old-pr-'));
+  t.after(() => rm(at, { recursive: true, force: true }));
+  await cp(path.join(root, '.github', 'groundwork'), path.join(at, '.github', 'groundwork'), { recursive: true });
+  const manifest = path.join(at, '.github', 'groundwork', 'adoption.json');
+  const adopt = (adoptedAt) => writeFile(manifest, JSON.stringify({ schemaVersion: 1, adoptedAt, issues: [] }));
+  const ready = cases.find((entry) => entry.description.startsWith('end-to-end: ready PR'));
+  const calls = [];
+  const judge = async ({ created = '2026-01-10T00:00:00Z', author = 'wianvdm', head = {}, base = 'main', action = 'opened', body = (text) => text, subIssues = 0 } = {}) => {
+    const { routes, payload } = structuredClone(ready);
+    const pull = payload.pull_request;
+    Object.assign(pull, { user: { login: author }, head: { ...pull.head, ref: 'old-work', ...head } });
+    const route = (name) => routes[`GET /repos/wimdotgg/groundwork/${name}`].data;
+    Object.assign(route('pulls/7'), { head: { sha: pull.head.sha }, base: { ref: base }, created_at: created });
+    route('issues/7').body = body(route('issues/7').body);
+    route('issues/5').sub_issues_summary = { total: subIssues };
+    route('issues/5/parent').body = epicBody;
+    Object.assign(routes, { 'GET /repos/wimdotgg/groundwork/git/ref/heads/epic/3': { status: 404, data: {}, headers: {} }, 'GET /repos/wimdotgg/groundwork/git/ref/heads/main': ok({ object: { sha: 'main' } }) });
+    const client = createFixtureClient(routes, { onCall: (call) => calls.push(call.path) });
+    const facts = await collect({ eventName: 'pull_request', payload: { ...payload, action }, env: {}, repo: REPO, client, config, root: at });
+    const gate = { prUrl: 'https://github.com/wimdotgg/groundwork/pull/7', epicState: 'open', epicPlan: null, openEpicPrs: [99], epicBranchExists: false, ownerExceptions: [] };
+    const { failures } = evaluateMetadata({ ...facts, gate }, config);
+    failures.forEach((failure) => assertVoice(failure));
+    const kinds = failures.map((failure) => failure.kind);
+    assert.equal(evaluate(facts, config).errors.some((error) => error.startsWith('Branch ')), kinds.includes('branch-name'), 'the old check and Gate agree');
+    return kinds;
+  };
+  const ADOPTED = '2026-02-01T00:00:00Z', LATER = '2026-02-01T00:00:01Z', fork = { repo: { full_name: 'stranger/groundwork' } };
+  await adopt(ADOPTED);
+  for (const [name, options, expected] of [
+    ['opened before', {}, []],
+    ['opened in the second of the adoption', { created: ADOPTED }, []],
+    ['opened a second later', { created: LATER }, ['branch-name']],
+    ['reopened after the adoption', { action: 'reopened' }, []],
+    ['with new commits', { action: 'synchronize', head: { sha: 'd4e5f6' } }, []],
+    ['retargeted', { action: 'edited', base: 'epic/3' }, ['base-branch']],
+    ['without a linked issue', { body: (text) => text.replace('Closes #5', 'No issue') }, ['closing-ref']],
+    ['without evidence', { body: (text) => text.replace(/## Evidence[\s\S]*?(?=## State)/, '') }, ['evidence', 'state-section']],
+    ['closing an issue with sub-issues', { subIssues: 2 }, ['grouping-issue']],
+    ['of an outsider with a branch here', { author: 'stranger' }, ['branch-name']],
+    ['of an outsider from a fork', { author: 'stranger', head: fork }, ['branch-name', 'fork-head']],
+    ['of a trusted author from a fork', { head: fork }, ['fork-head']],
+    ['of an unknown bot', { author: 'renovate[bot]' }, ['branch-name']],
+    ['with an unreadable creation time', { created: 'soon' }, ['branch-name']],
+    ['with a null creation time', { created: null }, ['branch-name']],
+  ]) assert.deepEqual(await judge(options), expected, name);
+  // The PR's own copy of the file, whatever it says, is never read: the checkout is the base.
+  assert.deepEqual(await judge({ created: LATER }), ['branch-name']);
+  assert.deepEqual(calls.filter((call) => call.includes('adoption')), []);
+  await writeFile(manifest, '{');
+  await assert.rejects(judge(), /adoption\.json is not valid JSON/);
+  await rm(manifest);
+  assert.deepEqual(await judge(), ['branch-name'], 'a project without the file');
 });

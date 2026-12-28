@@ -3,6 +3,7 @@ import { sameLogin } from '../lib/trust.mjs';
 import {
   appliesToKind, compareStates, loadDesiredState, readLiveState, readSignals, repoKind, resolvePlaceholders, SettingsError,
 } from '../lib/settings.mjs';
+import { asksForOldChecks, oldRulesets, rulesetsFor, wayBackNotice } from './gate-rules.mjs';
 
 /** @typedef {import('../lib/github.mjs').GitHubClient} GitHubClient */
 /** @typedef {import('../lib/config.mjs').Config} Config */
@@ -66,10 +67,10 @@ const valueText = (value) => JSON.stringify(value) ?? 'null';
 /**
  * @param {{ org: string, repo: string }} target
  * @param {import('../lib/settings.mjs').ComparisonRow[]} rows
- * @param {boolean} ok
+ * @param {{ ok: boolean, notice: string|null }} result
  * @returns {string} Markdown job summary
  */
-function renderSummary({ org, repo }, rows, ok) {
+function renderSummary({ org, repo }, rows, { ok, notice }) {
   const mismatches = rows.filter((row) => !isPassing(row));
   const failing = mismatches.length;
   const lines = [
@@ -79,6 +80,7 @@ function renderSummary({ org, repo }, rows, ok) {
       ? `Result: **pass** (${rows.length} rows, all match or deferred).`
       : `Result: **fail** (${failing} of ${rows.length} rows mismatch).`,
     '',
+    ...(notice ? [`Required checks: ${notice}.`, ''] : []),
   ];
   if (mismatches.length > 0) {
     lines.push(TABLE_HEADER, TABLE_DIVIDER);
@@ -126,11 +128,25 @@ async function compareCodeowners(client, { owner, repo }, accountOwner) {
   return row(owners, matches ? 'match' : 'differ');
 }
 
+/** The check after a way back: only the rulesets it wrote, so that nothing else can turn that run red. */
+async function checkWayBack({ client, org, repo, settingsRoot, config }) {
+  const { rulesets: old, notice } = oldRulesets((await loadDesiredState({ root: settingsRoot })).rulesets);
+  const rulesets = await Promise.all(old.map((ruleset) => resolvePlaceholders(ruleset, { client, config })));
+  const kind = repoKind(repo, config);
+  const repoRef = { owner: org, repo };
+  const { rulesets: live } = await readLiveState(client, repoRef, { sections: ['rulesets'] });
+  if (live.readable) live.value = live.value.filter((entry) => old.some(({ name }) => name === entry.name));
+  const signals = await readSignals(client, repoRef, { repoKind: kind });
+  const rows = compareStates({ settings: {}, labels: [], rulesets }, { rulesets: live }, { repoKind: kind, config, signals });
+  const ok = rows.every(isPassing);
+  return { ok, rows, notice: ok ? notice : null };
+}
+
 /**
  * Read-only comparison of the target repo against the desired state in settingsRoot.
  * Content mismatches come back as ok:false; API failures throw GitHubError from the client.
  * @param {OpContext} ctx
- * @returns {Promise<{ ok: boolean, rows: import('../lib/settings.mjs').ComparisonRow[] }>}
+ * @returns {Promise<{ ok: boolean, rows: import('../lib/settings.mjs').ComparisonRow[], notice: string|null }>}
  */
 export async function runCheck({ client, org, repo, settingsRoot, config }) {
   if (repo === null) throw new SettingsError('check: repo is required');
@@ -140,6 +156,8 @@ export async function runCheck({ client, org, repo, settingsRoot, config }) {
   );
   const kind = repoKind(repo, config);
   const repoRef = { owner: org, repo };
+  const chosen = await rulesetsFor({ client, repoRef, config, rulesets: desired.rulesets });
+  desired.rulesets = chosen.rulesets;
   const live = await readLiveState(client, repoRef, {
     environmentNames: applicableEnvironmentNames(desired.settings, kind),
     eventPolicies: (desired.settings.actions?.eventPolicies?.length ?? 0) > 0,
@@ -153,7 +171,8 @@ export async function runCheck({ client, org, repo, settingsRoot, config }) {
   // The vacuity guard counts the settings rows only: the CODEOWNERS row always exists.
   const settingsRows = rows.length;
   rows.push(await compareCodeowners(client, repoRef, config.accounts.owner));
-  return { ok: settingsRows > 0 && rows.every(isPassing), rows };
+  const notice = chosen.notice ?? wayBackNotice(desired.rulesets, live.rulesets.readable ? live.rulesets.value : []);
+  return { ok: settingsRows > 0 && rows.every(isPassing), rows, notice };
 }
 
 /**
@@ -161,8 +180,8 @@ export async function runCheck({ client, org, repo, settingsRoot, config }) {
  * @returns {Promise<{ ok: boolean, summary: string }>}
  */
 export async function run(ctx) {
-  const { ok, rows } = await runCheck(ctx);
+  const { ok, rows, notice } = await (asksForOldChecks(ctx.env) ? checkWayBack(ctx) : runCheck(ctx));
   const failing = rows.filter((row) => !isPassing(row)).length;
   ctx.log(`check ${ctx.org}/${ctx.repo}: ${rows.length} rows, ${failing === 0 ? 'all match or deferred' : `${failing} mismatching`}`);
-  return { ok, summary: renderSummary({ org: ctx.org, repo: ctx.repo }, rows, ok) };
+  return { ok, summary: renderSummary({ org: ctx.org, repo: ctx.repo }, rows, { ok, notice }) };
 }

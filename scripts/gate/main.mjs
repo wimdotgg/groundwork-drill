@@ -143,7 +143,7 @@ export function renderCrash(error, env) {
 }
 
 export async function run({ env, readFile = readFileDefault, appendFile = appendFileDefault, createClient = createClientDefault,
-  stdout = (text) => process.stdout.write(text), evaluators }) {
+  stdout = (text) => process.stdout.write(text), evaluators, config }) {
   const mode = parseMode(env.GATE_MODE);
   if (mode === 'off') {
     stdout('Gate is off: GATE_MODE is unset.\n');
@@ -152,7 +152,7 @@ export async function run({ env, readFile = readFileDefault, appendFile = append
   if (!RUN_ID.test(env.GITHUB_RUN_ID)) throw new Error('GITHUB_RUN_ID is not a run number, so the rerun command cannot be printed');
   const payload = JSON.parse(await readFile(env.GITHUB_EVENT_PATH, 'utf8'));
   const root = repoRoot(import.meta.url);
-  const input = { payload, mode, env, client: createClient({ env }), config: await loadConfig({ root }), root };
+  const input = { payload, mode, env, client: createClient({ env }), config: config ?? await loadConfig({ root }), root };
   const outcome = await judge(input, evaluators);
   // The log goes first: an output that cannot be written must not hide the refusals.
   stdout(renderLog(outcome, env.GITHUB_RUN_ID));

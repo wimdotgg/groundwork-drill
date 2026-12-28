@@ -344,6 +344,18 @@ test('AC5 the summary lists every pass 1 step with its result and the tag', asyn
   assert.deepEqual(lines.slice(0, 2), [`### bootstrap ${ORG}/${REPO}`, '']);
 });
 
+test('#564 AC1 a new project gets the old required checks, and the summary says why', async () => {
+  const requiring = (checks) => ({ ...MAIN_RULESET, rules: [{ type: 'required_status_checks', parameters: { required_status_checks: checks } }] });
+  const files = { ...RELEASE_FILES, '.github/groundwork/rulesets/main.json': JSON.stringify(requiring([{ context: 'Gate', integration_id: 9911 }])) };
+  const pulls = `GET ${TARGET_PATH}/pulls?direction=desc&per_page=30&sort=updated&state=all`;
+  const overrides = { [`GET /apps/${CONFIG.apps.release}`]: reply(200, { id: 9911 }), [pulls]: reply(200, []) };
+  const world = createWorld({ state: 'absent', files, overrides });
+  const { summary } = await run(world.ctx, world.seams);
+  const [written] = world.bodies.filter((write) => write.path === `${TARGET_PATH}/rulesets`);
+  assert.deepEqual(written.body, requiring(['Check', 'PR metadata', 'pr-size'].map((context) => ({ context, integration_id: 15368 }))));
+  assert.match(summary, /^- rulesets: 1 created; .*wimdotgg\/widget.*Gate sweep: owner only/m);
+});
+
 test('AC8 the last step lists labels again and deletes the defaults GitHub seeded meanwhile', async () => {
   const defaults = ['bug', 'documentation', 'duplicate', 'enhancement', 'good first issue', 'help wanted', 'invalid', 'question', 'wontfix', 'accessibility']
     .map((name) => ({ name, color: 'ededed', description: '' }));

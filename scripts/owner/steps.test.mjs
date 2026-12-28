@@ -563,7 +563,7 @@ test('AC2 each App step opens the new-App page for the org, prints every spec pe
 
 test('AC3 admin-secrets sends each key only on stdin; argv, output and setup-state.json never hold it', async () => {
   const files = { '/keys/admin.pem': KEY('ADMIN-SECRET-MATERIAL'), '/keys/release.pem': KEY('RELEASE-SECRET-MATERIAL'), [STATE_PATH]: JSON.stringify(stateWith()) };
-  const answers = ['', '/keys/admin.pem', 'y', 'Iv23liAdmin', 'y', '"/keys/release.pem"', 'y', '5796650', 'y', 'y', 'n'];
+  const answers = ['', '/keys/admin.pem', 'y', 'Iv23liAdmin', 'y', '"/keys/release.pem"', 'y', '5796650', 'y', 'y'];
   const io = fakeIo({ answers, files });
   assert.equal(await main(io, ['--step', 'admin-secrets']), 0);
   assert.deepEqual(io.piped, [
@@ -577,12 +577,38 @@ test('AC3 admin-secrets sends each key only on stdin; argv, output and setup-sta
   assert.doesNotMatch(io.files.get(STATE_PATH), /SECRET-MATERIAL/);
   assert.equal(JSON.parse(io.files.get(STATE_PATH)).steps['admin-secrets'].status, 'done');
   assert.deepEqual(io.removed, ['/keys/admin.pem']);
+  assert.equal(io.output.filter((line) => line.startsWith('Delete the downloaded key?')).length, 1);
+  assert.ok(io.output.some((line) => line.startsWith('Keep /keys/release.pem') && line.includes('KEEPER_APP_KEY')));
   const notKey = fakeIo({ answers: ['/keys/x.pem'], files: { '/keys/x.pem': 'ADMIN-SECRET-MATERIAL' } });
   await assert.rejects(STEP_HANDLERS['admin-secrets'](notKey, context()), /\/keys\/x\.pem is not a PEM private key/);
   assert.doesNotMatch(everything(notKey), /SECRET-MATERIAL/);
   const failing = fakeIo({ answers: ['/keys/admin.pem', 'y'], files, replies: { 'gh secret set': { status: 1, stdout: '', stderr: 'HTTP 404' } } });
   await assert.rejects(STEP_HANDLERS['admin-secrets'](failing, context()),
     /gh secret set ADMIN_APP_KEY failed with exit 1; its output is hidden because it read a key; run it yourself to see why: gh secret set ADMIN_APP_KEY --env admin --repo acme\/groundwork < \/keys\/admin\.pem$/);
+});
+
+test('#578 AC2, AC3 the wizard, docs/setup.md and the skill give a new organization one order and keep the release key', async () => {
+  const files = { '/keys/admin.pem': KEY('A'), '/keys/release.pem': KEY('R') };
+  const io = fakeIo({ answers: ['/keys/admin.pem', 'y', 'Iv23liAdmin', 'y', '/keys/release.pem', 'y', '5796650', 'y'], files });
+  assert.equal(await STEP_HANDLERS['admin-secrets'](io, context()), true);
+  const sectionOf = (file, start) => readFileSync(path.resolve(file), 'utf8').split(start)[1].split('\n#')[0];
+  const texts = {
+    wizard: io.output.join('\n').split('Next, in this order:')[1],
+    docs: sectionOf('docs/setup.md', 'In a new organization, keep this order:'),
+    skill: sectionOf('.claude/skills/groundwork-setup/SKILL.md', '### Order from here'),
+  };
+  const order = ['App ID', 'apply-settings', 'release-dispatch', 'release-merge', 'Gate sweep: owner only', 'shadow', 'checks.required', 'active', 'apply-settings'];
+  for (const [name, text] of Object.entries(texts)) {
+    let position = 0;
+    for (const step of order) {
+      const found = text.indexOf(step, position);
+      assert.notEqual(found, -1, `${name}: ${step} after ${text.slice(0, position)}`);
+      position = found + step.length;
+    }
+  }
+  assert.doesNotMatch(readFileSync(path.resolve('.claude/skills/groundwork-setup/SKILL.md'), 'utf8'), /delete both/i);
+  assert.match(readFileSync(path.resolve('docs/setup.md'), 'utf8'), /secret `KEEPER_APP_KEY`: the `\.pem` kept from `admin-secrets`\. Only if it is gone, /);
+  assert.match(readFileSync(path.resolve('docs/setup.md'), 'utf8'), /Rotate a key.*RELEASE_APP_KEY.*KEEPER_APP_KEY.*only then delete the old key/);
 });
 
 const SIGNED_IN = { 'gh api user': { ...OK, stdout: 'WianVDM 4242\n' } };

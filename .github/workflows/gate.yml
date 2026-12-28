@@ -25,7 +25,7 @@ jobs:
     steps:
       - id: mode
         env:
-          GATE_MODE: active
+          GATE_MODE: ${{ vars.GATE_MODE }}
         run: |
           case "${GATE_MODE}" in
             '') echo "Gate is off." ;;

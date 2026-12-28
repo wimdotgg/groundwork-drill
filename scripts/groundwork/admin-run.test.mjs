@@ -461,6 +461,38 @@ test('apply: apply-settings is followed by check with the same client and settin
   assert.ok(result.summary.indexOf('applied') < result.summary.indexOf('verified'));
 });
 
+test('#564: the way back writes only the two branch rulesets, with keeper and Gate out of reach, and its check is green', async () => {
+  const root = path.join(path.dirname(WORKFLOW_FILE), '..', 'groundwork');
+  const base = `/repos/${ORG}/${TARGET}`;
+  const names = ['settings.json', 'labels.json', ...(await readdir(path.join(root, 'rulesets'))).map((name) => `rulesets/${name}`)];
+  const texts = await Promise.all(names.map((name) => readFile(path.join(root, name), 'utf8')));
+  const live = [...texts.slice(2).map((text) => JSON.parse(text)), { name: 'legacy', target: 'branch', source_type: 'Repository' }];
+  const routes = {
+    ...compareRoutes(AHEAD), ...settingsRoutes(REF, names.map((name, index) => ({ path: name, type: 'blob', mode: '100644', sha: `f${index}` }))), ...revokeRoute,
+    ...Object.fromEntries(texts.map((text, index) => [`GET ${base}/git/blobs/f${index}`, ok(asBlob(text))])),
+    ...Object.fromEntries(live.flatMap((ruleset, id) => [[`GET ${base}/rulesets/${id}`, ok(ruleset)], [`PUT ${base}/rulesets/${id}`, ok()]])),
+    [`GET ${base}/rulesets?includes_parents=false&per_page=100`]: ok(live.map((ruleset, id) => ({ ...ruleset, id }))),
+    [`GET ${base}/contents/.github/groundwork/kit-version.txt`]: ok(), [`GET ${base}/code-scanning/default-setup`]: ok({ state: 'configured' }),
+    'GET /apps/acme-release': { status: 404, data: {} }, [`GET ${base}/pulls?direction=desc&per_page=30&sort=updated&state=all`]: { status: 500, data: {} },
+  };
+  const { overrides } = harness({ registry: REGISTRY, routes });
+  overrides.loadConfig = async () => ({ org: ORG, controlRepo: CONTROL_REPO, apps: { release: 'acme-release' }, accounts: { owner: 'owner' } });
+  const { createClient } = overrides;
+  overrides.createClient = (options) => {
+    const client = createClient(options);
+    return { ...client, request(method, requestPath, sent) {
+      if (method === 'PUT') routes[`GET ${requestPath}`].data = sent.body;
+      return client.request(method, requestPath, sent);
+    } };
+  };
+  const result = await apply(dispatchEnv({ INPUT_OP: 'apply-settings', INPUT_REF: REF, INPUT_ARGS: '{"requiredChecks":"old"}' }), overrides);
+  assert.equal(result.exitCode, 0, result.reason || result.summary);
+  const writes = [...result.summary.matchAll(/^\| (?!GET)([A-Z]+) \| `([^`]*)`/gm)].map(([, method, called]) => `${method} ${called}`);
+  const idOf = (name) => live.findIndex((ruleset) => ruleset.name === name);
+  assert.deepEqual(writes, [`PUT ${base}/rulesets/${idOf('epic-branches')}`, `PUT ${base}/rulesets/${idOf('main')}`, 'DELETE /installation/token']);
+  assert.match(result.summary, /Required checks: the old checks are in force on request in epic-branches, main; .*without requiredChecks/);
+});
+
 test('apply: a failing check after apply-settings fails the run and keeps both summaries', async () => {
   const registry = stubRegistry({
     'apply-settings': async () => ({ ok: true, summary: 'applied' }),

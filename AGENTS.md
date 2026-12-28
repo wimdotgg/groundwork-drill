@@ -64,7 +64,7 @@ Enforcers, one row per bullet above, in order. The `.claude/settings.json` deny 
 - All roles act as the agent App (see Identity); the session id separates them. Skills live in `.claude/skills/groundwork-*`.
 - Worker resolves each review thread after fixing or answering, with `resolve-thread` (never a `gh api` write), and logs it in `## Review log`.
 - Reviewer starts each review with `Reviewer: MODEL/HARNESS · session SESSION_ID` as the first line (the last also counts). `review-queue` applies Gate's review rule (`scripts/gate/review.mjs`): a review covers its head and later clean updates from the base that Gate recomputes; any other push or a base change returns the PR to the queue. Only reviews from the agent App count, so a separate reviewer App needs a `review-queue` change first.
-- Reviewer reviews Dependabot PRs first, then enqueues only the `enqueue #N` lines of `review-queue` (reviewed, green, minor or patch; 10.2). A major needs its Chore issue and the owner's decision. `review-queue` does not exclude your own session: drop your own entries.
+- Reviewer reviews Dependabot PRs first, then enqueues only the `enqueue #N` lines of `review-queue` (reviewed, green, minor or patch; 10.2). A major needs its Chore issue and, while `dependency.majorApproval` is `on`, the owner's approval. `review-queue --session <id>` leaves out your own PRs. Any session reviews the updates it lists before taking a new task.
 
 ## Planning for width (6.2)
 
@@ -95,7 +95,7 @@ Enforcers, one row per bullet above, in order. The `.claude/settings.json` deny 
 
 ## Adoption
 
-- Look is read-only and rerunnable. On is the only adopted state. Install and On are not available yet: say so. Adoption never permits using the owner login.
+- Look is read-only and rerunnable. On is the only adopted state. On is not available yet: say so. Adoption never permits using the owner login.
 - An adoption baseline records existing issues. Each stays unchanged until explicitly picked up; never convert in bulk. The native issue type wins; `issueTypeLabels` labels are only the fallback.
 - A picked-up issue without an Epic ancestor is standalone, its parent link unchanged. Required headings wrap its original text, never replace it.
 - Every colliding path and existing PR gets its own additive decision: keep, merge or add-beside. Existing CI and project files stay. Never bulk-delete or rename labels, rulesets or workflows. Link an open PR that Look lists on its existing branch, to trusted issues only.
@@ -116,7 +116,7 @@ Run every script as `node scripts/agent/token.mjs exec -- node scripts/agent/<na
    - empty commit `chore(claim): #N [session <id>]` via `POST /git/commits` (tree and parent from the base selected by spec 7.1), no author or committer dates;
    - `POST /git/refs` for `refs/heads/issue/N`. Only HTTP 201 means claimed;
    - pointer comment on the issue with `<!-- groundwork:claim -->`;
-   - draft PR from `issue/N` with the PR template, `Closes #N`, initial `## State`; then the claim comment on the PR.
+   - draft PR from `issue/N` with `templates/pull-request.md`, `Closes #N`, initial `## State`; then the claim comment on the PR.
    - Exit 3: held, not claimable, or Definition of Ready unmet; run `next` again. Exit 1 with an Agent-footer repair command: repair the PR body as directed and rerun; any other exit 1: stop and report. A rerun by the same session completes missing steps. On a takeover candidate `claim` takes over (6.4).
 3. After a takeover, or when revived: `node scripts/agent/token.mjs exec -- node scripts/agent/resume.mjs N --session <id>`, then continue from its briefing. Exit 3: stop. Exit 1 with an Agent-footer repair command: repair the PR body as directed and rerun; any other exit 1: stop.
 4. Build on `issue/N`; push early through the wrapper; merge the PR's base in (`origin/main` or `origin/epic/E`), never rebase.
@@ -174,7 +174,7 @@ Comment the question and options on the issue, apply `needs-decision` to the iss
 | Kind | Selected | Age since | Holder or evidence | Next |
 |---|---|---|---|---|
 | `stale-draft` | Draft `issue/N` PR without the released marker | Last agent-account PR comment, else PR creation | Footer session | `claim N`, then `resume N` |
-| `branch-without-pr` | `issue/N` branch that never had a PR, issue open | Claim pointer comment, else claim commit; neither: `unknown`, still listed | Claim commit's session | Fill the PR template (`Closes #N`, State, your own Agent footer) into a file, then `W gh pr create --draft --head issue/N --base <base> --title "<title>" --body-file <file>`, then `claim N` (`claim` reuses that PR and does not repair its title or body) |
+| `branch-without-pr` | `issue/N` branch that never had a PR, issue open | Claim pointer comment, else claim commit; neither: `unknown`, still listed | Claim commit's session | Fill `templates/pull-request.md` (`Closes #N`, State, your own Agent footer) into a file, then `W gh pr create --draft --head issue/N --base <base> --title "<title>" --body-file <file>`, then `claim N` (`claim` reuses that PR and does not repair its title or body) |
 | `stalled-pr` | Ready `issue/N` PR that is red, conflicted or behind | Newest of: marked ready, last push (repository activity), agent-account comment, check result on the head | Footer session; failed checks, `conflicted` or `behind` | `W gh pr ready <PR> --undo`, `claim N`, `resume N`, then repair |
 | `stalled-green-child` | Ready `issue/N` PR into `epic/E`, green, current and unmerged | As `stalled-pr` | Footer session, head SHA | The chained merge and handover under Commands |
 | `approved-landing` | Ready `epic/E` PR to `main` with an owner approval that still counts, unmerged | That approval | Footer session; failed checks, `conflicted` or `behind` | Green: `W gh pr merge <PR> --auto --squash --subject "<title> (#<PR>)" --body "<release notes or empty>"`. Behind or conflicted: sync, below. Red: `W gh pr checks <PR>`, then repair through a child of E |
@@ -195,7 +195,7 @@ Comment the question and options on the issue, apply `needs-decision` to the iss
 ## PR contract (7)
 
 - Branch `issue/N`; Epic branch pairs follow spec 7.1. Title `<type>(<scope>)!: <summary>`; type matches issue type: Feature `feat`, Bug `fix`, Chore `build|chore|ci|docs|refactor|style|test|perf|revert`, Spike `docs(spike)`. `!` for breaking. An Epic landing title follows spec 7.1.
-- Body from `pull_request_template.md`: `Closes #N`, Summary with optional Epic plan, Evidence (one row per AC), Executed checks, Unexecuted checks, Risk and rollback, optional Release notes, State, Review log, agent footer with session.
+- Body from `templates/pull-request.md`: `Closes #N`, Summary with optional Epic plan, Evidence (one row per AC), Executed checks, Unexecuted checks, Risk and rollback, optional Release notes, State, Review log, agent footer with session.
 - Evidence is attached in the PR, never committed.
 - One task issue per task PR; an Epic has a PR per plan version and one landing PR (spec 7.1).
 

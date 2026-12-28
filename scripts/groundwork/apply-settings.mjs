@@ -5,6 +5,7 @@ import {
   SettingsError, appliesToKind, assertionState, loadDesiredState, namedEventPolicies, readSignals, repoKind, resolvePlaceholders, sameEventPolicy,
 } from '../lib/settings.mjs';
 import { normalizeLabel, resolveActor } from '../lib/trust.mjs';
+import { OLD_CHECKS_VALUE, REQUIRED_CHECKS_ARG, asksForOldChecks, oldRulesets, rulesetsFor } from './gate-rules.mjs';
 
 /** @typedef {import('../lib/github.mjs').GitHubClient} GitHubClient */
 /** @typedef {import('../lib/settings.mjs').DesiredState} DesiredState */
@@ -63,7 +64,9 @@ const refKey = (ref) => `${ref.type}:${ref.name}`;
  */
 export function validateArgs(args) {
   if (!isPlainObject(args)) return ['args must be a JSON object'];
-  return Object.keys(args).map((key) => `unknown key "${key}"`);
+  const problems = Object.keys(args).filter((key) => key !== REQUIRED_CHECKS_ARG).map((key) => `unknown key "${key}"`);
+  const isKnown = !Object.hasOwn(args, REQUIRED_CHECKS_ARG) || args[REQUIRED_CHECKS_ARG] === OLD_CHECKS_VALUE;
+  return isKnown ? problems : [...problems, `${REQUIRED_CHECKS_ARG} must be "${OLD_CHECKS_VALUE}" when given`];
 }
 
 /** @returns {Promise<{ code: number|null, stderr: string }>} */
@@ -353,15 +356,17 @@ function assertNamedForDeletion(undeclared, replaceRulesets) {
 }
 
 async function applyRulesets(context) {
+  const { rulesets } = context.desired;
+  const chosen = context.isWayBack ? oldRulesets(rulesets) : await rulesetsFor({ ...context, rulesets });
   const bodies = [];
-  for (const ruleset of context.desired.rulesets) {
+  for (const ruleset of chosen.rulesets) {
     const resolved = await resolvePlaceholders(ruleset, context);
     bodies.push(withoutDeferredRules(resolved, context.signals));
   }
   const live = await repoList(context, { suffix: '/rulesets', query: { includes_parents: false } });
   assertNoCaseOnlyNameClash(live, bodies);
   const desiredNames = new Set(bodies.map((body) => body.name));
-  const undeclared = live.filter((candidate) => candidate.source_type === REPOSITORY_RULESET_SOURCE && !desiredNames.has(candidate.name));
+  const undeclared = context.isWayBack ? [] : live.filter((candidate) => candidate.source_type === REPOSITORY_RULESET_SOURCE && !desiredNames.has(candidate.name));
   assertNamedForDeletion(undeclared, context.replaceRulesets);
   const counts = { created: 0, updated: 0, deleted: 0 };
   for (const body of bodies) {
@@ -378,7 +383,7 @@ async function applyRulesets(context) {
     await repoRequest(context, { method: 'DELETE', suffix: '/rulesets/{id}', params: { id: entry.id } });
     counts.deleted += 1;
   }
-  return describeCounts(counts);
+  return chosen.notice ? `${describeCounts(counts)}; ${chosen.notice}` : describeCounts(counts);
 }
 
 /** `settings` is repository, team access, security, Actions and environments (spec 13.1). */
@@ -447,7 +452,8 @@ export async function applySections(ctx, groups, dependencies = DEFAULT_DEPENDEN
   return { ok: true, summary: [`### ${OP} ${ctx.org}/${ctx.repo}`, '', ...outcomes].join('\n') };
 }
 
-/** Syncs every group, in the fixed step order. */
+/** Syncs every group, in the fixed step order. The way back runs the rulesets step alone, so that no other step can stop it. */
 export function run(ctx, dependencies = DEFAULT_DEPENDENCIES) {
+  if (asksForOldChecks(ctx.env)) return applySections({ ...ctx, isWayBack: true }, ['rulesets'], dependencies);
   return applySections(ctx, SECTION_GROUPS, dependencies);
 }

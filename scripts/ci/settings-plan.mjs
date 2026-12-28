@@ -53,7 +53,7 @@ async function readBaseSettings(client, repo, baseSha) {
   }
 }
 
-function environmentNamesFor(settings, kind) {
+export function environmentNamesFor(settings, kind) {
   const applies = (repos) => repos === 'all' || (repos === 'projects' && kind === 'project') || (repos === 'control' && kind === 'control');
   return Object.entries(settings.environments ?? {}).filter(([, spec]) => applies(spec.repos)).map(([environmentName]) => environmentName);
 }
@@ -93,6 +93,28 @@ export async function collect(ctx) {
     signals: await readSignals(ctx.client, ctx.repo, { repoKind: kind }),
     baseSettings: await readBaseSettings(ctx.client, ctx.repo, pullRequest.base.sha),
   };
+}
+
+function foreignRow([section, prefix, names, declared]) {
+  const isTwin = (live) => declared.map((own) => own.toLowerCase()).includes(live.toLowerCase());
+  return names.filter((live, index) => !declared.includes(live) || names.indexOf(live) !== index).map((live) => ({ section, key: `${prefix}${live}`,
+    ...(isTwin(live) ? { desired: 'one of each name; the owner decides which one stays', live, result: 'differ' } : { desired: null, live: null, result: 'not ours' }) }));
+}
+
+/** Live names that no declaration covers: the project's own, by name alone, or the twin of a declared name. */
+function foreignRows({ settings, labels, rulesets }, live, kind) {
+  const namesOf = (entries) => entries.map((entry) => entry.name ?? entry.team);
+  const entriesOf = (section) => (live[section]?.readable ? live[section].value : []);
+  const environments = environmentNamesFor(settings, kind);
+  const declared = { teamAccess: namesOf(settings.teamAccess ?? []), variables: Object.keys(settings.variables ?? {}), environments, labels: namesOf(labels), rulesets: namesOf(rulesets) };
+  const inside = entriesOf('environments').filter((entry) => environments.includes(entry.name)).flatMap((entry) => ['secrets', 'variables'].map((list) => ['environments', `${entry.name}.${list}.`, entry[list] ?? [], settings.environments[entry.name][list] ?? []]));
+  return [...Object.entries(declared).map(([section, names]) => [section, '', namesOf(entriesOf(section)), names]), ...inside].flatMap(foreignRow);
+}
+
+/** compareStates with every undeclared name as a foreign row; an undeclared rule of a declared ruleset stays `extra`. */
+export function comparedRows(desired, live, context) {
+  const rows = compareStates(desired, live, context).filter((row) => row.result !== 'extra' || row.desired !== null || row.live?.name !== row.key);
+  return [...rows, ...foreignRows(desired, live, context.repoKind)];
 }
 
 /** One line per live section, so the job log shows what the PR token could read (the summary is not retrievable by API). */
@@ -135,7 +157,7 @@ function limitPaths(entries) {
 function plainCell(value) {
   if (value === null || value === undefined) return '';
   const text = JSON.stringify(value);
-  return sanitize(text.length > MAX_CELL_LENGTH ? `${text.slice(0, MAX_CELL_LENGTH)}...` : text);
+  return text.length > MAX_CELL_LENGTH ? `${text.slice(0, MAX_CELL_LENGTH)}...` : text;
 }
 
 function normalizeActor(actor) {
@@ -173,15 +195,15 @@ function resultLabel(row) {
 }
 
 /** A differing object or array shows only the paths that differ, so truncation cannot hide the difference. */
-function differCells(row) {
-  if (row.result !== 'differ' || !(isContainer(row.desired) || isContainer(row.live))) return [plainCell(row.desired), plainCell(row.live)];
+export function differCells(row) {
+  if (row.result !== 'differ' || !(isContainer(row.desired) || isContainer(row.live))) return [[plainCell(row.desired)], [plainCell(row.live)]];
   const entries = differingPaths(row.desired, row.live);
-  const render = (side) => sanitize(limitPaths(entries.map((entry) => `${entry.leafPath}: ${leafText(entry[side])}`)).join('; '));
+  const render = (side) => limitPaths(entries.map((entry) => `${entry.leafPath}: ${leafText(entry[side])}`));
   return [render('desired'), render('live')];
 }
 
 function renderRow(row) {
-  const [desired, live] = differCells(row);
+  const [desired, live] = differCells(row).map((texts) => sanitize(texts.join('; ')));
   return `| ${sanitize(row.section)} | ${sanitize(row.key)} | ${desired} | ${live} | ${sanitize(resultLabel(row))} |`;
 }
 
@@ -223,7 +245,7 @@ function renderDetails(facts, rows) {
 export function evaluate(facts, config) {
   if (facts.eventName !== PULL_REQUEST_EVENT || !facts.touched) return { conclusion: 'skip', errors: [], warnings: [], details: '', actions: [] };
   if (facts.loadError !== null) return { conclusion: 'fail', errors: [sanitize(facts.loadError)], warnings: [], details: '', actions: [] };
-  const rows = compareStates(facts.desired, facts.live, { repoKind: facts.repoKind, config, signals: facts.signals });
+  const rows = comparedRows(facts.desired, facts.live, { repoKind: facts.repoKind, config, signals: facts.signals });
   return { conclusion: 'pass', errors: [], warnings: [], details: renderDetails(facts, rows), actions: [], log: sectionStatusLines(facts.live) };
 }
 
