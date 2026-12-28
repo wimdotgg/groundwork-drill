@@ -27,7 +27,7 @@ Before any other step, read nothing from GitHub, write nothing and open nothing:
 - Under either answer these stay in the browser: billing, org ownership, deletions, agent App key rotation and `admin` environment approvals.
 - Consent ends when `release-merge` is `done`. After that, tier 3 work goes back to the browser.
 
-Resume: if `setup-state.json` (section 3) already holds `consent.answer`, the question was answered. Read the answer back and continue at the resume point (section 4); never ask again and never change the answer. If `consent.endedAt` is set or no step is left, say setup is finished and run nothing.
+Resume: if `setup-state.json` (section 3) already holds `consent.answer`, the question was answered. Read the answer back and continue at the resume point (section 4); never ask again and never change the answer. If `consent.endedAt` is set or no step is left, say setup is finished, name items 4 to 7 of "Order from here" (section 8) as what comes after it, and run nothing.
 
 ## 2. Prerequisites
 
@@ -224,7 +224,7 @@ URL: https://github.com/organizations/<org>/settings/apps/new. One action at a t
 ### `app-release` (browser)
 
 - URL: https://github.com/organizations/<org>/settings/apps/new
-- Same actions as `app-agent`, with name `<release>`; repository permissions Contents RW, Pull requests RW, Issues RW, Metadata R. Keep the `.pem`; note the App ID.
+- Same actions as `app-agent`, with name `<release>`; repository permissions Contents RW, Pull requests RW, Issues RW, Metadata R. Keep the `.pem` for `admin-secrets` and "Gate sweep: owner only"; note the App ID and client ID.
 - Verify: the installations page lists it with "All repositories"; slug check below.
 
 ### Slug check after each App
@@ -239,7 +239,7 @@ Ask for the App's URL: `https://github.com/apps/<slug>` or the settings page `ht
 
 ### `admin-secrets` (wizard)
 
-- On the `admin` environment page: secrets `ADMIN_APP_KEY` (whole admin `.pem`, BEGIN and END lines included) and `RELEASE_APP_KEY` (whole release `.pem`); variables `ADMIN_APP_CLIENT_ID` (admin client ID) and `RELEASE_APP_CLIENT_ID` (release App ID or client ID). Then delete both `.pem` files.
+- On the `admin` environment page: secrets `ADMIN_APP_KEY` (whole admin `.pem`, BEGIN and END lines included) and `RELEASE_APP_KEY` (whole release `.pem`); variables `ADMIN_APP_CLIENT_ID` (admin client ID) and `RELEASE_APP_CLIENT_ID` (release App ID or client ID). Then delete the admin `.pem`. Keep the release `.pem` until "Gate sweep: owner only" in `docs/setup.md` has stored it as `KEEPER_APP_KEY`.
 - Verify: the page lists two secrets and two variables by name.
 
 ### `issue-types` (app)
@@ -247,10 +247,24 @@ Ask for the App's URL: `https://github.com/apps/<slug>` or the settings page `ht
 - Run `node scripts/agent/token.mjs exec -- node scripts/admin/request.mjs create-issue-types` and give the owner the run URL to approve.
 - Verify: the run is green and https://github.com/organizations/<org>/settings/issue-types lists Epic, Feature, Bug, Chore and Spike.
 
+### Order from here
+
+Items 4 to 7 come after setup. Give them to the owner at `release-merge`.
+
+1. The owner replaces the number `5796650` in `.github/groundwork/rulesets/main.json` and `epic-branches.json` with the App ID of `<release>`, commits the two files by path and pushes to `main`. With a wrong number the run stops before it writes a ruleset.
+2. `apply-settings`. Both rulesets keep the old checks `Check`, `PR metadata` and `pr-size`, because Gate has not passed a PR yet; the output says so.
+3. `release-dispatch`, then `release-merge`.
+4. The owner does "Gate sweep: owner only" in `docs/setup.md`, with `GATE_MODE` = `shadow`.
+5. Merge a PR that adds `checks.required` to `.github/groundwork/config.json`: the names of the project checks that run on every PR. Gate refuses every PR without that list.
+6. The owner sets `GATE_MODE` to `active`; one PR has to get the check `Gate` with `passed`.
+7. `apply-settings` once more, at the new `main` SHA. Both rulesets now require Gate.
+
 ### `apply-settings` (app)
 
+- Before the first run, item 1 of "Order from here" must be on `origin/main`.
 - `git fetch origin`, then take `git rev-parse origin/main` and check it is 40 hex characters. Run `node scripts/agent/token.mjs exec -- node scripts/admin/request.mjs apply-settings --repo groundwork --ref <sha>`; the owner approves the run.
-- Then `node scripts/agent/token.mjs exec -- node scripts/admin/request.mjs probe --repo groundwork`. It must report `main` protected; if not, stop: the rulesets did not apply.
+- `check` lists `main.secrets.KEEPER_APP_KEY` and `main.variables.KEEPER_APP_CLIENT_ID` as `deferred`: item 4 sets them. Any red row: stop and fix it.
+- Then `node scripts/agent/token.mjs exec -- node scripts/admin/request.mjs probe --repo groundwork`. It must report `main` protected; if not, stop: the rulesets did not apply. With `main` protected and no red row, mark the step `done`.
 
 ### `release-dispatch` (app)
 
@@ -261,4 +275,4 @@ Ask for the App's URL: `https://github.com/apps/<slug>` or the settings page `ht
 
 - URL: the release PR from `release-dispatch`.
 - Field, value: approve it as CODEOWNER and merge. Agents never merge release PRs.
-- Verify: `node scripts/agent/token.mjs exec -- gh release view v0.1.0 --repo <org>/groundwork --json tagName` prints `v0.1.0`. Mark the step `done`, set `consent.endedAt`, and tell the owner setup is finished and per-project work follows spec 14.2.
+- Verify: `node scripts/agent/token.mjs exec -- gh release view v0.1.0 --repo <org>/groundwork --json tagName` prints `v0.1.0`. Mark the step `done`, set `consent.endedAt`, and tell the owner setup is finished, items 4 to 7 of "Order from here" are next, and per-project work follows spec 14.2.

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { ADOPTION_FILE, AdoptionError, PICKED_UP_MARKER, UNADOPTED, adoptionStateOf, hasPickUpMarker, loadAdoption, parseAdoption, readAdoption } from './adoption.mjs';
+import { ADOPTION_FILE, AdoptionError, PICKED_UP_MARKER, UNADOPTED, adoptionStateOf, hasPickUpMarker, isFromBeforeAdoption, loadAdoption, parseAdoption, readAdoption } from './adoption.mjs';
 import { createFixtureClient } from './github.mjs';
 import { isProtectedPath, parseProtectedPatterns } from '../human/inbox.mjs';
 
@@ -79,6 +79,8 @@ test('#537 AC2: the manifest is a protected path, and CI reads it from the base,
   const base = 'ref: ${{ github.event.pull_request.base.sha || github.sha }}';
   assert.deepEqual(await refs('pr-metadata.yml'), [base, base]);
   assert.deepEqual([await refs('issue-format.yml'), await refs('plan-lint.yml')], [[], []]);
+  const branch = 'ref: ${{ github.event.repository.default_branch }}';
+  assert.deepEqual(await refs('gate.yml'), [branch, branch]);
 });
 
 test('#573 AC1: the marker counts only as the whole first line', () => {
@@ -89,4 +91,11 @@ test('#573 AC1: the marker counts only as the whole first line', () => {
     `\n${MARK}`, ` ${MARK}`, `\uFEFF${MARK}`, `${MARK} x`, `${MARK}\t`, `${MARK}\rx`, `\`${MARK}\``, `## Original text\n\n${MARK}\n`, '', undefined, null,
   ];
   for (const body of elsewhere) assert.equal(hasPickUpMarker(body), false, JSON.stringify(body));
+});
+
+test('#409: only a readable time no later than adoptedAt is from before the adoption, and never without a manifest', () => {
+  const adopted = parseAdoption(manifest());
+  assert.deepEqual([BEFORE, ADOPTED_AT, '2026-02-01T00:00:01Z', AFTER, 'soon', '', null, undefined].map((time) => isFromBeforeAdoption(adopted, time)),
+    [true, true, false, false, false, false, false, false]);
+  assert.deepEqual([BEFORE, '1960-01-01T00:00:00Z', null].map((time) => isFromBeforeAdoption(UNADOPTED, time)), [false, false, false]);
 });

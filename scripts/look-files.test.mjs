@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import test from 'node:test';
 import { createFixtureClient } from './lib/github.mjs';
 import { inspectFiles } from './look-files.mjs';
@@ -248,4 +248,73 @@ test('a deploy word stays a blocker with access, an environment or no top-level 
     const result = await one(text);
     assert.deepEqual([lines(result), fields(result)], [[deploy()], []], text);
   }
+});
+
+test("#409: Gate's own jobs are no deploy, and any other job keeps its verdict, whatever the file is called", async () => {
+  const GATE = '.github/workflows/gate.yml', INSTALLED = '.github/groundwork/config.json';
+  const text = (path) => readFileSync(new URL(`../${path}`, import.meta.url), 'utf8');
+  const paths = ['gate', 'gate-signal', 'gate-sweep', 'gate-sweep-pr'].map((name) => `.github/workflows/${name}.yml`);
+  const kit = Object.fromEntries(paths.map((path) => [path, text(path)]));
+  const gateCode = (path) => `code that workflow "${path}" runs`;
+  const usual = await inspect({ ...kit, [INSTALLED]: '{}' });
+  assert.deepEqual([lines(usual), fields(usual)], [[plain(paths[1]), plain(paths[3]), plain(paths[2]), plain(GATE)], [gateCode(paths[3]), gateCode(paths[2]), gateCode(GATE), `deployment by workflow "${paths[2]}"`]]);
+  // Look never reads scripts/gate/, which a project may have filled with its own code.
+  assert.deepEqual([usual.unreadable[0].reason, usual.unreadable[0].next], ['it runs scripts/gate/, and Look reads no scripts',
+    'check once that scripts/gate/ is the folder that groundwork installed; Look keeps this line']);
+  // An unnamed dispatch can start every workflow that accepts one, so the sweeps are judged as well; one hands the key on.
+  const starter = workflow('on: push\npermissions: {}', job('run: gh api repos/octo/demo/actions/workflows/1/dispatches'));
+  const all = await inspect({ ...kit, [OTHER]: starter, [INSTALLED]: '{}' });
+  assert.deepEqual([lines(all), fields(all)], [[GATE, paths[2], paths[3], paths[1], OTHER].map((path) => plain(path)).sort(), [gateCode(paths[3]), gateCode(paths[2]), gateCode(GATE), `deployment by workflow "${paths[2]}"`]]);
+  const gate = kit[GATE];
+  const judged = async (changed, files = { [INSTALLED]: '{}' }) => lines(await inspect({ [GATE]: changed, ...files }));
+  const swap = (from, to, base = gate) => {
+    assert.ok(base.includes(from), from);
+    return base.replaceAll(from, () => to);
+  };
+  const RUN = 'run: node scripts/gate/post.mjs';
+  for (const [name, changed, files] of [
+    ['a project without groundwork', gate, {}], ['a deploy workflow of the project', workflow('on: push', 'jobs:\n  ship:\n    environment: main\n    steps:\n      - run: ./ship.sh')],
+    ['one more step', swap(RUN, `${RUN}\n      - run: ./ship.sh`)], ['a longer command', swap(RUN, `${RUN} && ./ship.sh`)],
+    ['a script block', swap(RUN, 'run: |\n          node scripts/gate/post.mjs\n          ./ship.sh')], ['another script beside ours', swap(RUN, 'run: node scripts/gate/ship.mjs')],
+    ['another action', swap('uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1', 'uses: octo/ship@949feb2413d6458794dcd2491c4babbbce0c15c1')],
+    ['an action by tag', swap('uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510', 'uses: actions/create-github-app-token@v3')],
+    ['a shell of its own', swap(RUN, `${RUN}\n        shell: ./ship.sh {0}`)], ['a container', swap('environment: main', 'environment: main\n    container: octo/ship')],
+    ['a step in flow style', swap(RUN, `${RUN}\n      - { run: ./ship.sh }`)], ['a quoted key', swap(RUN, `${RUN}\n      - "run": ./ship.sh`)],
+    ['an alias', swap(RUN, `${RUN}\n      - *ship`)], ['a tagged key', swap(RUN, `${RUN}\n      - !!str run: ./ship.sh`)],
+    ['a command that goes on in the next line', swap(RUN, `${RUN}\n          && ./ship.sh`)], ['a variable that changes node', swap('  VERDICT:', '  NODE_OPTIONS: --require ./ship.cjs\n          VERDICT:')],
+    ['a variable for every job', `env:\n  NODE_OPTIONS: --require ./ship.cjs\n${gate}`], ['a shell for every job', `${gate}\ndefaults:\n  run:\n    shell: ./ship.sh {0}\n`],
+    ['the code of another branch', swap('ref: ${{ github.event.repository.default_branch }}', 'ref: ship')],
+    ['the code of another repository', swap('persist-credentials: false', 'persist-credentials: false\n          repository: octo/ship')],
+    ['a runner of its own', swap('runs-on: ubuntu-latest', 'runs-on: self-hosted')], ['a second job', `${gate}\n  ship:\n    environment: main\n    steps:\n      - run: ./ship.sh\n`],
+  ]) assert.ok((await judged(changed, files)).includes(deploy(GATE)), name);
+  const folder = tree([GATE]);
+  folder.data.tree.push({ path: INSTALLED, type: 'tree' });
+  assert.ok(lines(await inspect({ [GATE]: gate }, { tree: folder })).includes(deploy(GATE)), 'a folder in the place of the config');
+  const start = performance.now();
+  await judged(swap(RUN, `${RUN}\n        x: ${'${{ '.repeat(40_000)}`));
+  assert.ok(performance.now() - start < 5000, 'an open expression is read in time');
+  // gate-sweep.yml starts on a push only through ci and gate, so the starter's unnamed dispatch is what reaches its choose and act jobs.
+  const SWEEP = paths[2], sweep = kit[SWEEP], ACT = 'run: node scripts/gate/lanes.mjs act', LANE = '.github/workflows/release-sweep.yml', DRIFT = swap('issues: read\n      pull-requests: read\n    steps:', 'issues: write\n    steps:', swap('permission-contents: write', 'permission-contents: read', swap('permission-pull-requests: write', 'permission-actions: read', swap('permission-issues: write', 'permission-issues: read', swap('lanes.mjs act', 'sweep.mjs drift', sweep)))));
+  const swept = async (changed) => lines(await inspect({ [SWEEP]: changed, [OTHER]: starter, [INSTALLED]: '{}' }));
+  for (const [name, changed] of [
+    ['one more step', swap(ACT, `${ACT}\n      - run: ./ship.sh`, sweep)], ['a longer lanes command', swap(ACT, `${ACT} && ./ship.sh`, sweep)],
+    ['another word for lanes', swap(ACT, 'run: node scripts/gate/lanes.mjs ship', sweep)], ['another right for the key', swap('permission-issues: write', 'permission-actions: write', sweep)],
+    ['steps in the place of the output', swap('steps: ${{ steps.choose.outputs.steps }}', 'steps: [{ run: ./ship.sh }]', sweep)],
+    ['a variable that changes node', swap('  STEPS:', '  NODE_OPTIONS: --require ./ship.cjs\n          STEPS:', sweep)], ['a job that deploys', `${sweep}\n  ship:\n    environment: main\n    steps:\n      - run: ./ship.sh\n`], ['a longer drift command', swap('sweep.mjs drift', 'sweep.mjs drift && ./ship.sh', DRIFT)], ['a right to write for the drift key', swap('permission-actions: read', 'permission-actions: write', DRIFT)],
+  ]) assert.ok((await swept(changed)).includes(deploy(SWEEP)), name);
+  assert.ok(!(await swept(DRIFT)).includes(deploy(SWEEP)), 'the drift job');
+  const real = workflow('on: push', 'jobs:\n  ship:\n    environment: main\n    steps:\n      - run: ./ship.sh');
+  const beside = await inspect({ [SWEEP]: sweep, [OTHER]: real, [CHECK]: starter, [INSTALLED]: '{}' });
+  assert.deepEqual(lines(beside), [deploy(OTHER), plain(), plain(SWEEP)]);
+  // The release lane is one long script, so only the kit's own text is ours. A kit without the file has none of these rows.
+  if (!existsSync(new URL(`../${LANE}`, import.meta.url))) return;
+  const lane = text(LANE).replaceAll('\r\n', '\n'), MERGE = 'merge_method=squash --silent';
+  const laned = (changed, files = { [INSTALLED]: '{}' }) => inspect({ [LANE]: changed, [OTHER]: starter, ...files }).then((result) => [lines(result), fields(result)]);
+  for (const copy of [lane, lane.replaceAll('\n', '\r\n')]) assert.deepEqual(await laned(copy), [[plain(OTHER), plain(LANE)], []]);
+  for (const [name, changed, files] of [
+    ['a project without groundwork', lane, {}], ['one more step', `${lane}      - run: ./ship.sh\n`],
+    ['another command after the merge', swap(MERGE, `${MERGE}\n              ./ship.sh`, lane)], ['a job that deploys', `${lane}\n  ship:\n    environment: main\n    steps: []\n`],
+    ['another action', swap('uses: actions/create-github-app-token@', 'uses: octo/ship@', lane)], ['a variable for the whole file', `env:\n  BASH_ENV: ./ship.sh\n${lane}`],
+  ]) assert.ok((await laned(changed, files))[0].includes(deploy(LANE)), name);
+  assert.deepEqual(lines(await inspect({ [LANE]: lane, [OTHER]: real, [CHECK]: starter, [INSTALLED]: '{}' })), [deploy(OTHER), plain(), plain(LANE)]);
 });

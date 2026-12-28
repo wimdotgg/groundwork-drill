@@ -123,7 +123,7 @@ test('AC1: PR rows say who needs outsider handling; one finding names each group
   assert.deepEqual(rows['pull requests'].map((row) => row.split('handling: ')[1]), ['no', 'yes', 'yes', 'no', 'yes', 'no']);
   assert.deepEqual(findings, [
     { blocks: false, what: 'open Dependabot pull requests: #4, #6', why: 'they stay on their own branches during adoption', by: 'agent',
-      next: `open ${WEB}/pulls and link each to a trusted issue before adoption` },
+      next: `leave ${WEB}/pulls alone until the drill of On has passed, then link each to a trusted issue` },
     { blocks: false, what: 'pull requests that need outsider handling: #2, #3, #5', why: 'the author or head repository is not trusted', by: 'owner',
       next: `open ${WEB}/pulls and decide for each: close it or adopt it as an issue` },
   ]);
@@ -132,25 +132,26 @@ test('AC1: PR rows say who needs outsider handling; one finding names each group
 const MAIN = { name: 'MAIN', target: 'branch', enforcement: 'active', source: TARGET };
 const RULESET_ROW = 'ruleset "MAIN" from "octo/demo" | same name as kit ruleset "main"';
 const LABEL_ROW = 'label "Accepted" | same name as kit label "accepted"';
-const OPEN = ' | decision: open (keep, merge or add-beside)';
+const STAYS = ' | decision: none, it stays; gw on imports ours under another name';
+const UNTOUCHED = ' | decision: none, it stays as it is';
 const hidden = denied(403, 'Resource not accessible by integration');
 const HIDDEN = '403 Resource not accessible by integration';
 
-test('AC2: name collisions ignore case; only the ruleset one blocks; each gets an open decision', async () => {
+test('AC2: name collisions ignore case; only the ruleset one blocks; each row says that theirs stays', async () => {
   const { rows, findings, decisions } = await inspect({ rulesets: [MAIN], labels: [{ name: 'Accepted' }, { name: 'mine' }] });
   assert.deepEqual(rows.rulesets, ['"MAIN" | target: "branch" | enforcement: "active" | source: "octo/demo"']);
-  assert.deepEqual(decisions, { rows: [RULESET_ROW + OPEN, LABEL_ROW + OPEN], complete: true });
+  assert.deepEqual(decisions, { rows: [RULESET_ROW + STAYS, LABEL_ROW + UNTOUCHED], complete: true });
   // The label collision has its row only, so the report does not say it twice.
   assert.deepEqual(findings.map(({ blocks, what, by, next }) => [blocks, what, by, next]), [
     [true, 'ruleset "MAIN" from "octo/demo" collides with kit ruleset "main"', 'owner',
-      `open ${WEB}/rules and decide its row under decisions: keep, merge or add-beside`]]);
+      `open ${WEB}/rules and read its rules and who may bypass it; it stays, and gw on imports ours under another name`]]);
 });
 
 test('AC4: names that could not be compared leave the decisions incomplete', async () => {
   const labels = await inspect({ rulesets: [MAIN] }, { '/labels?per_page=100': hidden });
-  assert.deepEqual(labels.decisions, { rows: [RULESET_ROW + OPEN], complete: false });
+  assert.deepEqual(labels.decisions, { rows: [RULESET_ROW + STAYS], complete: false });
   const rulesets = await inspect({ labels: [{ name: 'Accepted' }] }, { '/rulesets?includes_parents=true&per_page=100': hidden });
-  assert.deepEqual(rulesets.decisions, { rows: [LABEL_ROW + OPEN], complete: false });
+  assert.deepEqual(rulesets.decisions, { rows: [LABEL_ROW + UNTOUCHED], complete: false });
 });
 
 const DENIED_LISTS = [

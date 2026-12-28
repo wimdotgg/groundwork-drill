@@ -128,8 +128,8 @@ test('judge and post run only when the mode is on and a signal event started the
 test('the scripts get their inputs through env, and no expression stands inside a run block', () => {
   const inputsOf = (name) => entries(stepsOf(name).at(-1), '        env:');
   const mode = 'GATE_MODE: ${{ needs.mode.outputs.mode }}';
-  assert.deepEqual(entries(stepsOf('mode')[0].replace(/^/, '      '), '        env:'), ['GATE_MODE: active']);
-  assert.equal(count(GATE, 'vars.'), 0);
+  assert.deepEqual(entries(stepsOf('mode')[0].replace(/^/, '      '), '        env:'), ['GATE_MODE: ${{ vars.GATE_MODE }}']);
+  assert.equal(count(GATE, 'vars.GATE_MODE'), 1);
   assert.match(stepsOf('mode')[0], /^id: mode\n/);
   assert.match(stepsOf('judge').at(-1), /^id: judge\n/);
   assert.match(stepsOf('post').at(-2), /^id: keeper\n/);

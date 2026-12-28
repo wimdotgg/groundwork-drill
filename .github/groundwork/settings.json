@@ -95,7 +95,7 @@
       "variables": ["ADMIN_APP_CLIENT_ID", "RELEASE_APP_CLIENT_ID"]
     },
     "main": {
-      "repos": "control",
+      "repos": "all",
       "reviewers": [],
       "prevent_self_review": false,
       "can_admins_bypass": true,

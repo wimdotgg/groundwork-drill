@@ -13,6 +13,7 @@ const NUMBER = String.raw`(0|[1-9]\d*)`;
 const PRERELEASE = String.raw`(?:0|[1-9]\d*|\d*[A-Za-z-][\dA-Za-z-]*)`;
 const BUILD = String.raw`[\dA-Za-z-]+`;
 const VERSION = new RegExp(String.raw`^v${NUMBER}\.${NUMBER}\.${NUMBER}(?:-(${PRERELEASE}(?:\.${PRERELEASE})*))?(?:\+${BUILD}(?:\.${BUILD})*)?$`);
+const STAYS = { ruleset: 'none, it stays; gw on imports ours under another name', label: 'none, it stays as it is' };
 // The lists this part reads. The core reads issues and pull requests and reports a denied one, so it is not counted twice.
 const PAGES = { labels: 'labels', rulesets: 'rules', workflows: 'actions', tags: 'tags' };
 
@@ -100,7 +101,7 @@ function checkPulls(pulls, context) {
   const { web, findings } = context;
   namePulls(pulls.filter((pull) => normalizeLogin(pull.user?.login) === DEPENDABOT), { what: 'open Dependabot pull requests',
     why: 'they stay on their own branches during adoption', by: 'agent',
-    next: `open ${web}/pulls and link each to a trusted issue before adoption` }, findings);
+    next: `leave ${web}/pulls alone until the drill of On has passed, then link each to a trusted issue` }, findings);
   namePulls(pulls.filter((pull) => isOutsider(pull, context)), { what: 'pull requests that need outsider handling',
     why: 'the author or head repository is not trusted', by: 'owner',
     next: `open ${web}/pulls and decide for each: close it or adopt it as an issue` }, findings);
@@ -114,9 +115,9 @@ function collisionRows(kind, result, { desired, web, findings }) {
     const held = `${kind} ${quote(name)}${source ? ` from ${quote(source)}` : ''}`;
     // A label collision blocks nothing, so its decision row says all there is.
     if (kind === 'ruleset') findings.push({ blocks: true, what: `${held} collides with kit ${kind} ${quote(kit.name)}`,
-      why: 'the existing name needs an adoption decision', by: 'owner',
-      next: `open ${web}/${PAGES.rulesets} and decide its row under decisions: keep, merge or add-beside` });
-    return [decisionRow(held, `same name as kit ${kind} ${quote(kit.name)}`)];
+      why: 'ours cannot have the same name', by: 'owner',
+      next: `open ${web}/${PAGES.rulesets} and read its rules and who may bypass it; it stays, and gw on imports ours under another name` });
+    return [decisionRow(held, `same name as kit ${kind} ${quote(kit.name)}`, STAYS[kind])];
   });
 }
 

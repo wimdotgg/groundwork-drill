@@ -193,7 +193,7 @@ test('a fence with an unsure start or end hides the rest', () => {
 });
 
 test('in the pull request template only its two comments are hidden', () => {
-  const template = readFileSync(new URL('../../.github/pull_request_template.md', import.meta.url), 'utf8');
+  const template = readFileSync(new URL('../../.github/groundwork/templates/pull-request.md', import.meta.url), 'utf8');
   const views = viewLines(template);
   const hidden = views.filter(({ view }) => view === HIDDEN);
   assert.equal(hidden.length, 2);

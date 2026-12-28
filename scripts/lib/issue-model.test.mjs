@@ -908,7 +908,7 @@ test('parseFooter ignores footers quoted in closed comments and fences on either
 });
 
 test('parseFooter keeps honest template, marker, prose, table, rule and CRLF bodies', async () => {
-  const template = await readFile(new URL('../../.github/pull_request_template.md', import.meta.url), 'utf8');
+  const template = await readFile(new URL('../../.github/groundwork/templates/pull-request.md', import.meta.url), 'utf8');
   const filled = template.replaceAll('<agent>', 'sonnet/claude-code').replaceAll('<session>', 'w87-a1').replace(/<[^>]+>/g, 'filled');
   const controls = [
     filled,

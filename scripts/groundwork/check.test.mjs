@@ -5,6 +5,7 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { run as runLanes } from '../gate/lanes.mjs';
 import { checkNames } from '../gate/post.mjs';
 import { createFixtureClient } from '../lib/github.mjs';
 import {
@@ -159,13 +160,46 @@ test('#395 AC3-AC4: each branch class requires only the check that Gate posts fo
     const posted = checkNames({ mode: 'active', pull: { baseRef } }).map((context) => ({ context, integration_id: keeper }));
     assert.deepEqual([posted.length, parametersOf(name, 'required_status_checks').required_status_checks], [1, posted]);
   }
-  assert.deepEqual(policy, { strict_required_status_checks_policy: false, do_not_enforce_on_create: false });
+  assert.deepEqual(policy, { strict_required_status_checks_policy: true, do_not_enforce_on_create: false });
   assert.deepEqual(rulesOf('main').map((rule) => rule.type),
-    ['deletion', 'non_fast_forward', 'required_linear_history', 'pull_request', 'required_status_checks', 'merge_queue', 'code_scanning']);
+    ['deletion', 'non_fast_forward', 'required_linear_history', 'pull_request', 'required_status_checks', 'code_scanning']);
   const review = { required_approving_review_count: 0, dismiss_stale_reviews_on_push: true, require_last_push_approval: false,
     required_review_thread_resolution: true, require_extra_approval_for_unattributed_changes: true };
   assert.deepEqual(parametersOf('main', 'pull_request'), { ...review, require_code_owner_review: true, allowed_merge_methods: ['squash'] });
   assert.deepEqual(parametersOf('epic-branches', 'pull_request'), { ...review, require_code_owner_review: false, allowed_merge_methods: ['squash', 'merge'] });
+});
+
+test('#404: the sweep that replaces the merge queue writes only from act, with the keeper token, one act at a time, and uses nothing of a run that started it', async () => {
+  const text = readFileSync(path.join(REAL_ROOT, '.github', 'workflows', 'gate-sweep.yml'), 'utf8').replaceAll('\r\n', '\n');
+  const [head, , , choose, act] = text.split(/\n {2}(?=(?:plan|sweep|choose|act):\n)/);
+  assert.match(head, /\npermissions: \{\}\n[^]*\nconcurrency:\n {2}group: gate-sweep-\$\{\{ github\.event_name == 'workflow_run' && 'event' \|\| 'full' \}\}\n {2}cancel-in-progress: false\n/);
+  assert.ok(act.includes('\n    concurrency:\n      group: gate-sweep-act\n      cancel-in-progress: false\n'));
+  assert.doesNotMatch(text, /event\.workflow_run|head_ref|head_branch|\.title\b|\.body\b/);
+  assert.equal(text.match(/ref: \$\{\{ github\.event\.repository\.default_branch \}\}/g).length, text.match(/uses: actions\/checkout@/g).length);
+  const reads = /\n {4}permissions:\n {6}actions: read\n {6}checks: read\n {6}contents: read\n {6}issues: read\n {6}pull-requests: read\n {4}\w/;
+  for (const [job, condition, timeout] of [[choose, "always() && needs.plan.outputs.mode != ''", 20], [act, "needs.plan.outputs.mode == 'active' && needs.choose.outputs.steps != '' && !cancelled()", 10]]) {
+    for (const line of [`if: ${condition}`, `timeout-minutes: ${timeout}`, 'environment: main']) assert.ok(job.includes(`\n    ${line}\n`), line);
+    assert.match(job, reads);
+    assert.deepEqual([job.match(/persist-credentials: false/g).length, job.match(/uses: (?!\S+@[0-9a-f]{40} # v)/)], [1, null]);
+    assert.ok(job.includes('GATE_SWEEP_LANES: ${{ vars.GATE_SWEEP_LANES }}'));
+  }
+  assert.doesNotMatch(choose, /KEEPER|secrets\./);
+  assert.deepEqual(act.match(/permission-.*/g), ['permission-contents: write', 'permission-pull-requests: write', 'permission-issues: write']);
+  assert.match(act, /GITHUB_TOKEN: \$\{\{ github\.token \}\}\n +KEEPER_TOKEN: \$\{\{ steps\.keeper\.outputs\.token \}\}\n/);
+  // The lanes work only under these rules, so the file and the code have to agree.
+  const { rulesets } = await loadDesiredState({ root: REAL_ROOT });
+  const lines = [];
+  const client = createFixtureClient({ [`GET ${R}/rules/branches/main?per_page=100`]: ok(rulesets.find(({ name }) => name === 'main').rules), [`GET ${R}/pulls?per_page=100&state=open`]: ok([]) });
+  const env = { GITHUB_REPOSITORY: `${OWNER}/${REPO}`, GATE_MODE: 'active', GATE_SWEEP_LANES: 'merge' };
+  await runLanes('choose', { env, createClient: () => client, stdout: (line) => lines.push(line) });
+  assert.deepEqual(lines, []);
+});
+
+test('#425 AC1: the drift job mints a keeper token that only reads, and only its built-in token may write issues', () => {
+  const drift = readFileSync(path.join(REAL_ROOT, '.github', 'workflows', 'gate-sweep.yml'), 'utf8').replaceAll('\r\n', '\n').split('\n  drift:\n')[1].split(/\n {2}(?=\S)/)[0];
+  assert.match(drift, /\n {4}if: needs\.plan\.outputs\.mode != '' && github\.event_name != 'workflow_run'\n[^]*\n {4}environment: main\n {4}permissions:\n {6}contents: read\n {6}issues: write\n {4}\w/);
+  assert.match(drift, /GITHUB_TOKEN: \$\{\{ github\.token \}\}\n +KEEPER_TOKEN: \$\{\{ steps\.keeper\.outputs\.token \}\}\n.*\n +run: node scripts\/gate\/sweep\.mjs drift\n/);
+  assert.deepEqual([drift.match(/persist-credentials: false/g).length, drift.match(/uses: (?!\S+@[0-9a-f]{40} # v)/), ...drift.match(/(?:ref|permission-\w+): .*/g)], [1, null, 'ref: ${{ github.event.repository.default_branch }}', 'permission-actions: read', 'permission-contents: read', 'permission-issues: read']);
 });
 
 function yamlBlock(text, name) {
@@ -474,6 +508,31 @@ test('runCheck: control repo reads only control and all environments and resolve
     assert.ok(environmentKeys.some((key) => key.startsWith('build.')));
     assert.ok(environmentKeys.some((key) => key.startsWith('publish.')));
     assert.ok(!environmentKeys.some((key) => key.startsWith('staging.')), 'projects environment is not compared on a control repo');
+  });
+});
+
+test('#564 AC4: check wants what a plain apply would write, and says when the old checks are in force', async () => {
+  const main = (contexts, id) => ({ ...MATCH_FILES['rulesets/main.json'],
+    rules: [{ type: 'required_status_checks', parameters: { required_status_checks: contexts.map((context) => ({ context, integration_id: id })) } }] });
+  const gate = main(['Gate'], 9911);
+  const old = main(['Check', 'PR metadata', 'pr-size'], GITHUB_ACTIONS_APP_ID);
+  const pulls = `GET ${R}/pulls?direction=desc&per_page=30&sort=updated&state=all`;
+  const pass = { id: 1, name: 'Gate', status: 'completed', app: { slug: CONFIG.apps.release }, output: { title: 'passed', summary: 'Gate' } };
+  const passed = { [pulls]: ok([{ head: { sha: 'a1' }, base: { ref: 'main' } }]), [`GET ${R}/commits/a1/check-runs?filter=all&per_page=100`]: ok({ check_runs: [pass] }) };
+  const [waiting, wentBack, none] = [/Gate sweep: owner only/, /Gate works here.*old checks are in force/, /^(?![^]*Required checks:)/];
+  const cases = [
+    ['old checks, no pass', old, {}, true, waiting], ['an old check gone, no pass', main(['Check'], GITHUB_ACTIONS_APP_ID), {}, false, waiting],
+    ['old checks after a pass', old, passed, false, wentBack], ['Gate live', gate, {}, true, none],
+    ['old checks asked for, Gate still live', gate, {}, false, none, '{"requiredChecks":"old"}'],
+  ];
+  await withTempRoot({ ...MATCH_FILES, 'rulesets/main.json': gate }, async (root) => {
+    for (const [name, liveMain, routes, green, notice, INPUT_ARGS] of cases) {
+      const reads = { 'GET /apps/wimdotgg-release': ok({ id: 9911 }), [pulls]: ok([]), [`GET ${R}/rulesets/1`]: ok({ id: 1, ...liveMain }), ...routes };
+      const client = createFixtureClient(liveRoutes(reads));
+      const result = await run({ ...opContext(client, root), env: { INPUT_ARGS } });
+      assert.equal(result.ok, green, name);
+      assert.match(result.summary, notice, name);
+    }
   });
 });
 

@@ -1,13 +1,16 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import * as claim from '../agent/claim.mjs';
 import { loadConfig } from '../lib/config.mjs';
 import { createFixtureClient } from '../lib/github.mjs';
+import { fillTemplate } from '../lib/markdown.mjs';
 import { assertVoice } from './assert-voice.mjs';
+import { issueFor } from './dependency-lane.mjs';
 import { judgePull } from './judge.mjs';
 import { readVerdict, textHash } from './post.mjs';
 
@@ -362,6 +365,28 @@ test('#570 AC1 to AC3: a commit not proven to be Dependabot\'s makes its PR an o
   assert.deepEqual(await ordinary(BODY.replace('session s-1', 'session s-2')), ['approval-major-update', 'review-wrong-session']);
 });
 
+test('#405 AC2, AC3: every class needs a review of this head and green checks, and a major one the owner too while the setting is on', async () => {
+  const typed = (...types) => ({ ...commitBy(BOT), commit: { message: `---\nupdated-dependencies:\n${types.map((type) => `- dependency-name: foo\n  update-type: version-update:semver-${type}`).join('\n')}\n...`, verification: { verified: true } } });
+  const world = (commit, issueAuthor = RELEASER, pusher = BOT) => ({ ...botRoutes([commit], [pusher], { title: 'build: bump the group', body: 'Closes #5' }),
+    [one('issues/5')]: ok(issue(5, { ...issueFor(7, 'major', config), type: { name: 'Chore' }, labels: [{ name: 'size:S' }], user: { login: issueAuthor } })) });
+  const [approved, old] = [review('wianvdm', 'APPROVED', ''), { ...reviewed, commit_id: OTHER }];
+  const unreadable = { ...typed('minor'), commit: { ...typed('minor').commit, message: 'x' } };
+  for (const [commit, isMajor] of [[typed('minor'), false], [typed('patch'), false], [typed('patch', 'minor'), false], [typed('minor', 'major'), true], [unreadable, true]]) {
+    for (const majorApproval of ['on', 'off']) {
+      const found = async (routes) => kinds(await judged({ ...world(commit), ...routes }, { rules: { dependency: { majorApproval } } }));
+      const major = isMajor && majorApproval === 'on' ? ['approval-major-update'] : [];
+      assert.deepEqual([await found({}), await found({ [REVIEWS]: ok([reviewed, approved]) })], [major, []]);
+      assert.deepEqual([await found({ [REVIEWS]: ok([approved]) }), await found({ [REVIEWS]: ok([old, approved]) })], [['review-missing'], ['review-stale']]);
+      assert.deepEqual(await found({ [REVIEWS]: ok([reviewed, approved]), [JOBS]: jobs('completed', 'failure') }), ['check-failed']);
+    }
+  }
+  const workflow = (reviews) => judged({ ...world(typed('minor')), [FILES]: ok([file({ filename: '.github/workflows/ci.yml' })]), [REVIEWS]: ok(reviews) }, { rules: { dependency: { majorApproval: 'off' } } });
+  assert.deepEqual([kinds(await workflow([reviewed])), kinds(await workflow([reviewed, approved]))], [['approval-protected'], []]);
+  // The issue of the keeper counts for Dependabot's own work only.
+  const author = async (...input) => kinds(await judged(world(...input))).includes('issue-author');
+  assert.deepEqual([await author(typed('major')), await author(typed('major'), 'stranger'), await author(typed('major'), RELEASER, AGENT), await author(commitBy(AGENT), RELEASER, AGENT)], [false, true, true, true]);
+});
+
 test('#570 AC4: a PR of the release App counts only as a release PR into main', async () => {
   const release = (changes, world = childRoutes) => {
     const pull = livePull({ title: 'chore(main): release 1.2.3', body: 'x', user: { login: RELEASER }, head: headOf('release-please--branches--main'), ...changes });
@@ -476,4 +501,48 @@ test('#571 AC7: the approval of the owner does not let a task PR change a plan f
   // The path stays protected: without the approval the removal is refused.
   const unapprovedRemoval = { ...mainRoutes(), [FILES]: ok([file({ filename: 'docs/plans/3.md', ...removed })]) };
   assert.deepEqual(kinds(await judged(unapprovedRemoval)), ['approval-protected']);
+});
+
+const OUR_TEMPLATE = ['.github', 'groundwork', 'templates', 'pull-request.md'];
+const landingWith = (notes) => ({ ...pairRoutes({ ...pairPull('epic/3', 'main'), body: `Epic: #3\n\n${notes}\n\n---\nAgent: model/harness · session s-1` }),
+  ...planned('- #5 task\n') });
+
+/** A project that keeps its own PR template at GitHub's path. */
+async function ownTemplateRoot(t) {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'gate-project-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  for (const kept of ['.github/CODEOWNERS', '.github/groundwork/templates']) await cp(path.join(ROOT, kept), path.join(root, kept), { recursive: true });
+  await writeFile(path.join(root, '.github', 'pull_request_template.md'), '## What changed\n\n## Our checklist\n');
+  return root;
+}
+
+test('in a project with its own PR template the body that claim writes passes, as a draft and filled in', async (t) => {
+  const root = await ownTemplateRoot(t);
+  const { pullRequest } = await claim.loadTemplates(root);
+  const values = { issue: 5, checkpoint: 0, time: '2026-01-02 00:00', agent: 'model/harness', session: 's-1', done: 'none', 'in progress': 'claimed, nothing built yet',
+    next: 'start the first acceptance criterion', proven: 'none', unproven: 'all', rejected: 'none', gotchas: 'none', open: 'none' };
+  // judgePull runs collect and the evaluation of scripts/ci/pr-metadata.mjs under the Gate policy.
+  const judgeBody = async (body, draft) => kinds(await judged(mainRoutes(livePull({ body, draft })), { root }));
+  // The empty AC1 row is the worker's to fill, and PR metadata asks for it on a draft as well.
+  assert.deepEqual(await judgeBody(fillTemplate(pullRequest, values).text, true), ['evidence']);
+  const filled = fillTemplate(pullRequest, { ...values, checkpoint: 1, done: 'notes', 'in progress': 'none', next: 'merge', proven: 'AC1', unproven: 'none' }).text
+    .replace('| AC1 | |', '| AC1 | test run |').replace('- Risk: low | medium | high', '- Risk: low');
+  assert.deepEqual(await judgeBody(filled, false), []);
+});
+
+test('a landing that keeps our comment above Release notes passes in a project with its own PR template', async (t) => {
+  const root = await ownTemplateRoot(t);
+  const [comment] = (await readFile(path.join(root, ...OUR_TEMPLATE), 'utf8')).match(/<!--[^\n]*-->(?=\n## Release notes)/);
+  assert.deepEqual(kinds(await judged(landingWith(`${comment}\n## Release notes\n- Added notes.`), { root })), []);
+});
+
+test('without our PR template an ordinary PR passes, and a landing with Release notes is refused with the step', async (t) => {
+  const root = await ownTemplateRoot(t);
+  await rm(path.join(root, ...OUR_TEMPLATE), { force: true });
+  assert.deepEqual(kinds(await judged(mainRoutes(), { root })), []);
+  const judgement = await judged(landingWith('## Release notes\n- Added notes.'), { root });
+  assert.deepEqual(kinds(judgement), ['landing-unreadable']);
+  const [{ what, next }] = judgement.failures;
+  assert.match(what, /\.github\/groundwork\/templates\/pull-request\.md/);
+  assert.match(next, /^Restore `\.github\/groundwork\/templates\/pull-request\.md` on the default branch through a PR of its own.*kit update.*Re-run Gate/);
 });

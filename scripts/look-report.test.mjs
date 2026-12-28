@@ -10,7 +10,7 @@ test('the report puts blockers first, sorts by text, keeps row order and gathers
   const findings = [finding('a', false), finding('c', true), finding('b', true)];
   const unreadable = [{ field: 'z', reason: 'r', by: 'agent', next: 'n' }, { field: 'y', reason: 'r', by: 'owner', next: 'n' }];
   const sections = [{ title: 'one', rows: ['z', 'a'] }, { title: 'two', rows: null }, { title: 'three', rows: [] }];
-  const decisions = [{ rows: [decisionRow('"b"', 'differs')], complete: true }, { rows: [decisionRow('"a"', 'identical')], complete: false }];
+  const decisions = [{ rows: [decisionRow('"b"', 'differs', 'open')], complete: true }, { rows: [decisionRow('"a"', 'identical', 'none')], complete: false }];
   const text = renderReport({ target, facts: [['kind', 'v']], findings, unreadable, sections, decisions });
   assert.equal(text, `Look octo/demo: BLOCKED (2 blockers, 2 unreadable)
 facts:
@@ -28,8 +28,8 @@ one:
 two: unreadable
 three: none
 decisions:
-  "a" | identical | decision: open (keep, merge or add-beside)
-  "b" | differs | decision: open (keep, merge or add-beside)
+  "a" | identical | decision: none
+  "b" | differs | decision: open
   incomplete: see unreadable
 `);
 });
@@ -84,7 +84,7 @@ test('text from outside is quoted and kept on one line, and rows say what to dec
   assert.equal(quote('\u061c\u200e\u200f'), '"\\u061c\\u200e\\u200f"');
   assert.equal(inline('a\u061cb\u200ec\u200fd'), 'a b c d');
   assert.deepEqual(['b', 'B', 'a'].sort(compare), ['B', 'a', 'b']);
-  assert.equal(decisionRow('"x"', 'differs'), '"x" | differs | decision: open (keep, merge or add-beside)');
+  assert.equal(decisionRow('"x"', 'differs', 'open'), '"x" | differs | decision: open');
   const denied = { denied: '403 Forbidden', status: 403, message: 'Forbidden' };
   assert.deepEqual(notRead('f', denied, 'n'), { field: 'f', reason: '403 Forbidden', by: 'owner', next: 'n' });
 });

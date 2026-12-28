@@ -3,7 +3,7 @@ import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { adoptionStateOf, readAdoption } from '../lib/adoption.mjs';
+import { adoptionStateOf, isFromBeforeAdoption, readAdoption } from '../lib/adoption.mjs';
 import { readActivity } from '../lib/approval-view.mjs';
 import { runValidator } from '../lib/ci.mjs';
 import { CONFIG_DIR } from '../lib/config.mjs';
@@ -24,7 +24,8 @@ import {
 /** @typedef {import('../lib/issue-model.mjs').IssueFacts} IssueFacts */
 /** @typedef {{ filename: string, previousFilename: string|null, status: string, additions: number, deletions: number, patch: string|null }} PrFile */
 /** @typedef {{ number: number, title: string, body: string, draft: boolean, author: string, headRef: string,
- *   headRepo: string, headSha: string, baseRef: string|null, labels: string[], validLabels: string[] }} PrFacts   headRepo is owner/name */
+ *   headRepo: string, headSha: string, baseRef: string|null, labels: string[], validLabels: string[], keepsBranch?: true }} PrFacts   headRepo is owner/name;
+ *   keepsBranch: from before the adoption, by a trusted author, so its branch needs no issue/N */
 /** @typedef {{ eventName: string, action?: string|null, repo: string, pr: PrFacts|null, closingRefs: Array<{ keyword: string, owner: string|null, repo: string|null, number: number }>,
  *   issue: IssueFacts|null, pair: object|null, expectedBase: string|null, noIssueLabeledAt: string|null, headArrivedAt: string|null, files: PrFile[], stateTemplate: string|null,
  *   commitAuthors: string[], commitMessages: string[], renamedBy: string[] }} PrMetadataFacts
@@ -297,6 +298,9 @@ export async function collect(ctx) {
   const closingRefs = findClosingRefs(pr.body);
   const pair = pairFor(pr.headRef);
   const adopted = { ...ctx, adoption: await readAdoption({ root: ctx.root }) };
+  // The work of anybody else is first adopted on a branch of ours.
+  const isTrusted = isTrustedAuthor({ login: author, kind: 'pull-request' }, ctx.config);
+  if (isTrusted && isFromBeforeAdoption(adopted.adoption, livePull.created_at)) pr.keepsBranch = true;
   const pairFacts = pair ? await loadPair(adopted, pair, pr, params) : null;
   const issue = pair ? null : await loadClosedIssue(adopted, closingRefs);
   const epicNumber = issue?.ancestors.some((ancestor) => ancestor.type === 'Epic')
@@ -614,7 +618,10 @@ function issueErrors(issue, facts, config, policy) {
   if (issue.type && !ISSUE_TYPES.includes(issue.type)) errors.push(`${ref} has unsupported type ${inlineCode(issue.type)}`);
   if (hasLabel(issue.labels, NEEDS_FORMAT_LABEL)) errors.push(`${ref} is marked needs-format`);
   errors.push(...bodyErrors(issue));
-  if (!isTrustedAuthor({ login: issue.author, kind: 'issue' }, config)) errors.push(`${ref} was authored by ${inlineCode(issue.author)}, not a trusted account`);
+  // The sweep opens the issue of a dependency update as the release App, which is trusted for no other issue.
+  const isUpdateIssue = isDependabotAuthor(facts.pr.author, config) && dependabotCommitsAreTrusted(facts.commitAuthors, config)
+    && sameLogin(issue.author, resolveActor(RELEASE_ACTOR, config));
+  if (!isUpdateIssue && !isTrustedAuthor({ login: issue.author, kind: 'issue' }, config)) errors.push(`${ref} was authored by ${inlineCode(issue.author)}, not a trusted account`);
   errors.push(...policy.issueAcceptanceErrors(issue, facts, config));
   const openBlockers = issue.blockedBy.filter((blocker) => blocker.state === 'open');
   if (openBlockers.length > 0) errors.push(`${ref} is blocked by open ${openBlockers.map((blocker) => `#${blocker.number}`).join(', ')}`);
@@ -637,7 +644,8 @@ function dependabotIssueErrors(issue) {
 }
 
 function branchErrors(facts) {
-  const { headRef } = facts.pr;
+  const { headRef, keepsBranch } = facts.pr;
+  if (keepsBranch) return [];
   const expected = facts.issue ? `issue/${facts.issue.number}` : null;
   if (expected !== null && headRef !== expected) return [`Branch ${inlineCode(headRef)} must be ${inlineCode(expected)}`];
   if (expected === null && !BRANCH_PATTERN.test(headRef)) return [`Branch ${inlineCode(headRef)} must be ${inlineCode('issue/N')}`];

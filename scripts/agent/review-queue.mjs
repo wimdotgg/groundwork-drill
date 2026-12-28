@@ -3,18 +3,22 @@ import { GitHubError, apiPath, createClient, currentRepo, repoFromEnv } from '..
 import { loadConfig, repoRoot } from '../lib/config.mjs';
 import { footerRefusal } from '../lib/issue-model.mjs';
 import { normalizeLabel, resolveActor, sameLogin } from '../lib/trust.mjs';
-import { findCleanUpdates as findGateCleanUpdates } from '../gate/clean-update.mjs';
-import { isSha } from '../gate/facts.mjs';
-import { footerState, newestBaseChange } from '../gate/read-pr.mjs';
-import { evaluateReview } from '../gate/review.mjs';
+import { requireGateFolder } from '../lib/gate-folder.mjs';
 import { dependabotCommitsAreTrusted, dependabotUpdateType, loadCommitFacts } from '../ci/pr-metadata.mjs';
 import './token.mjs'; // exits on an unsupported Node before the script runs
+
+requireGateFolder();
+const { findCleanUpdates: findGateCleanUpdates } = await import('../gate/clean-update.mjs');
+const { isSha } = await import('../gate/facts.mjs');
+const { footerState, newestBaseChange } = await import('../gate/read-pr.mjs');
+const { evaluateReview } = await import('../gate/review.mjs');
+const { cleanUpdates, withoutUpdates } = await import('../gate/judge.mjs');
 
 /** @typedef {{ number: number, title: string, session: string|null, reason?: string, head?: string, checks?: 'green'|'not green' }} ReviewEntry   session: the PR footer's, null when none is readable; head and checks: Dependabot PRs only */
 /** @typedef {{ number: number, title: string, reason?: string }} DependabotEntry */
 
 const REPO_PATH = '/repos/{owner}/{repo}';
-const USAGE = 'usage: review-queue.mjs [--json]';
+const USAGE = 'usage: review-queue.mjs [--json] [--session ID]';
 const DEPENDABOT_LOGIN = 'dependabot[bot]';
 const PASSING_CONCLUSIONS = ['success', 'skipped', 'neutral'];
 const RELEASE_ACTOR = 'app:release';
@@ -36,9 +40,10 @@ function latestPerName(runs) {
 }
 
 async function checksAreGreen(client, repoRef, sha) {
-  const runs = await client.paginate(apiPath(`${REPO_PATH}/commits/{sha}/check-runs`, { ...repoRef, sha }), { itemsKey: 'check_runs' });
-  const latest = latestPerName(runs);
-  return latest.length > 0 && latest.every((run) => run.status === 'completed' && PASSING_CONCLUSIONS.includes(run.conclusion));
+  const runs = await client.paginate(apiPath(`${REPO_PATH}/commits/{sha}/check-runs`, { ...repoRef, sha }), { query: { filter: 'all' }, itemsKey: 'check_runs' });
+  // GitHub may block a PR on an unfinished check, even beside a newer pass of the same name.
+  const isFinished = runs.length > 0 && runs.every((run) => run.status === 'completed');
+  return isFinished && latestPerName(runs).every((run) => PASSING_CONCLUSIONS.includes(run.conclusion));
 }
 
 function targetsDefaultBranch(pull) {
@@ -87,11 +92,14 @@ async function failureAfterUpdates(facts, loadUpdates) {
   return failureOf({ ...facts, cleanBaseUpdateFrom: from, cleanUpdateStop: stop });
 }
 
-async function reviewFailure(context, pull) {
+function updatesReader(context, pull) {
   let updates;
-  const loadUpdates = () => (updates ??= context.findCleanUpdates({
+  return () => (updates ??= context.findCleanUpdates({
     remoteUrl: pull.base.repo.clone_url, headSha: pull.head.sha, baseRef: pull.base.ref, token: context.token,
   }));
+}
+
+async function reviewFailure(context, pull, loadUpdates) {
   const facts = await loadReviewFacts(context, pull);
   const failure = await failureAfterUpdates(facts, loadUpdates);
   if (failure !== null) return failure;
@@ -117,10 +125,18 @@ async function changesProtectedFolder(client, params) {
   return files.some((file) => [file.filename, file.previous_filename].some((name) => name?.startsWith(OWNER_PROTECTED_FOLDER)));
 }
 
+/** As in Gate, the clean updates that Gate recomputes stand beside Dependabot's own commits. */
+async function loadOwnCommits({ client, repoRef, config }, { number, head }, loadUpdates) {
+  const facts = await loadCommitFacts(client, { ...repoRef, number, headRef: head.ref });
+  if (dependabotCommitsAreTrusted(facts.commitAuthors, config)) return facts;
+  return withoutUpdates(facts, cleanUpdates(head.sha, (await loadUpdates()).from));
+}
+
 /** Expects a PR whose second-agent review counts. */
-async function readyDependabotPull(client, repoRef, { pull, config }) {
+async function readyDependabotPull(context, pull, loadUpdates) {
   if (pull.auto_merge) return null;
-  const { commitAuthors, commitMessages } = await loadCommitFacts(client, { ...repoRef, number: pull.number, headRef: pull.head.ref });
+  const { client, repoRef, config } = context;
+  const { commitAuthors, commitMessages } = await loadOwnCommits(context, pull, loadUpdates);
   if (!dependabotCommitsAreTrusted(commitAuthors, config)) return null;
   if (!isMinorOrPatchBump(pull.title, pull.body, commitMessages)) return null;
   if (!await checksAreGreen(client, repoRef, pull.head.sha)) return null;
@@ -133,22 +149,24 @@ async function readyDependabotPull(client, repoRef, { pull, config }) {
  * minor or patch PRs with green checks that are not queued yet. Drafts and release PRs are in neither list.
  * @param {import('../lib/github.mjs').GitHubClient} client
  * @param {{ owner: string, repo: string }} repoRef
- * @param {{ config: object, findCleanUpdates?: typeof findGateCleanUpdates, token?: string }} options   token: for the Git fetch
+ * @param {{ config: object, findCleanUpdates?: typeof findGateCleanUpdates, token?: string, session?: string }} options   token: for the Git fetch; session: leaves out its own PRs
  * @returns {Promise<{ review: ReviewEntry[], dependabot: DependabotEntry[] }>}
  */
-export async function reviewQueue(client, repoRef, { config, findCleanUpdates = findGateCleanUpdates, token }) {
+export async function reviewQueue(client, repoRef, { config, findCleanUpdates = findGateCleanUpdates, token, session }) {
   const context = { client, repoRef, config, findCleanUpdates, token };
   const pulls = await client.paginate(apiPath(`${REPO_PATH}/pulls`, repoRef), { query: { state: 'open' } });
   const queue = { review: [], dependabot: [] };
-  const candidates = pulls.filter((candidate) => !candidate.draft && targetsDefaultBranch(candidate) && !isReleasePull(candidate, config));
+  const isOwn = ({ body }) => session !== undefined && footerState(body).session === session;
+  const candidates = pulls.filter((candidate) => !candidate.draft && !isOwn(candidate) && targetsDefaultBranch(candidate) && !isReleasePull(candidate, config));
   // One request at a time: concurrent calls per PR are what trips GitHub's secondary rate limits.
   for (const pull of candidates) {
-    const failure = await reviewFailure(context, pull);
+    const loadUpdates = updatesReader(context, pull);
+    const failure = await reviewFailure(context, pull, loadUpdates);
     if (failure !== null) {
       queue.review.push(await reviewEntry(context, pull, failure));
       continue;
     }
-    const entry = isDependabotPull(pull) ? await readyDependabotPull(client, repoRef, { pull, config }) : null;
+    const entry = isDependabotPull(pull) ? await readyDependabotPull(context, pull, loadUpdates) : null;
     if (entry) queue.dependabot.push(entry);
   }
   return queue;
@@ -178,16 +196,16 @@ export function formatOutput({ review, dependabot }, { json }) {
 }
 
 export function parseCliArguments(argv) {
-  const { values, positionals } = parseArgs({ args: argv, options: { json: { type: 'boolean' } }, allowPositionals: true });
+  const { values, positionals } = parseArgs({ args: argv, options: { json: { type: 'boolean' }, session: { type: 'string' } }, allowPositionals: true });
   if (positionals.length > 0) throw new GitHubError(USAGE);
-  return { json: values.json === true };
+  return { json: values.json === true, ...(values.session && { session: values.session }) };
 }
 
 async function main(argv) {
-  const { json } = parseCliArguments(argv);
+  const { json, session } = parseCliArguments(argv);
   const config = await loadConfig({ root: repoRoot(import.meta.url) });
   const repoRef = process.env.GITHUB_REPOSITORY ? repoFromEnv(process.env) : await currentRepo();
-  const queue = await reviewQueue(createClient({ env: process.env }), repoRef, { config, token: process.env.GH_TOKEN || process.env.GITHUB_TOKEN });
+  const queue = await reviewQueue(createClient({ env: process.env }), repoRef, { config, session, token: process.env.GH_TOKEN || process.env.GITHUB_TOKEN });
   console.log(formatOutput(queue, { json }));
 }
 
