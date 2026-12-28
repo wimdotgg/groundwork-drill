@@ -3,6 +3,6 @@
   "version": "0.0.0",
   "private": true,
   "dependencies": {
-    "escalade": "3.1.2"
+    "escalade": "3.2.0"
   }
 }
