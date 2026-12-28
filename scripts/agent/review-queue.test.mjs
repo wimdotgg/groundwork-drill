@@ -33,7 +33,7 @@ const reviewsRoute = (number, reviews, { timeline = [], events = [] } = {}) => (
 });
 const countedRoute = (number) => reviewsRoute(number, [review(COUNTED, { commit_id: shaOf(number) })]);
 const filesRoute = (number, files = [{ filename: 'package.json' }]) => ({ [`GET ${REPO}/pulls/${number}/files?per_page=100`]: found(files) });
-const checksRoute = (number, runs) => ({ [`GET ${REPO}/commits/${shaOf(number)}/check-runs?per_page=100`]: found({ check_runs: runs }) });
+const checksRoute = (number, runs) => ({ [`GET ${REPO}/commits/${shaOf(number)}/check-runs?filter=all&per_page=100`]: found({ check_runs: runs }) });
 const passing = { id: 1, name: 'Check', status: 'completed', conclusion: 'success' };
 const commitMessage = (type = 'patch') => ['---', 'updated-dependencies:', '- dependency-name: x', `  update-type: version-update:semver-${type}`, '...'].join('\n');
 const commitsRoute = (number, messages = [commitMessage()], login = 'dependabot[bot]', { verified = true, pusher = login } = {}) => ({
@@ -166,6 +166,25 @@ test('#570 AC7: a commit that names Dependabot without its signature or push giv
   }
 });
 
+test('#405: a clean update of the base keeps the enqueue line, any other commit of the agent does not, and only then updates are computed', async () => {
+  const [own] = commitsRoute(9)[`GET ${REPO}/pulls/9/commits?per_page=100`].data;
+  const commits = [{ ...own, sha: OLD_HEAD }, { sha: shaOf(9), author: { login: 'agent-bot[bot]' }, commit: { message: 'Merge main' } }];
+  const routes = { ...countedRoute(9), ...filesRoute(9), ...checksRoute(9, [passing]), [`GET ${REPO}/pulls/9/commits?per_page=100`]: found(commits),
+    [`GET ${REPO}/activity?ref=refs/heads/dependabot/9&per_page=100`]: found([{ actor: { login: 'dependabot[bot]' }, after: OLD_HEAD, timestamp: TEN }]) };
+  for (const [updates, listed] of [[{ from: [OLD_HEAD] }, [9]], [NO_UPDATES, []], [{ from: null }, []]]) {
+    assert.deepEqual((await run([dependabotPull(9, 'bump x')], routes, [], async () => updates)).dependabot.map((entry) => entry.number), listed);
+  }
+  await run([dependabotPull(9, 'bump x')], { ...routes, ...commitsRoute(9) }, [], () => assert.fail('computed'));
+});
+
+test('#405 AC4: a named session is not offered its own PRs', async () => {
+  const client = createFixtureClient({ [`GET ${REPO}/pulls?per_page=100&state=open`]: found([agentPull(7, 's1'), agentPull(8, 's2')]), ...reviewsRoute(7, []), ...reviewsRoute(8, []) });
+  for (const [session, listed] of [['s1', [8]], ['s3', [7, 8]], [undefined, [7, 8]]]) {
+    assert.deepEqual((await reviewQueue(client, REPO_REF, { config, session })).review.map((entry) => entry.number), listed);
+  }
+  assert.deepEqual(parseCliArguments(['--session', 's1']), { json: false, session: 's1' });
+});
+
 test('AC3: a Dependabot PR already queued for auto-merge is not listed', async () => {
   const pull = dependabotPull(9, 'build(deps): bump x from 1.0.0 to 1.0.1', { auto_merge: { merge_method: 'squash' } });
   assert.deepEqual(await run([pull], countedRoute(9)), { review: [], dependabot: [] });
@@ -192,7 +211,7 @@ test('AC4: shared trailer evidence controls the queue and armed PRs cause no com
   const judged = (number) => [`${REPO}/pulls/${number}/reviews?per_page=100`, `${REPO}/issues/${number}/timeline?per_page=100`, `${REPO}/issues/${number}/events?per_page=100`];
   const commits = (number) => `${REPO}/pulls/${number}/commits?per_page=100`;
   const activity = (number) => `${REPO}/activity?per_page=100&ref=refs%2Fheads%2Fdependabot%2F${number}`;
-  assert.deepEqual(calls.slice(1), [...judged(1), commits(1), activity(1), `${REPO}/commits/${shaOf(1)}/check-runs?per_page=100`, `${REPO}/pulls/1/files?per_page=100`,
+  assert.deepEqual(calls.slice(1), [...judged(1), commits(1), activity(1), `${REPO}/commits/${shaOf(1)}/check-runs?filter=all&per_page=100`, `${REPO}/pulls/1/files?per_page=100`,
     ...judged(2), commits(2), activity(2), ...judged(3), commits(3), activity(3), ...judged(4), commits(4), ...judged(5)]);
 });
 
@@ -322,6 +341,7 @@ test('AC3: a Dependabot PR is listed for review with its head and checks until a
   const cases = [
     ['minor', {}, [], [passing], 'green'],
     ['major', {}, [], [{ ...passing, conclusion: 'failure' }], 'not green'],
+    ['minor', {}, [], [{ ...passing, status: 'queued', conclusion: null }, { ...passing, id: 2 }], 'not green'],
     ['patch', { auto_merge: { merge_method: 'squash' } }, [], [passing], 'green'],
     ['patch', {}, [review(COUNTED, { commit_id: OLD_HEAD })], [passing], 'green'],
   ];

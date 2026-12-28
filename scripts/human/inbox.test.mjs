@@ -395,6 +395,17 @@ test('leaves out trusted authors, alert issues and pull requests', async () => {
   assert.deepEqual(reportTitles(sections), [reportTitle(113)]);
 });
 
+test('#405: the issue of a dependency update is no report while an open Dependabot PR closes it', async () => {
+  const [bot, keeper] = [{ login: 'dependabot[bot]' }, { login: `${config.apps.release}[bot]` }];
+  for (const [change, count] of [[{}, 0], [{ body: 'Closes wimdotgg/Groundwork#114' }, 0], [{ body: 'Closes #115' }, 1], [{ body: 'Closes other/repo#114' }, 1],
+    [{ body: 'Closes #114, closes #115' }, 1], [{ user: { login: STRANGER } }, 1]]) {
+    const pulls = [pull(9, { user: bot, body: 'Closes #114', draft: true, ...change })];
+    const client = reportsClient([report(114, { user: keeper })], {}, {});
+    const sections = await collectInbox({ client: { ...client, paginate: (path, ...rest) => (path.endsWith('/pulls') ? pulls : client.paginate(path, ...rest)) }, repoRef, config, root });
+    assert.equal(reportTitles(sections).length, count);
+  }
+});
+
 test('a trusted task with a Reported in line under Context links the report, open or closed', async () => {
   const sections = await collect(reportsClient([report(120), report(121), report(122)], {
     120: [mention({ number: 900, body: taskBody('## Context', 'Reported in #120') })],
@@ -578,6 +589,7 @@ test('#559 AC3, AC4: the inbox and gw status show the same Gate state and next s
   const cases = [
     [{ checks: [checkRun(1, 'refused'), checkRun(2, 'passed')] }, 'Gate: passed'],
     [{ checks: [checkRun(1, '', { output: refusal('fix the title') })] }, 'Gate: refused; fix the title'],
+    ...[['passed', 'passed'], ['refused', 'refused; later']].map(([title, state]) => [{ checks: [checkRun(1, 'x', { status: 'queued' }), checkRun(2, '', { output: { title, summary: 'NEXT: later' } })] }, `Gate: ${state}; an older Gate check is unfinished and may block the PR; if the PR stays blocked, a new commit frees it`]),
     [{ checks: [checkRun(1, '', { name: 'Gate (shadow)', output: refusal(hostile) })] }, `Gate (shadow): refused; run ${'x'.repeat(196)}`],
     [{ checks: [checkRun(1, 'waiting for project checks', { status: 'in_progress' })] }, 'Gate: waiting for project checks'],
     [{ checks: [checkRun(1, 'passed', { app: { slug: 'other' } })] }, 'Gate: no result; wait for the next hourly gate-sweep run, which posts the cause and the repair step'],

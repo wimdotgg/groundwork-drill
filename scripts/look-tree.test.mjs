@@ -22,7 +22,7 @@ const encoded = (text) => answer(200, { encoding: 'base64', content: Buffer.from
 const blob = (path, sha = 'a', mode = '100644') => ({ path, sha, mode, type: 'blob' });
 const folder = (path) => ({ path, sha: 'd', mode: '040000', type: 'tree' });
 const listing = (tree) => answer(200, { truncated: false, tree });
-const row = (path, state) => `"${path}" | ${state} | decision: open (keep, merge or add-beside)`;
+const row = (path, state) => `"${path}" | ${state} | decision: open (gw install lists the possible words)`;
 const verdicts = ({ findings }) => findings.map(({ blocks, what }) => [blocks, what]);
 const fields = ({ unreadable }) => unreadable.map(({ field }) => field);
 const script = (test, verify) => ({ 'package.json': JSON.stringify({ scripts: { test, verify } }) });

@@ -220,6 +220,14 @@ test('AC3 a file of theirs that does the job of ours from another place is a col
   assert.equal(entryOf(leftOut, 'SECURITY.md'), undefined);
 });
 
+test('our PR template is a kit file of its own, equal to the one GitHub offers', () => {
+  const [github, ours] = ['.github/pull_request_template.md', '.github/groundwork/templates/pull-request.md'];
+  const bytes = (path) => readFileSync(new URL(path, new URL('../../', import.meta.url)));
+  assert.deepEqual(bytes(ours), bytes(github), `${ours} is the source: copy it over ${github}`);
+  const result = plan({ entries: [blob(github)], files: { [github]: 'keep' } });
+  assert.ok(result.kept.includes(github) && entryOf(result, ours));
+});
+
 test('#558 AC3 a file of theirs with our name and another extension is a collision, once, unless they also have ours', () => {
   const rowsOf = (...places) => installCollisions(optionsOf({ entries: places.map((place) => blob(place)) }))
     .filter(({ state }) => state !== 'existing asset').map(({ path, state, allowed }) => [path, state, allowed]);

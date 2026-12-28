@@ -1,8 +1,8 @@
 import { setTimeout as delay } from 'node:timers/promises';
-import { SettingsError, loadDesiredState, repoKind } from '../lib/settings.mjs';
+import { SettingsError, createMissingLabels, loadDesiredState, repoKind } from '../lib/settings.mjs';
 import { applySections, requireReleaseValues, rulesetNameLiteral } from './apply-settings.mjs';
 import {
-  commitAdoptTree, commitBootstrapTree, createMissingLabels, createRepo, inspectRepo, latestReleaseTag, readAdoptionGaps, readAdoptionReport, readBlobContents,
+  commitAdoptTree, commitBootstrapTree, createRepo, inspectRepo, latestReleaseTag, readAdoptionGaps, readAdoptionReport, readBlobContents,
   readBlobTexts, readKitVersion, readReleaseTree, readRepositoryRulesets, requireMainHead, requireReplacedRulesets, resolveTagCommit, rulesetRows,
 } from './bootstrap-repo.mjs';
 import { CODEOWNERS_PATH, adoptTreeEntries, buildBootstrapTree, contentPaths, settingsFiles } from './bootstrap-tree.mjs';

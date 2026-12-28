@@ -17,9 +17,15 @@ import './agent/token.mjs';
 
 const PICK_UP_USAGE = 'usage: gw.mjs pick-up --issue N [--type T] [--size S|M] [--sections FILE] [--write --seen FINGERPRINT]';
 const USAGE = 'usage: gw.mjs start (--issue N [--type T] | --type T --size S|M --title TITLE --body-file PATH) | status [--json] | pick-up --issue N'
-  + ' | install OWNER/REPO --clone DIR --issue N [--label NAME]... [--write]';
+  + ' | install OWNER/REPO --clone DIR --issue N [--label NAME]... [--write] | on OWNER/REPO [--name KIT=NAME]... [--create-labels] | drill OWNER/REPO [--name KIT=NAME]...';
 const STATUS_USAGE = 'usage: gw.mjs status [--json]';
 const INSTALL_USAGE = 'usage: gw.mjs install OWNER/REPO --clone DIR --issue N [--label NAME]... [--write]';
+const ON_USAGE = 'usage: gw.mjs on OWNER/REPO [--name KIT=NAME]... [--create-labels]';
+const DRILL_USAGE = 'usage: gw.mjs drill OWNER/REPO [--name KIT=NAME]...';
+const GITHUB_API = /^(https:\/\/api\.github\.com\/*)?$/;
+const NOT_INSTALLED = /^token: \S+: no installation of this App /;
+const PRIVATE_APPS = "\nToday's Apps are private to the organization that owns them, so they can only be installed on that account."
+  + ' For another account the owner has to decide first how the Apps get there (#419).';
 const CHECK_USAGE = 'usage: gw.mjs check-issue --issue N [--type T]';
 const SETUP = 'see docs/setup.md';
 const ISSUE_URL = /https:\/\/github\.com\/\S+\/issues\/(\d+)/;
@@ -290,6 +296,33 @@ function installRequest(argv) {
   }
 }
 
+/**
+ * Runs a command of the groundwork checkout on another repository: through the wrapper until the token fits, then for real.
+ * `tokenFor` names the repository whose own installation has to give the token; without it any token of the agent App will do.
+ */
+async function runForTarget({ args, tokenFor, load, explain = () => '' }, context) {
+  // The token goes wherever this variable points, in this run and in the wrapper's.
+  if (tokenFor && !GITHUB_API.test(context.env.GITHUB_API_URL ?? '')) return refuse(context, `${args[0]} refused\nGITHUB_API_URL points elsewhere than GitHub; unset it, then rerun`);
+  // The wrapper takes the repository from this variable.
+  const hasToken = context.env.GH_TOKEN && (!tokenFor || context.env.GITHUB_REPOSITORY === tokenFor);
+  if (!hasToken) {
+    const result = await runWithToken(args, context, tokenFor ? { GITHUB_REPOSITORY: tokenFor } : {});
+    context.writeOut(redact(result.stdout, context.env));
+    // A drill that is not passed yet is an answer; any other command that fails owes a reason.
+    if (args[0] === 'drill' && result.code === 1 && result.stdout && !result.stderr) return 1;
+    const failure = redact(result.stderr, context.env).trimEnd() || `${args[0]} exited ${result.code} without a reason; run the same command again`;
+    return result.code === 0 ? 0 : refuse(context, `${failure}${setupHint(failure)}${explain(failure)}`);
+  }
+  const { run, refusalText } = await load();
+  try {
+    const { text, isDone } = await run({ client: context.client ?? createClient({ env: context.env, token: context.env.GH_TOKEN }), root: context.root, now: context.now });
+    context.writeOut(redact(text, context.env));
+    return isDone === false ? 1 : 0;
+  } catch (error) {
+    return refuse(context, redact(refusalText(error), context.env));
+  }
+}
+
 async function install(argv, context) {
   // The installer does not ship to projects, so it cannot be a static import.
   const installer = path.join(context.root, 'scripts/groundwork/install-preview.mjs');
@@ -298,26 +331,49 @@ async function install(argv, context) {
   if (!request) return refuse(context, INSTALL_USAGE);
   const { write, ...options } = request;
   const { target, clone, issue, labels } = options;
-  // The token goes wherever this variable points, in this run and in the wrapper's.
-  if (write && !/^(https:\/\/api\.github\.com\/*)?$/.test(context.env.GITHUB_API_URL ?? '')) return refuse(context, 'install refused\nGITHUB_API_URL points elsewhere than GitHub; unset it, then rerun');
-  // A write needs the token of the target's own installation, and the wrapper takes the repository from this variable.
-  const hasToken = context.env.GH_TOKEN && (!write || context.env.GITHUB_REPOSITORY === target);
-  if (!hasToken) {
-    const args = ['install', target, '--clone', clone, '--issue', String(issue), ...labels.map((label) => `--label=${label}`), ...(write ? ['--write'] : [])];
-    const result = await runWithToken(args, context, write ? { GITHUB_REPOSITORY: target } : {});
-    context.writeOut(redact(result.stdout, context.env));
-    const failure = redact(result.stderr, context.env).trimEnd() || `install exited ${result.code} without a reason; run the same command again`;
-    return result.code === 0 ? 0 : refuse(context, `${failure}${setupHint(failure)}`);
-  }
-  const { previewInstall, refusalText } = await import(pathToFileURL(installer).href);
-  const run = write ? (await import(new URL('install-write.mjs', pathToFileURL(installer)).href)).writeInstall : previewInstall;
+  const args = ['install', target, '--clone', clone, '--issue', String(issue), ...labels.map((label) => `--label=${label}`), ...(write ? ['--write'] : [])];
+  const load = async () => {
+    const { previewInstall, refusalText } = await import(pathToFileURL(installer).href);
+    const start = write ? (await import(new URL('install-write.mjs', pathToFileURL(installer)).href)).writeInstall : previewInstall;
+    return { run: (deps) => start(options, deps), refusalText };
+  };
+  return runForTarget({ args, tokenFor: write ? target : null, load }, context);
+}
+
+function onRequest(argv) {
+  const options = { name: { type: 'string', multiple: true, default: [] }, 'create-labels': { type: 'boolean', default: false } };
   try {
-    const { text } = await run(options, { client: context.client ?? createClient({ env: context.env, token: context.env.GH_TOKEN }), root: context.root, now: context.now });
-    context.writeOut(redact(text, context.env));
-    return 0;
-  } catch (error) {
-    return refuse(context, redact(refusalText(error), context.env));
+    const { values, positionals } = parseArgs({ args: argv.slice(1), strict: true, allowPositionals: true, options });
+    return positionals.length === 1 ? { target: positionals[0], names: values.name, createLabels: values['create-labels'] } : null;
+  } catch {
+    return null;
   }
+}
+
+/** Runs `start` of a module that does not ship to projects, on the project that `request` names. */
+async function runFromCheckout({ command, file, start, usage, request, flags = [] }, context) {
+  const module = path.join(context.root, 'scripts/groundwork', file);
+  if (!existsSync(module)) return refuse(context, `${command} runs from a groundwork checkout, not from a project; run it there`);
+  if (!request) return refuse(context, usage);
+  const args = [command, request.target, ...flags];
+  const load = async () => {
+    const { [start]: run, refusalText } = await import(pathToFileURL(module).href);
+    return { run: (deps) => run(request, deps), refusalText };
+  };
+  return runForTarget({ args, tokenFor: request.target, load, explain: (failure) => (NOT_INSTALLED.test(failure) ? PRIVATE_APPS : '') }, context);
+}
+
+function turnOn(argv, context) {
+  const request = onRequest(argv);
+  const flags = [...(request?.names ?? []).map((name) => `--name=${name}`), ...(request?.createLabels ? ['--create-labels'] : [])];
+  return runFromCheckout({ command: 'on', file: 'on.mjs', start: 'planOn', usage: ON_USAGE, request, flags }, context);
+}
+
+function drill(argv, context) {
+  // The drill has to resolve the names that `on` got; it creates no labels.
+  const request = onRequest(argv);
+  const flags = (request?.names ?? []).map((name) => `--name=${name}`);
+  return runFromCheckout({ command: 'drill', file: 'drill-merges.mjs', start: 'drill', usage: DRILL_USAGE, request: request?.createLabels ? null : request, flags }, context);
 }
 
 export async function main(options) {
@@ -328,6 +384,8 @@ export async function main(options) {
   if (argv[0] === 'status') return status(argv, context);
   if (argv[0] === 'pick-up') return pickUpMain(argv, context);
   if (argv[0] === 'install') return install(argv, context);
+  if (argv[0] === 'on') return turnOn(argv, context);
+  if (argv[0] === 'drill') return drill(argv, context);
   return refuse(context, USAGE);
 }
 

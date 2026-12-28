@@ -1,16 +1,19 @@
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
-import { readGateResult } from '../gate/gate-result.mjs';
-import { TITLES } from '../gate/post.mjs';
 import { adoptionStateOf, loadAdoption } from '../lib/adoption.mjs';
 import { GitHubError, apiPath, createClient, currentRepo } from '../lib/github.mjs';
 import { loadConfig, repoRoot } from '../lib/config.mjs';
 import { IssueTypeError, countedBody, deriveStatus, epicPlanOf, loadIssueFacts, resolveIssueType } from '../lib/issue-model.mjs';
-import { parseSections, stripCommentsAndFences } from '../lib/markdown.mjs';
-import { isTrustedAuthor, normalizeLabel, sameLogin, untrustedBlock, validLabels } from '../lib/trust.mjs';
+import { requireGateFolder } from '../lib/gate-folder.mjs';
+import { findClosingRefs, parseSections, stripCommentsAndFences } from '../lib/markdown.mjs';
+import { isTrustedAuthor, normalizeLabel, resolveActor, sameLogin, untrustedBlock, validLabels } from '../lib/trust.mjs';
 import { WRAPPER, isStale } from './dead-work.mjs';
 import { hoursSince, readOverview } from './work-facts.mjs';
 import '../agent/token.mjs'; // exits on an unsupported Node before the script runs
+
+requireGateFolder();
+const { readGateResult } = await import('../gate/gate-result.mjs');
+const { TITLES } = await import('../gate/post.mjs');
 
 /** @typedef {{ title: string, url: string, detail?: string }} InboxItem */
 /** @typedef {{ kind: string, message: string, next: string, by: string }} Notice */
@@ -33,6 +36,7 @@ const SWEEP = 'gate-sweep.yml';
 const SHADOW_GATE = 'Gate (shadow)';
 const NEXT_PREFIX = 'NEXT: ';
 const NO_RESULT = 'no result; wait for the next hourly gate-sweep run, which posts the cause and the repair step';
+const UNFINISHED = '; an older Gate check is unfinished and may block the PR; if the PR stays blocked, a new commit frees it';
 const MAX_LINE_LENGTH = 200;
 export const UNREACHABLE = 'github-unreachable';
 
@@ -99,7 +103,8 @@ function describeGate(result) {
   if (!result) return `Gate: ${NO_RESULT}`;
   const state = `${result.name === SHADOW_GATE ? SHADOW_GATE : 'Gate'}: ${plainLine(result.title ?? 'result without a title')}`;
   const next = result.summary.split(/\r?\n/).find((line) => line.startsWith(NEXT_PREFIX));
-  return result.title === TITLES.fail && next ? `${state}; ${plainLine(next.slice(NEXT_PREFIX.length))}` : state;
+  const step = result.title === TITLES.fail && next ? `; ${plainLine(next.slice(NEXT_PREFIX.length))}` : '';
+  return `${state}${step}${result.hasUnfinished && result.title !== TITLES.pending ? UNFINISHED : ''}`;
 }
 
 async function judgedPull(number, { overview, sweep }) {
@@ -304,11 +309,23 @@ async function hasLinkedTask(report, { client, repoRef, config }) {
     && isLinkedTask(event.source.issue, { number: report.number, repoRef, config }));
 }
 
-async function untrustedReports({ openIssues, client, repoRef, config }) {
+// The sweep opened it for a dependency update. Once no open PR closes it any more, somebody has to look at it.
+// Like the sweep, it takes only a single reference to an issue of this repository for a link.
+async function isUpdateIssue({ number, user }, { openPulls, repoRef, config }) {
+  if (!sameLogin(user?.login, resolveActor('app:release', config))) return false;
+  return (await openPulls()).some((pull) => {
+    const [ref, ...others] = findClosingRefs(pull.body ?? '');
+    const isHere = ref?.owner === null || sameRepository(`${ref?.owner}/${ref?.repo}`, repoRef);
+    return sameLogin(pull.user?.login, 'dependabot[bot]') && ref?.number === number && others.length === 0 && isHere;
+  });
+}
+
+async function untrustedReports({ openIssues, openPulls, client, repoRef, config }) {
   const reports = (await openIssues()).filter((issue) => !isTrustedAuthor({ login: issue.user?.login ?? '', kind: 'issue' }, config)
     && !sameLogin(issue.user?.login, ALERT_AUTHOR));
   const items = [];
   for (const report of reports) {
+    if (await isUpdateIssue(report, { openPulls, repoRef, config })) continue;
     if (await hasLinkedTask(report, { client, repoRef, config })) continue;
     items.push({ ...itemFor(report, { kind: 'issue', config }), detail: `opened ${String(report.created_at).slice(0, 10)}` });
   }

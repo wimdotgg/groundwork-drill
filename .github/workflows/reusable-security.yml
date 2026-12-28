@@ -89,7 +89,7 @@ jobs:
               ;;
             push)
               if [ "${PUSH_BEFORE_SHA}" = "${zero_sha}" ]; then
-                range_args=(-1 "${PUSH_AFTER_SHA}")
+                range_args=("${PUSH_AFTER_SHA}")
               else
                 range_args=("${PUSH_BEFORE_SHA}..${PUSH_AFTER_SHA}")
               fi
