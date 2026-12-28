@@ -303,7 +303,7 @@ const GATE_POLICY = {
     return [];
   },
   groupingIssueErrors(facts) {
-    if (!facts.issue || !/^issue\/\d+$/.test(facts.pr.headRef ?? '')) return [];
+    if (!facts.issue || !(facts.pr.keepsBranch || /^issue\/\d+$/.test(facts.pr.headRef ?? ''))) return [];
     const count = facts.issue.subIssueCount;
     if (!Number.isInteger(count) || count < 0) return [`Issue #${facts.issue.number} sub-issue count could not be read`];
     return count > 0 ? [`Issue #${facts.issue.number} has ${count} sub-issues; grouping issues cannot be closed by a PR`] : [];

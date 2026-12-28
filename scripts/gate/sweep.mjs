@@ -4,6 +4,7 @@ import { appendFile as appendFileDefault } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createClient as createClientDefault, repoFromEnv } from '../lib/github.mjs';
+import { run as drift } from './drift.mjs';
 import { isText } from './facts.mjs';
 import { parseMode, renderCrash, run as runJudge } from './main.mjs';
 import { judgeForSweep } from './observe.mjs';
@@ -20,7 +21,7 @@ const atHead = (command) => (input) => {
 };
 // The posted result is compared here and not in plan: only inside this job does the concurrency group keep an event judgement out.
 const judge = ({ evaluators, ...input }) => runJudge({ ...input, evaluators: { ...evaluators, judgePull: judgeForSweep(evaluators?.judgePull) } });
-const COMMANDS = { plan, judge: atHead(judge), post: atHead(runPost) };
+const COMMANDS = { plan, judge: atHead(judge), post: atHead(runPost), drift };
 const listed = (pulls) => pulls.map((pull) => `#${pull.number}`).join(', ') || 'none';
 
 async function plan({ env, appendFile = appendFileDefault, createClient = createClientDefault, stdout }) {

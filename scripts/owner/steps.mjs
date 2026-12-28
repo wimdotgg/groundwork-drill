@@ -59,12 +59,24 @@ export const APP_PAGES = {
     role: 'release',
     repository: ['Contents RW', 'Pull requests RW', 'Issues RW', 'Metadata R'],
     organization: [],
-    key: 'admin-secrets sends it to the admin environment',
+    key: 'admin-secrets sends it to the admin environment; keep the file after that, Gate needs it too',
   },
 };
 const ADMIN_SECRETS = [
   { role: 'admin', secret: 'ADMIN_APP_KEY', variable: 'ADMIN_APP_CLIENT_ID' },
   { role: 'release', secret: 'RELEASE_APP_KEY', variable: 'RELEASE_APP_CLIENT_ID' },
+];
+
+// The order of docs/setup.md, "apply-settings", for a new organization.
+const NEXT_STEPS = [
+  'Next, in this order:',
+  '  1. Put the release App ID in rulesets/main.json and rulesets/epic-branches.json under .github/groundwork, commit both, push to main.',
+  '  2. issue-types and apply-settings. The rulesets keep the old checks, because Gate has not passed a PR yet.',
+  '  3. release-dispatch, then release-merge.',
+  '  4. "Gate sweep: owner only" in docs/setup.md, with GATE_MODE shadow.',
+  '  5. Merge a PR that adds checks.required to .github/groundwork/config.json.',
+  '  6. Set GATE_MODE to active and get one PR passed by Gate.',
+  '  7. apply-settings once more. The rulesets now require Gate.',
 ];
 
 const refuse = (reason) => { throw new Error(reason); };
@@ -495,7 +507,7 @@ async function adminEnvironment(io, context) {
 async function adminSecrets(io, context) {
   const repo = `${context.state.org}/${CONTROL_REPO}`;
   const config = readConfig(io);
-  const keyFiles = [];
+  const keyFiles = {};
   for (const { role, secret, variable } of ADMIN_SECRETS) {
     const slug = appSlug(config, role);
     const key = await readKey(io, slug);
@@ -503,9 +515,11 @@ async function adminSecrets(io, context) {
     if (!(await confirmRun(io, setSecret))) return false;
     const id = await askMatching(io, { question: `${slug} client ID or App ID: `, pattern: CLIENT_ID });
     if (!(await confirmRun(io, { command: 'gh', args: ['variable', 'set', variable, '--env', 'admin', '--repo', repo, '--body', id] }))) return false;
-    keyFiles.push(key.file);
+    keyFiles[role] = key.file;
   }
-  for (const file of keyFiles) await offerDelete(io, file);
+  await offerDelete(io, keyFiles.admin);
+  io.print(`Keep ${clean(keyFiles.release)} until "Gate sweep: owner only" in docs/setup.md has stored it as KEEPER_APP_KEY; delete it then.`);
+  for (const line of NEXT_STEPS) io.print(line);
   return true;
 }
 

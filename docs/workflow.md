@@ -82,17 +82,19 @@ Sections: planning [6.2](spec.md), worker loop [6.3](spec.md), PR contract [7](s
 
 ## Your touchpoints
 
-- Approve Epic plans: read the open `plan/E` PR and approve it once it reads right. Its merge authorizes the children; standalone tasks need no plan. Until #389, also apply the `accepted` label to the Epic, because `PR metadata` still asks for it.
+- Approve Epic plans: read the open `plan/E` PR and approve it once it reads right. With your approval its merge authorizes the children; standalone tasks need no plan. While `PR metadata` is a required check (here until #389, in a project until its own switch to Gate), also apply the `accepted` label to the Epic, because that check asks for it. An Epic in `legacyEpics` (here #334) has no plan file: its `accepted` label is the approval.
 - Answer `needs-decision` issues. The agent stops and waits (6.6).
 - Approve PRs to `main` that touch protected paths (CODEOWNERS, 9.4), and review those changes at each Epic landing.
 - Approve admin runs in the browser or the GitHub mobile app (section 12).
 - Merge release PRs (section 11). They touch the manifest, so they need your approval too.
 - Approve each production deploy (the `production` environment, 10.1). A failed smoke rolls back to the previous release and the run still fails; the release notes carry the deploy record.
-- Approve kit updates: `kit-update` PRs touch `.github/`, so they need your approval.
+- Approve kit updates: `kit-update` PRs touch `.github/`, so they need your approval. An update that would delete kit files is refused until the project has finished its own switch to Gate ("Gate in a project" in [setup](setup.md)); after that, `--allow-deletions` lets it delete the listed files (`kit-update.mjs` in [13.1](spec.md)).
 
 Other PRs to `main` merge on green checks through the queue. Children into `epic/E` merge on green checks alone, with review threads resolved.
 
-Gate, one check that will replace `Check`, `PR metadata` and `pr-size`, has its code and workflows in the repository and is off by default. It judges only when the repository variable `GATE_MODE` is `shadow` or `active`; in `shadow` it reports and can neither allow nor block a merge. No session sets that variable: the next tasks are [#588](https://github.com/wimdotgg/groundwork/issues/588) and then [#393](https://github.com/wimdotgg/groundwork/issues/393), [#396](https://github.com/wimdotgg/groundwork/issues/396) writes the gate record of stage 4B, and the switch belongs to [#389](https://github.com/wimdotgg/groundwork/issues/389). Contract: [spec 7.2](spec.md#72-gate).
+Gate, one check that will replace `Check`, `PR metadata` and `pr-size`, is built, was drilled in the drill repository ([#396](https://github.com/wimdotgg/groundwork/issues/396)) and is off here. It judges only when the repository variable `GATE_MODE` is `shadow` or `active`; in `shadow` it reports and can neither allow nor block a merge. No session sets that variable: you switch Gate on in [#389](https://github.com/wimdotgg/groundwork/issues/389), after the landing [#426](https://github.com/wimdotgg/groundwork/issues/426), along the [runbook](overhaul/cutover-gate.md). [#397](https://github.com/wimdotgg/groundwork/issues/397) then removes the three old jobs and the protected-label automation. The project's own checks stay: Gate reads their names from `checks.required` and passes only when each has passed.
+
+When Gate refuses a PR, its comment says what is wrong and the next step. When it refuses PRs that follow the rules and a rerun does not help, use "Broken Gate" in the runbook. Contract: [spec 7.2](spec.md#72-gate).
 
 ## Your inbox
 

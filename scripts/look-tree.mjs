@@ -128,7 +128,7 @@ export function collisionsOf(written, entries) {
 }
 
 const collisionRows = (written, entries) =>
-  collisionsOf([...written.values()], entries).map(({ path, state }) => decisionRow(quote(path), state)).sort(compare);
+  collisionsOf([...written.values()], entries).map(({ path, state }) => decisionRow(quote(path), state, 'open (gw install lists the possible words)')).sort(compare);
 
 /** Colliding files, release configuration and the test command, from the default branch tree. */
 export async function inspectTree(context) {

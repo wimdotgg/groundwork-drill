@@ -65,8 +65,11 @@ async function readEpic(context, { facts, openPulls }) {
 
 async function gatherFacts(context, { live, openPulls }) {
   const { client, repo, root } = context;
-  const [codeowners, template] = await Promise.all(['CODEOWNERS', 'pull_request_template.md']
-    .map((name) => readFile(path.join(root, '.github', name), 'utf8')));
+  const [codeowners, { value: template }] = await Promise.all([
+    readFile(path.join(root, '.github', 'CODEOWNERS'), 'utf8'),
+    // Our copy, since a project may keep its own template at GitHub's path. Without it only the landing rule that needs it refuses.
+    attempt(() => readFile(path.join(root, '.github', 'groundwork', 'templates', 'pull-request.md'), 'utf8')),
+  ]);
   // Accepted limit: a head pushed away and forced back between two reads mixes two states. The push back starts a new judgement.
   const evidence = await readPullEvidence(client, repo, live);
   const collected = await collectLegacy(context, live);
@@ -76,8 +79,11 @@ async function gatherFacts(context, { live, openPulls }) {
   return { codeowners, template, evidence, collected, commits, epic };
 }
 
+/** The clean updates on top of a PR. The last entry of `from` is the commit that ended the chain, which is no update. */
+export const cleanUpdates = (headSha, from) => [headSha, ...(from ?? [])].slice(0, -1);
+
 // Gate computed these merges of the base itself, so nobody else's work is in them.
-function withoutUpdates(facts, updates) {
+export function withoutUpdates(facts, updates) {
   if (!facts?.commitShas) return facts;
   const lists = ['commitShas', 'commitAuthors', 'commitMessages']
     .map((name) => [name, facts[name].filter((_, index) => !updates.includes(facts.commitShas[index]))]);
@@ -171,8 +177,7 @@ async function evaluateAll(context, { subject, facts, evaluators }) {
   const search = reviewed || approved ? await attempt(() => evaluators.findCleanUpdates({ remoteUrl: `${context.repoUrl}.git`, headSha,
     baseRef: live.base.ref, token: env.GITHUB_TOKEN })) : {};
   const clean = search.error ? { from: null, stop: { commit: headSha, reason: search.error.message } } : search.value ?? {};
-  // The last entry is the commit that ended the chain, which is no update.
-  const updates = kind === 'dependabot' && clean.from ? [headSha, ...clean.from].slice(0, -1) : [];
+  const updates = kind === 'dependabot' ? cleanUpdates(headSha, clean.from) : [];
   const { commitAuthors, commitMessages } = withoutUpdates(commits.value, updates) ?? {};
   const isDependabotWork = kind === 'dependabot' && prMetadata.dependabotCommitsAreTrusted(commitAuthors ?? [], config);
   const given = { reviews: evidence.reviews, headSha, number: live.number, owner, cleanBaseUpdateFrom: clean.from, baseChangedAt: evidence.baseChangedAt };

@@ -173,7 +173,7 @@ test('the checkpoint comment header and the State header use the same keys and t
 });
 
 test('the PR template embeds state-section.md and leaves only worker-owned placeholders after claim fills it', () => {
-  const template = readRepoFile('.github/pull_request_template.md');
+  const template = readRepoFile('.github/groundwork/templates/pull-request.md');
   const stateTemplate = readTemplate('state-section');
   assert.ok(template.includes(stateTemplate.trimEnd()));
   const { text, unfilled } = fillTemplate(template, FILL_VALUES);

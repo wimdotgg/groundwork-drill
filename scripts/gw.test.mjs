@@ -249,3 +249,8 @@ test('#552 AC6: install refuses in a project, which has no installer', async () 
   assert.deepEqual([project.code, project.calls.length], [1, 0]);
   assert.match(project.err, /^install runs from a groundwork checkout.*not from a project.*\n$/);
 });
+
+test('#604: on refuses in a project, which has no rulesets to prepare', async () => {
+  const project = await invoke(['on', 'o/r'], undefined, { root: TEMP, env: {} });
+  assert.deepEqual([project.code, project.calls.length, project.err], [1, 0, 'on runs from a groundwork checkout, not from a project; run it there\n']);
+});

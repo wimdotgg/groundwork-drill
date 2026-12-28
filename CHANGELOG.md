@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.12.1](https://github.com/wimdotgg/groundwork-drill/compare/v0.12.0...v0.12.1) (2026-12-28)
+
+
+### Bug Fixes
+
+* **probes:** add the practice lines of the lane drills ([#150](https://github.com/wimdotgg/groundwork-drill/issues/150)) ([63226b3](https://github.com/wimdotgg/groundwork-drill/commit/63226b3ffac086fa6092aba71932cb78133c442d))
+
 ## [0.12.0](https://github.com/wimdotgg/groundwork-drill/compare/v0.11.2...v0.12.0) (2026-12-27)
 
 

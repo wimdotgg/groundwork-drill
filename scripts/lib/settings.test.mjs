@@ -1284,3 +1284,18 @@ test('C6 keeps a deferred or undecidable default setup under a hidden parent', (
     assert.equal(find(rows, 'security', 'code_scanning_default_setup.state').result, result);
   }
 });
+
+test('#399: the keeper values of environment main are due once GATE_MODE is set', () => {
+  const bare = { can_admins_bypass: true, prevent_self_review: false, reviewers: [], deployment_refs: [{ name: 'main', type: 'branch' }] };
+  const main = { ...bare, repos: 'all', secrets: ['KEEPER_APP_KEY'], variables: ['KEEPER_APP_CLIENT_ID'] };
+  const resultsWith = (liveVariables) => {
+    const live = { environments: { readable: true, value: [{ ...bare, name: 'main', secrets: [], variables: [] }] }, variables: liveVariables };
+    const rows = compareStates({ settings: { environments: { main } }, labels: [], rulesets: [] }, live, {
+      repoKind: 'project', config: CONFIG, signals: {},
+    });
+    return ['secrets.KEEPER_APP_KEY', 'variables.KEEPER_APP_CLIENT_ID'].map((key) => find(rows, 'environments', `main.${key}`).result);
+  };
+  assert.deepEqual(resultsWith({ readable: true, value: [] }), ['deferred', 'deferred']);
+  assert.deepEqual(resultsWith({ readable: true, value: [{ name: 'GATE_MODE', value: 'shadow' }] }), ['missing', 'missing']);
+  assert.deepEqual(resultsWith({ readable: false, reason: 'HTTP 403' }), ['missing', 'missing']);
+});

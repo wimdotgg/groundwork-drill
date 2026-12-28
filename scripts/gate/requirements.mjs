@@ -30,7 +30,7 @@ export const isReleaseApp = (login, config) => sameLogin(login, resolveActor('ap
 export function pullKind(pull, config) {
   const { author, baseRef } = pull;
   if (!isText(author)) return 'unknown';
-  if (isReleaseApp(author, config)) return isReleasePull(pull, config) ? 'release' : 'unknown';
+  if (isReleaseApp(author, config)) return releaseAppKind(pull, config);
   if (sameLogin(author, DEPENDABOT)) return 'dependabot';
   if (EPIC_BASE.test(baseRef)) return 'child';
   return baseRef === 'main' ? 'main' : 'unknown';
@@ -39,6 +39,15 @@ export function pullKind(pull, config) {
 export function requiredEvaluators({ kind, landing }) {
   const review = REVIEWED_KINDS.includes(kind) ? ['review'] : [];
   return [...COMMON_EVALUATORS, ...review, ...(landing === null ? [] : ['landing'])];
+}
+
+// The sweep syncs an Epic branch as the release App. It is a child like any other sync, so the metadata rule measures what it brings.
+const isKeeperSync = ({ headRef, headRepo, baseRef, repo }) => sameLogin(headRepo, repo)
+  && EPIC_BASE.test(baseRef) && headRef === `sync/${epicOf(baseRef)}`;
+
+function releaseAppKind(pull, config) {
+  if (isReleasePull(pull, config)) return 'release';
+  return isKeeperSync(pull) ? 'child' : 'unknown';
 }
 
 const isChangedFile = (file) => isText(file?.filename) && isNullOr(file.previousFilename, isText);
@@ -88,7 +97,7 @@ function kindProblems({ kind, isRetargeted, isReleaseApp: byReleaseApp, pr, prUr
   if (byReleaseApp) return [{
     kind: 'base-release',
     what: `The release App opened a PR from ${quote(pr.headRef)} into ${quote(pr.baseRef)}`,
-    why: 'It is trusted only for release PRs: from a release-please branch of this repository into main.',
+    why: 'It is trusted only for release PRs, from a release-please branch of this repository into main, and for sync PRs, from sync/N of this repository into epic/N.',
     next: `Close it with \`node scripts/agent/token.mjs exec -- gh pr close ${prUrl}\`.`,
   }];
   if (isRetargeted) return [];

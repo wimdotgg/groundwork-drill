@@ -92,6 +92,9 @@ export async function loadAdoption(client, repoRef) {
   return parseAdoption(Buffer.from(data.content, 'base64').toString('utf8'));
 }
 
+/** For a pull request: GitHub stamps its creation once, so reopening, retargeting or a push never changes the answer. */
+export const isFromBeforeAdoption = ({ adopted, adoptedAt }, createdAt) => adopted && Date.parse(createdAt) <= adoptedAt;
+
 /** Only the whole first line counts: nothing stands before it that could turn it into quoted or hidden text. */
 export const hasPickUpMarker = (body) => String(body ?? '').split('\n', 1)[0].replace(/[ \r]+$/, '') === PICKED_UP_MARKER;
 

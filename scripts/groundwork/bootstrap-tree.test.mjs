@@ -1,8 +1,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { assertVoice } from '../gate/assert-voice.mjs';
 import { SettingsError } from '../lib/settings.mjs';
 import { KIT_EXCLUDED_PATHS, isKitPath } from '../kit-update.mjs';
 import {
@@ -416,3 +419,206 @@ test('a new or adopted project gets config.json without groundwork legacyEpics a
     assert.deepEqual(JSON.parse(find(entries, '.github/groundwork/config.json').content), FIXTURE_CONFIG);
   }
 });
+
+// --- workflow scripts of the control repository (#406) ----------------------------------------------------------
+
+// `bash` can be WSL on Windows; `sh` there is Git's bash.
+const BASH = process.platform === 'win32' ? 'sh' : 'bash';
+const ZERO_SHA = '0'.repeat(40);
+const SECURITY_PATH = '.github/workflows/reusable-security.yml';
+const workflowText = (path) => readFileSync(new URL(`../../${path}`, import.meta.url), 'utf8').replaceAll('\r\n', '\n');
+
+function stepScript(path, stepName) {
+  const step = workflowText(path).split(`      - name: ${stepName}\n`)[1].split(/^ {6}- |^ {2}\S/m)[0];
+  return step.split('        run: |\n')[1].replace(/^ {10}/gm, '');
+}
+
+function temporaryDirectory(context) {
+  const directory = mkdtempSync(join(tmpdir(), 'workflow-step-'));
+  context.after(() => rmSync(directory, { recursive: true, force: true }));
+  return directory.replaceAll('\\', '/');
+}
+
+function git(cwd, ...args) {
+  const identity = ['-c', 'user.name=test', '-c', 'user.email=test@example.com', '-c', 'commit.gpgsign=false'];
+  const { status, stdout, stderr } = spawnSync('git', [...identity, ...args], { cwd, encoding: 'utf8' });
+  assert.equal(status, 0, stderr);
+  return stdout.trim();
+}
+
+function secretScan(context) {
+  const directory = temporaryDirectory(context);
+  git(directory, 'init', '--quiet');
+  const [older, middle, head] = ['older', 'middle', 'head'].map((message) => {
+    git(directory, 'commit', '--quiet', '--allow-empty', '-m', message);
+    return git(directory, 'rev-parse', 'HEAD');
+  });
+  mkdirSync(`${directory}/gitleaks`);
+  const fakeGitleaks = '#!/bin/sh\nprintf "%s\\n" "$@" > "$RUNNER_TEMP/arguments"\necho "$GITLEAKS_SAYS"\n';
+  writeFileSync(`${directory}/gitleaks/gitleaks`, fakeGitleaks, { mode: 0o755 });
+  writeFileSync(`${directory}/step.sh`, stepScript(SECURITY_PATH, 'Scan commits'));
+  const scan = (event) => {
+    writeFileSync(`${directory}/arguments`, '');
+    const env = { ...process.env, RUNNER_TEMP: directory, GITLEAKS_SAYS: 'no leaks found', ...event };
+    const { status, stdout } = spawnSync(BASH, ['-e', 'step.sh'], { cwd: directory, encoding: 'utf8', env });
+    const logOptions = /^--log-opts=(.*)$/m.exec(readFileSync(`${directory}/arguments`, 'utf8'))?.[1];
+    return { passed: status === 0, stdout, logOptions };
+  };
+  return { directory, older, middle, head, scan };
+}
+
+test('#406: the first push of a branch scans every commit reachable from the pushed one', (context) => {
+  const { directory, older, middle, head, scan } = secretScan(context);
+  const { passed, stdout, logOptions } = scan({ EVENT_NAME: 'push', PUSH_BEFORE_SHA: ZERO_SHA, PUSH_AFTER_SHA: head });
+  assert.equal(passed, true, stdout);
+  assert.deepEqual(git(directory, 'rev-list', ...logOptions.split(' ')).split('\n'), [head, middle, older]);
+  assert.ok(stdout.startsWith(`Scanning: ${logOptions}\n`), stdout);
+});
+
+test('#406: every other event scans base..head', (context) => {
+  const { older, head, scan } = secretScan(context);
+  const events = [
+    { EVENT_NAME: 'pull_request', PR_BASE_SHA: older, PR_HEAD_SHA: head },
+    { EVENT_NAME: 'merge_group', MERGE_BASE_SHA: older, MERGE_HEAD_SHA: head },
+    { EVENT_NAME: 'push', PUSH_BEFORE_SHA: older, PUSH_AFTER_SHA: head },
+  ];
+  for (const event of events) {
+    const { passed, logOptions } = scan(event);
+    assert.deepEqual({ passed, logOptions }, { passed: true, logOptions: `${older}..${head}` }, event.EVENT_NAME);
+  }
+});
+
+test('#406: an unreachable commit, an empty range and a partial scan fail', (context) => {
+  const { head, scan } = secretScan(context);
+  const push = { EVENT_NAME: 'push', PUSH_BEFORE_SHA: ZERO_SHA, PUSH_AFTER_SHA: head };
+  for (const event of [{ ...push, PUSH_AFTER_SHA: 'ab12'.repeat(10) }, { ...push, PUSH_BEFORE_SHA: head }]) {
+    const { passed, logOptions } = scan(event);
+    assert.deepEqual({ passed, logOptions }, { passed: false, logOptions: undefined }, 'gitleaks never starts');
+  }
+  const partial = scan({ ...push, GITLEAKS_SAYS: 'partial scan completed' });
+  assert.equal(partial.passed, false);
+  assert.match(partial.stdout, /gitleaks reported a partial scan\./);
+});
+
+test('#406: the security workflow stays in the control repository', () => {
+  assert.ok(CONTROL_PATHS.includes(SECURITY_PATH));
+  assert.equal(find(build(), SECURITY_PATH), undefined);
+});
+
+const SWEEP_PATH = '.github/workflows/release-sweep.yml';
+const [HEAD_SHA, NEW_HEAD_SHA, MAIN_SHA, OLD_MAIN_SHA] = ['a', 'b', 'c', 'd'].map((digit) => digit.repeat(40));
+const RELEASE_PULL = '7|false|app/releaser|release-please--branches--main';
+const REBUILT_RUN = `completed|workflow_dispatch|success|${MAIN_SHA}`;
+const UPDATE = `app api --method PUT repos/acme/shop/pulls/7/update-branch -f expected_head_sha=${HEAD_SHA} --silent`;
+const MERGE = `app api --method PUT repos/acme/shop/pulls/7/merge -f sha=${HEAD_SHA} -f merge_method=squash --silent`;
+const BEHIND = { view: `BEHIND|${HEAD_SHA}\nUNKNOWN|${NEW_HEAD_SHA}` };
+const REFUSED = 'REFUSED';
+const ANSWERS = {
+  releases: 'releaser[bot]|v1.2.0', releaseRuns: 'deploy https://runs/1', pulls: RELEASE_PULL, view: `CLEAN|${HEAD_SHA}`,
+  checks: '5|releaser|completed|success\n6|other|queued|null', runs: REBUILT_RUN, main: MAIN_SHA, followOn: 'ci https://runs/2', write: '',
+};
+// Logs "<token> <arguments>", then answers from the file of the call. `view` gives one line per call and keeps its last.
+// Functions, not files on PATH: Git for Windows is slow to start a process.
+const FAKES = `sleep() { :; }
+gh() {
+local key first rest
+printf '%s\\n' "$GH_TOKEN $*" >> calls
+case "$*" in
+  *'--method PUT'*) key=write ;;
+  'pr list --state open --base main '*) key=pulls ;;
+  'pr view 7 '*) key=view ;;
+  *'/check-runs?check_name=Gate&filter=all&'*) key=checks ;;
+  *'/releases?'*) key=releases ;;
+  *'/commits/main '*) key=main ;;
+  *'--event release --branch v1.2.0 '*) key=releaseRuns ;;
+  *'--workflow release-please.yml --limit '*) key=runs ;;
+  *'--workflow release-please.yml --event pull_request --commit ${HEAD_SHA} '* | *'--commit ${NEW_HEAD_SHA} '*) key=followOn ;;
+  *) return 9 ;;
+esac
+IFS= read -r -d '' rest < "$key" || true
+rest="\${rest%$'\\n'}"
+first="\${rest%%$'\\n'*}"
+if [ "$first" = ${REFUSED} ]; then return 1; fi
+if [ -z "$rest" ]; then return; fi
+if [ "$key" != view ]; then printf '%s\\n' "$rest"; return; fi
+if [ "$rest" != "$first" ]; then printf '%s\\n' "\${rest#*$'\\n'}" > view; fi
+printf '%s\\n' "$first"
+}
+`;
+
+function runStep(context, stepName, { files = {}, env = {} }) {
+  const directory = temporaryDirectory(context);
+  for (const [name, text] of Object.entries(files)) writeFileSync(`${directory}/${name}`, `${text}\n`);
+  writeFileSync(`${directory}/step.sh`, FAKES + stepScript(SWEEP_PATH, stepName));
+  const stepEnv = { ...process.env, GITHUB_OUTPUT: 'output', GITHUB_STEP_SUMMARY: 'summary', ...env };
+  const { status, stdout } = spawnSync(BASH, ['-e', 'step.sh'], { cwd: directory, encoding: 'utf8', env: stepEnv });
+  return { passed: status === 0, stdout, read: (name) => readFileSync(`${directory}/${name}`, 'utf8') };
+}
+
+function releaseLane(context, answers) {
+  const env = { GH_TOKEN: 'app', READ_TOKEN: 'reader', GH_REPO: 'acme/shop', APP_SLUG: 'releaser', RETRY_SECONDS: '0' };
+  const { passed, stdout, read } = runStep(context, 'Run the release lane', { files: { ...ANSWERS, ...answers }, env });
+  const calls = read('calls').trimEnd().split('\n');
+  for (const call of calls) assert.equal(call.startsWith('reader '), /run list|check-runs|releases\?/.test(call), call);
+  if (passed) assert.equal(read('summary'), stdout);
+  return { passed, stdout, calls, writes: calls.filter((call) => call.includes('PUT')) };
+}
+
+test('#406: the release lane is on only for its exact name', (context) => {
+  const lanes = { '': false, merge: false, release: true, 'merge, release': true, prerelease: false, Release: false, 'r e l e a s e': false };
+  for (const [value, expected] of [[undefined, false], ...Object.entries(lanes)]) {
+    const { passed, read } = runStep(context, 'Read the lanes', { env: { GATE_SWEEP_LANES: value } });
+    assert.deepEqual([passed, read('output')], [true, `release=${expected}\n`], value);
+  }
+});
+
+test('#406: release-sweep.yml keeps its triggers, conditions, environments and rights', () => {
+  const text = workflowText(SWEEP_PATH);
+  const [top, lane, release] = text.split(/^ {2}(?:lane|release):\n/m).map((part) => part.replace(/^ *#.*\n/gm, ''));
+  assert.equal(top, "name: release-sweep\n\non:\n  schedule:\n    - cron: '47 * * * *'\n  workflow_dispatch:\n  workflow_run: # zizmor: ignore[dangerous-triggers] only a start: runs the default branch, checks nothing out and reads nothing of that run\n    workflows: [gate, release-please]\n    types: [completed]\n\npermissions: {}\n\njobs:\n");
+  for (const name of ['gate', 'release-please']) assert.ok(workflowText(`.github/workflows/${name}.yml`).startsWith(`name: ${name}\n`), name);
+  const condition = "vars.GROUNDWORK_READY == 'true' &&\n      vars.GATE_MODE == 'active' &&\n      (github.event_name == 'schedule' || github.ref_name == github.event.repository.default_branch)";
+  assert.ok(lane.startsWith(`    if: >-\n      ${condition}\n    environment: main\n    permissions: {}\n`), lane);
+  assert.match(lane, /^ {6}release: \$\{\{ steps\.lanes\.outputs\.release \}\}$/m);
+  assert.ok(release.startsWith(`    needs: lane\n    if: needs.lane.outputs.release == 'true'\n    environment: release\n    concurrency:\n      group: release-sweep\n      cancel-in-progress: false\n    permissions:\n      actions: read\n      checks: read\n      contents: read\n    runs-on:`), release);
+  assert.deepEqual(text.match(/permission-.*/g), ['permission-contents: write', 'permission-pull-requests: write']);
+  const pin = /uses: actions\/create-github-app-token@.*/;
+  assert.equal(pin.exec(text)[0], pin.exec(workflowText('.github/workflows/release-please.yml'))[0]);
+  assert.doesNotMatch(text, /wimdotgg|wianvdm|groundwork|actions\/checkout|event\.workflow_run/);
+  for (const name of ['Read the lanes', 'Run the release lane']) assert.ok(!stepScript(SWEEP_PATH, name).includes('${{'), name);
+});
+
+const WAITING = /^PR #7 waits: release-please\.yml has not finished for the head of main; if no run is under way, dispatch it$/m;
+const REFUSAL = /^WHAT: (?<what>.*)\nWHY: (?<why>.*)\nNEXT: (?<next>.*)$/m;
+const LANE_CASES = [
+  ...[['no PR', ''], ['a foreign author', RELEASE_PULL.replace('releaser', 'other')], ['a fork', RELEASE_PULL.replace('false', 'true')], ['another branch', '7|false|app/releaser|x-release-please--main']]
+    .map(([name, pulls]) => [name, { pulls }, [], /^No open release PR\.$/m]),
+  ['two PRs', { pulls: `${RELEASE_PULL}\n${RELEASE_PULL.replace('7', '8')}` }, [], /more than one open release PR: #7 #8\.$/m, false],
+  ['BEHIND', BEHIND, [UPDATE], new RegExp(`updated by releaser\\[bot\\] at head ${HEAD_SHA}\nFollow-on runs: ci https://runs/2$`, 'm')],
+  ['BEHIND, new head not visible', { view: `BEHIND|${HEAD_SHA}` }, [UPDATE], /^Follow-on runs: none yet$/m],
+  ['Gate success', {}, [MERGE], new RegExp(`merged by releaser\\[bot\\] at head ${HEAD_SHA}\nFollow-on runs: ci https://runs/2$`, 'm')],
+  ['an older unfinished Gate', { checks: '4|releaser|in_progress|null\n5|releaser|completed|success' }, [], /^PR #7 waits: an older Gate check on head a+ is unfinished/m],
+  ['no follow-on run', { followOn: '' }, [MERGE], /^Follow-on runs: none yet$/m],
+  ...[['Gate failure', '5|releaser|completed|failure', 'failure'], ['a newer Gate failure', '9|releaser|completed|failure\n10|releaser|completed|failure\n8|releaser|completed|success', 'failure'],
+    ['no Gate', '', 'missing'], ['Gate of a foreign App', '5|other|completed|success', 'missing']].map(([name, checks, gate]) => [name, { checks }, [], new RegExp(`^PR #7 waits: Gate is ${gate}`, 'm')]),
+  ...['BLOCKED', 'UNKNOWN'].map((state) => [`${state} throughout`, { view: `${state}|${HEAD_SHA}` }, [], new RegExp(`^PR #7 waits: its merge state is ${state}$`, 'm')]),
+  ['UNKNOWN, then CLEAN', { view: `UNKNOWN|${HEAD_SHA}\nCLEAN|${HEAD_SHA}` }, [MERGE], /merged/],
+  ['no release yet', { releases: '' }, [MERGE], /^No release yet\.$/m],
+  ...[['a run queued', { runs: `queued|pull_request||${HEAD_SHA}\n${REBUILT_RUN}` }], ['no rebuild', { ...BEHIND, runs: '' }], ['a run in progress', { ...BEHIND, runs: `${REBUILT_RUN}\nin_progress|workflow_dispatch||${MAIN_SHA}` }]]
+    .map(([name, answers]) => [name, answers, [], WAITING]),
+  ['a rebuild of an older main', { runs: `completed|pull_request|success|${MAIN_SHA}\n${REBUILT_RUN.replace(MAIN_SHA, OLD_MAIN_SHA)}\n${REBUILT_RUN}` }, [], WAITING],
+  ["a merge that GitHub's auto-merge did first", { write: REFUSED, view: `CLEAN|${HEAD_SHA}\nMERGED|${HEAD_SHA}|main` }, [MERGE], /^PR #7 merged by GitHub's auto-merge at head a+\nFollow-on runs: ci /m],
+  ...[`OPEN|${HEAD_SHA}|main`, `MERGED|${NEW_HEAD_SHA}|main`, `MERGED|${HEAD_SHA}|other`, REFUSED].map((after) => [`a refused merge, then ${after}`, { write: REFUSED, view: `CLEAN|${HEAD_SHA}\n${after}` }, [MERGE], /the merge of PR #7 or a read after it failed/, false]),
+  ['a refused update', { ...BEHIND, write: REFUSED }, [UPDATE], /the update of PR #7 or a read after it failed/, false],
+  ...['releases', 'releaseRuns', 'pulls', 'view', 'checks', 'runs', 'main'].map((key) => [`a failed read of ${key}`, { [key]: REFUSED }, [], /a read of GitHub failed/, false]),
+];
+
+for (const [name, answers, expectedWrites, line, expectedPass = true] of LANE_CASES) {
+  test(`#406: release lane with ${name}`, (context) => {
+    const { passed, stdout, calls, writes } = releaseLane(context, answers);
+    assert.deepEqual({ passed, writes }, { passed: expectedPass, writes: expectedWrites }, stdout);
+    assert.match(stdout, line);
+    if (!expectedPass) assertVoice({ kind: 'release-lane', ...REFUSAL.exec(stdout)?.groups });
+    if (writes.length > 0) assert.match(calls[calls.indexOf(writes[0]) - 1], /\/commits\/main /, 'the rebuilt check is the last read');
+  });
+}

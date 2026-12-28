@@ -28,7 +28,7 @@ test('#403 AC1: lists the five kinds in order, each with age, evidence and next 
   ]);
   assert.deepEqual(rows.map(({ next }) => next), [
     `${CLAIM(11)} && ${RESUME(11)}`,
-    'fill .github/pull_request_template.md (Closes #12, State, your own Agent footer) into a file, then '
+    'fill .github/groundwork/templates/pull-request.md (Closes #12, State, your own Agent footer) into a file, then '
       + `${W} gh pr create --draft --head issue/12 --base <base> --title "<title>" --body-file <file> && ${CLAIM(12)}`,
     `${W} gh pr ready 113 --undo && ${CLAIM(13)} && ${RESUME(13)}, then repair the PR`,
     `${W} gh pr merge 114 --squash --match-head-commit ${headOf(114)} && ${W} node scripts/agent/release.mjs 14 --merged --session SESSION_ID`,

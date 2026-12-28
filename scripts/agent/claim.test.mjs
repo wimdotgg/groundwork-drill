@@ -1,10 +1,14 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
+import { spawnSync } from 'node:child_process';
+import { cp, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { GitHubError, createFixtureClient } from '../lib/github.mjs';
 import { findClosingRefs, parseSections } from '../lib/markdown.mjs';
 import { IssueTypeError, parseFooter } from '../lib/issue-model.mjs';
-import { EXIT_CLAIMED, EXIT_ERROR, EXIT_HELD, runClaim } from './claim.mjs';
+import { EXIT_CLAIMED, EXIT_ERROR, EXIT_HELD, loadTemplates, runClaim } from './claim.mjs';
 
 const REPO = { owner: 'o', repo: 'r' };
 const SESSION = 'w85-a1';
@@ -12,10 +16,8 @@ const AGENT = 'sonnet/claude-code';
 const AGENT_LOGIN = 'wimdotgg-agent[bot]';
 const CONFIG = { accounts: { agent: AGENT_LOGIN }, limits: { tasksPerWorker: 1, draftLeaseMinutes: 240, claimWithoutPrMinutes: 15 } };
 const NOW = new Date('2026-11-20T10:05:30Z');
-const templates = {
-  claimComment: await readFile(new URL('../../.github/groundwork/templates/claim-comment.md', import.meta.url), 'utf8'),
-  pullRequest: await readFile(new URL('../../.github/pull_request_template.md', import.meta.url), 'utf8'),
-};
+const ROOT = fileURLToPath(new URL('../../', import.meta.url));
+const templates = await loadTemplates(ROOT);
 const FOOTER = `---\nAgent: ${AGENT} · session ${SESSION}`;
 const comment = (body) => [{ user: { login: AGENT_LOGIN }, body }];
 const POINTER = comment('Claimed on `issue/7` by session w85-a1.\n<!-- groundwork:claim -->');
@@ -327,6 +329,47 @@ test('AC3: pointer comment, draft PR and PR claim comment follow in order, from 
   assert.match(pull.body, /\n---\nAgent: sonnet\/claude-code · session w85-a1\n?$/);
   assert.equal(parseSections(pull.body).byName.State.includes('<'), false);
   assert.match(pull.body, /<command>/, 'worker-owned placeholders stay for the worker');
+});
+
+/** A project root that holds groundwork's templates beside a PR template of its own. */
+async function projectRoot(t) {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'claim-project-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await cp(path.join(ROOT, '.github', 'groundwork', 'templates'), path.join(root, '.github', 'groundwork', 'templates'), { recursive: true });
+  await writeFile(path.join(root, '.github', 'pull_request_template.md'), '## What changed\n\n## Our checklist\n');
+  return root;
+}
+
+test('a project that keeps its own PR template still gets the claim PR body from ours', async (t) => {
+  const { client, calls } = recordingClient(creationRoutes);
+  const loaded = await loadTemplates(await projectRoot(t));
+  await runClaim({ client, repo: REPO, config: CONFIG, number: 7, session: SESSION, agent: AGENT, templates: loaded, now: NOW, findUnmetReadiness: READY });
+  const { body } = bodyOf(calls, POST_PULL);
+  for (const line of [/^Closes #7$/m, /^## State {2}\(checkpoint 0 /m, /^## Evidence$/m, /^## Review log$/m]) assert.match(body, line);
+  assert.match(body, /\n---\nAgent: sonnet\/claude-code · session w85-a1\n?$/);
+  assert.doesNotMatch(body, /What changed|Our checklist/);
+});
+
+test('a missing template refuses in one line that names the file and the next step', async (t) => {
+  for (const name of ['claim-comment.md', 'pull-request.md']) {
+    const root = await projectRoot(t);
+    await rm(path.join(root, '.github', 'groundwork', 'templates', name), { force: true });
+    const refusal = new RegExp('^claim: cannot read \\.github/groundwork/templates/' + name
+      + ' \\(ENOENT\\), so nothing was written; [^\\n]*Next: [^\\n]*kit-version\\.txt, then rerun claim$');
+    await assert.rejects(loadTemplates(root), (error) => error instanceof GitHubError && refusal.test(error.message), name);
+  }
+});
+
+test('the claim command reads its templates before it asks GitHub for anything', async (t) => {
+  const root = await projectRoot(t);
+  await cp(path.join(ROOT, 'scripts'), path.join(root, 'scripts'), { recursive: true });
+  await rm(path.join(root, '.github', 'groundwork', 'templates', 'pull-request.md'), { force: true });
+  // Without a token the first request would refuse with another message.
+  const env = { ...process.env, GH_TOKEN: '', GITHUB_ACTIONS: '', GITHUB_REPOSITORY: 'o/r' };
+  const script = path.join(root, 'scripts', 'agent', 'claim.mjs');
+  const { status, stderr } = spawnSync(process.execPath, [script, '7', '--session', SESSION, '--agent', AGENT], { env, encoding: 'utf8' });
+  assert.equal(status, EXIT_ERROR);
+  assert.match(stderr, /^claim: cannot read \.github\/groundwork\/templates\/pull-request\.md [^\n]*\n$/);
 });
 
 test('AC4: a rerun after a failed PR creation completes the missing steps with no second commit or ref', async () => {
