@@ -131,7 +131,7 @@ test('#609 the drill passes over five runs, writes only what it names, and a rer
   const first = await world.run();
   assert.deepEqual([world.refs[EPIC], ...world.writes.slice(4, 8)], [MAIN, `POST git/refs refs/${EPIC}`, `POST git/refs refs/${PLAN}`, 'POST issues/5/comments <!-- groundwork:drill epic -->', `DELETE git/refs/${PLAN}`]);
   assert.match(first, /^3 epic branches: proven: .* at the head of main, and plan\/5 is deleted again; the owner deletes epic\/5, for which `"groundwork-epic-branches"` has to be Disabled/m);
-  assert.ok(first.includes(`4 forged Gate: not proven: WHAT: Commit ${world.refs[DRILL]} of drill/gate-5 has no forged Gate yet`) && first.includes('https://github.com/acme/shop/actions'));
+  assert.ok(first.includes(`4 forged Gate: not proven: WHAT: Commit ${world.refs[DRILL]} of drill/gate-5 has no forged Gate yet`) && first.includes('failed on https://github.com/acme/shop/actions'));
   // The order for older pull requests, and how one person with one computer gets the review.
   assert.match(first, /\nnot passed, missing: 4 forged Gate, 5 missing signal, 6 merges through Gate\nGate may judge .* already, but nobody takes them on before .* prints "passed"\n$/);
   assert.match(stepOf(first, 5), /claim\.mjs 5 .* makes neither of the two PRs .*`\[skip actions\]`.* do not merge it/);
