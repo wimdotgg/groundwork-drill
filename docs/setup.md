@@ -155,7 +155,7 @@ Your own `gh` and Git Credential Manager logins may stay on the machine. Agents 
 
 - Page: https://github.com/organizations/<org>/settings/apps/new, the common fields of `app-agent`, name `<release-app>`.
 - Field: Repository permissions. Value: Contents RW, Pull requests RW, Issues RW, Metadata R. No organization permissions.
-- Then: generate a private key and keep the `.pem` for `admin-secrets`; note the App ID; install on `<org>` with "All repositories".
+- Then: generate a private key and keep the `.pem` for `admin-secrets` and "Gate sweep: owner only"; note the App ID and client ID; install on `<org>` with "All repositories".
 - Verify: the installations page lists `<release-app>` with "All repositories", and the App page URL ends in `/apps/<release-app>`, the `apps.release` value in `config.json`.
 
 ### `admin-environment` · wizard
@@ -197,16 +197,24 @@ Both shipped ruleset files declare `require_extra_approval_for_unattributed_chan
 
 **WARNING:** Until #426 lands, `apply-settings` run from `main` deletes the live `epic-branches` ruleset on `groundwork`, because `main` does not declare it.
 
-Both files require Gate alone: `Gate` on `main`, `Gate (epic)` on `epic/*`, from the App with ID 5796650. Nothing can merge under these rules while Gate does not post in `active` mode, the first release PR included.
+Both files require Gate alone: `Gate` on `main`, `Gate (epic)` on `epic/*`, from the App with ID 5796650. Nothing can merge under these rules while Gate does not post in `active` mode, the first release PR included. So a run writes them only after Gate has passed a PR in that repository; until then it writes the old checks `Check`, `PR metadata` and `pr-size`.
 
-In a new organization, before the first `apply-settings`: replace that number in both files with the App ID of `<release-app>`, then do "Gate sweep: owner only" below with `GATE_MODE` = `active` in its last step. No PR waits there yet, so nothing needs a shadow run.
+In a new organization, keep this order:
 
-Projects do not run Gate yet. Until Gate runs in a project, do not run `bootstrap` for it, nor `apply-settings` on it, from a commit that holds these files: no PR could merge there.
+1. Replace that number in both files with the App ID of `<release-app>`, commit the two files by path and push to `main`, which is unprotected until the next item. With a wrong number the run stops before it writes a ruleset.
+2. `apply-settings`. Both rulesets keep the old checks, and the output says so. `check` lists `main.secrets.KEEPER_APP_KEY` and `main.variables.KEEPER_APP_CLIENT_ID` as `deferred`: item 4 sets them.
+3. `release-dispatch`, then `release-merge`.
+4. "Gate sweep: owner only" below, with `GATE_MODE` = `shadow`.
+5. Merge a PR that adds `checks.required` to `.github/groundwork/config.json`: the names of the project checks that run on every PR, for example `verify / verify` and `scripts`. `repo-copy` removed the list, and Gate refuses every PR without it.
+6. Set `GATE_MODE` to `active` and get one PR passed: its check `Gate` shows `passed`.
+7. `apply-settings` once more, at the new `main` SHA. Both rulesets now require Gate.
+
+A project keeps the old checks until Gate has passed a PR there, on every route: `bootstrap`, `bootstrap-pass2`, `apply-settings` and `kit-update`.
 
 On `groundwork`, where the old checks are live, the switch has one order:
 
-1. #396: both files are imported and drilled in the drill repository.
-2. #426: the files land on `main`. The live rules stay as they are, and `check` reports both rulesets as different until step 3. Do not run `apply-settings` in between.
+1. #396: both files were imported and drilled in the drill repository. The [runbook](overhaul/cutover-gate.md) holds the result, every step of item 3 with its way back, and the repair of a broken Gate.
+2. #426: the files land on `main`. The live rules stay as they are; a run of `apply-settings` or `check` before step 3 keeps the old checks and says so.
 3. #389: the owner does "Gate sweep: owner only" below and one sweep in `shadow` runs clean. Then `GATE_MODE` becomes `active` while the old checks still decide; the PR of #389 gets a passing `Gate (epic)` and a PR to `main` a posted `Gate` verdict. Only then you approve one `apply-settings` at #426's commit, and both rulesets are read back. Way back: before the apply, delete `GATE_MODE`; after it, approve one `apply-settings` run that requires the old checks again (#564). The old jobs still run, and neither needs a result of Gate.
 4. #397: the old jobs `Check`, `PR metadata` and `pr-size` are removed.
 
@@ -220,7 +228,7 @@ The agent runs `node scripts/agent/token.mjs exec -- gh workflow run release-ple
 
 - Page: https://github.com/<org>/groundwork/pulls, the release PR by `<release-app>[bot]`.
 - Field: "Review changes". Value: Approve (you are the code owner of the version files). Then "Merge when ready". Agents never merge release PRs.
-- Verify: https://github.com/<org>/groundwork/tags lists `v0.1.0`. Setup and consent end here; bootstrap refuses to run without a release tag.
+- Verify: https://github.com/<org>/groundwork/tags lists `v0.1.0`. Setup and consent end here; bootstrap refuses to run without a release tag. Next: item 4 of the order under `apply-settings`.
 
 ## Gate sweep: owner only
 
@@ -228,20 +236,20 @@ The agent runs `node scripts/agent/token.mjs exec -- gh workflow run release-ple
 
 1. Keeper permission, on `<release-app>`: https://github.com/organizations/<org>/settings/apps/<release-app>/permissions
    - Field: Repository permissions, Checks. Value: Read and write; leave the others. Save. Then: https://github.com/organizations/<org>/settings/installations, `<release-app>`, Configure: accept the new permission.
-2. Environment, before step 4: https://github.com/<org>/groundwork/settings/environments/new
+2. Environment, before step 4. `apply-settings` creates it; if it is missing: https://github.com/<org>/groundwork/settings/environments/new
    - Field: Name. Value: `main`. No required reviewers. Field: Deployment branches and tags. Value: "Selected branches and tags", one rule: branch `main`.
 3. On the page of environment `main`:
-   - Environment secret `KEEPER_APP_KEY`: a new `.pem`, because the one from setup may be deleted already. Open https://github.com/organizations/<org>/settings/apps/<release-app>, Private keys, "Generate a private key"; the old key stays valid. Paste the full file, BEGIN and END lines included, then delete it.
+   - Environment secret `KEEPER_APP_KEY`: the `.pem` kept from `admin-secrets`. Only if it is gone, open https://github.com/organizations/<org>/settings/apps/<release-app>, Private keys, "Generate a private key"; the old key stays valid. Paste the full file, BEGIN and END lines included, then delete it.
    - Environment variable `KEEPER_APP_CLIENT_ID`: the `<release-app>` client ID.
 4. Last: https://github.com/<org>/groundwork/settings/variables/actions
    - New repository variable `GATE_MODE`. Value: `shadow`. It belongs neither in the environment nor in `settings.json`.
-   - Verify: with a PR open, Actions, `gate-sweep`, "Run workflow" on `main`. This first shadow run proves that the key arrives: without it the App token step fails and the run is red.
+   - Verify: with a PR open that has not changed for 30 minutes and has no result of Gate, Actions, `gate-sweep`, "Run workflow" on `main`. The key is proven when the job `post` of that PR is green: without the key its App token step fails. A green run that skipped every `post` proves nothing.
 
 To switch off: delete `GATE_MODE`, or open Actions, `gate-sweep`, "Disable workflow" (`gate` then still judges events).
 
 ## Part 2: each project
 
-Pass 1, the probe and pass 2 run through `request.mjs`; every `admin` run waits for your approval in the browser. The path is spec 14.2. To turn a repository you already have into a project in place, follow [adopt.md](adopt.md) for pass 1, then continue here at step 2.
+Pass 1, the probe and pass 2 run through `request.mjs`; every `admin` run waits for your approval in the browser. The path is spec 14.2. For a repository that already has work in it, see "Existing repositories" below; only the older conversion at the end of [adopt.md](adopt.md) continues here at step 2.
 
 1. Agent runs `node scripts/agent/token.mjs exec -- node scripts/admin/request.mjs bootstrap --repo <name> --args '{"description":"..."}'`. On Windows, run this command in Git Bash. You open the run URL, read the plan, approve. Pass 1 creates the repo, creates the labels, pushes a single `chore: bootstrap from groundwork vX.Y.Z` commit (reusable workflows pinned to the tag's commit SHA), applies settings, team access, environments and security settings, applies rulesets last, sets `GROUNDWORK_READY`, opens the "Project setup" epic (unaccepted), runs a final labels pass and ends with `check`. GitHub's default labels are gone afterwards. It also creates the same `active` `protected-labels-events` policy under **Settings -> Actions -> Policies**: only `.github/workflows/protected-labels.yml`, only `issues` and `pull_request_target`, and no actor allowlist.
 2. Agent runs `node scripts/agent/token.mjs exec -- node scripts/admin/request.mjs probe --repo <name>`. No approval. The push to `main` must be rejected (`"protected": true`, status 409 or 422).
@@ -255,6 +263,32 @@ To move a project to a newer release, an agent claims a Chore issue and runs `no
 If `.github/groundwork/hotspots.json` holds a path with `*`, `?`, `{` or `}`, `next` and `plan-lint` fail with `ConfigError` after the update and the PR goes red. Replace each glob with a directory prefix or exact paths on the same issue branch. Brackets such as `[id]` stay valid.
 
 A project's first update to a release that ships `rulesets/epic-branches.json` runs its old `kit-update.mjs`, which skips that file. Copy `scripts/kit-update.mjs` from the tag and commit it on the issue branch first; otherwise the ruleset arrives only with the next release.
+
+While the project's `rulesets/main.json` does not require `Gate`, `kit-update` does not write an `epic-branches.json` that requires `Gate (epic)`; it lists the file as skipped. When Gate has passed a PR in the project, take `rulesets/main.json` from the control repository in a PR. The next update to a newer release then writes `epic-branches.json`.
+
+`kit-update` never writes `.github/CODEOWNERS`. When it names lines that are new in the kit, the agent adds them on the same issue branch; without them the script tests fail. It refuses to delete kit files until the project has finished "Gate in a project" below.
+
+## Gate in a project
+
+A new project and an updated one hold Gate switched off. A Chore issue in the project switches it on. First do item 1 of "Gate sweep: owner only" once for the organization, and keep this order:
+
+1. Agent: a PR that adds two things. In `.github/groundwork/settings.json`, the environment `main` as the control repository has it (a project made before this release lacks it, and `kit-update` never writes that file). In `.github/groundwork/config.json`, `checks.required`: the names of the project checks that run on every PR. Gate refuses every PR without that list.
+2. You: approve that PR. After the merge the agent requests `apply-settings --repo <name>`; approve the run. It creates the environment, so do not skip it: GitHub would create it without protection.
+3. You: https://github.com/<org>/<name>/settings/environments, `main`. Environment secret `KEEPER_APP_KEY`: the full `<release-app>` `.pem`. Environment variable `KEEPER_APP_CLIENT_ID`: its client ID.
+4. You: https://github.com/<org>/<name>/settings/variables/actions, new repository variable `GATE_MODE` = `shadow`. Verify: with a PR open that has not changed for 30 minutes and has no result of Gate, Actions, `gate-sweep`, "Run workflow" on `main`. The key is proven when the job `post` of that PR is green: without the key its App token step fails. A green run that skipped every `post` proves nothing.
+5. You: set `GATE_MODE` to `active`. The old checks still decide. Wait until the check `Gate` of one PR shows `passed`.
+6. Agent: a PR that takes `.github/groundwork/rulesets/main.json` from the control repository and adds `.github/groundwork/gate-cutover.json` with `{ "schemaVersion": 1, "issue": <number of the Chore> }`. You approve it, then `apply-settings --repo <name>` once more: `main` now requires Gate.
+7. Close the Chore as completed only after that run. From then on `kit-update.mjs <vX.Y.Z> --allow-deletions` may delete the kit files that a release drops.
+
+## Existing repositories
+
+A repository that already has work in it goes through Look, install and On: [adopt.md](adopt.md), contract in spec 14.5. Part 1 comes first. The numbered steps of Part 2 do not apply to it, kit updates do, and `apply-settings` must never run on it: it deletes every label and repository ruleset that the kit does not declare.
+
+What only you can do there, `<account>` being the organization or personal account that owns `<repo>`:
+
+1. Install both Apps on `<repo>`: https://github.com/apps/<app>/installations/new and https://github.com/apps/<release-app>/installations/new. The Apps of Part 1 are private to `<org>`, so this works only when `<account>` is `<org>`. For any other account, a personal one included, it is not settled yet whether the Apps become public or that account gets its own (#419). Until then only Look works there, not `install --write` and not On.
+2. Merge the install PR under the rules the repository has now.
+3. For On, not available yet (#609, #615): follow steps 2 to 4 of "Gate sweep: owner only" with `<account>/<repo>` in the place of `<org>/groundwork`. The environment `main` with its branch rule comes before the key, the key goes only there, and `GATE_MODE` comes last, here as `active`. Import the rulesets only after Gate has passed one PR there, and let the drill follow at once.
 
 ## Upstream updates
 
@@ -280,4 +314,4 @@ The cost of squash-only `main` (`rulesets/main.json`): the squash commit has no 
 - `admin` needs your approval on every run and always executes `admin-run.yml` from `main`; code under `.github/`, `scripts/groundwork/`, `scripts/lib/`, `scripts/owner/` and `admin-ops/` reaches `main` only with your CODEOWNERS approval.
 - Owner-only tier 3 tasks: creating Apps, billing, org ownership, deletions, key rotation, always in the browser. Secret values too, except that during setup the wizard may enter them under answer B.
 
-Rotate a key in the App settings: generate a new one, store it where the old one lives, delete the old one. The agent key lives on the agent machine (`agent-key-store`). The admin key is `ADMIN_APP_KEY` in the `admin` environment. The release key is `RELEASE_APP_KEY` in the `admin` environment: update that secret, run `apply-settings --repo <name>` for `groundwork` and each project so the `release` environment copies refresh, then delete the old key. Prove each by its next use: `token.mjs exec`, an `admin` run, the next release-please run.
+Rotate a key in the App settings: generate a new one, store it where the old one lives, delete the old one. The agent key lives on the agent machine (`agent-key-store`). The admin key is `ADMIN_APP_KEY` in the `admin` environment. The release key is `RELEASE_APP_KEY` in the `admin` environment: update that secret, run `apply-settings --repo <name>` for `groundwork` and each project so the `release` environment copies refresh. Gate uses the same key: store it as `KEEPER_APP_KEY` in the `main` environment of every repository that runs Gate as well, and only then delete the old key. Prove each by its next use: `token.mjs exec`, an `admin` run, the next release-please run, the next result of Gate.

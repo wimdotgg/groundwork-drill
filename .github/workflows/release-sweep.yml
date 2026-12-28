@@ -1,0 +1,172 @@
+name: release-sweep
+
+on:
+  schedule:
+    - cron: '47 * * * *'
+  workflow_dispatch:
+  workflow_run: # zizmor: ignore[dangerous-triggers] only a start: runs the default branch, checks nothing out and reads nothing of that run
+    workflows: [gate, release-please]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  # An `if` sees repository variables only, so an environment value cannot switch the lane on. Projects have no `main`
+  # environment, and a job that names a missing one creates it unprotected: set GATE_MODE only once it exists.
+  lane:
+    if: >-
+      vars.GROUNDWORK_READY == 'true' &&
+      vars.GATE_MODE == 'active' &&
+      (github.event_name == 'schedule' || github.ref_name == github.event.repository.default_branch)
+    environment: main
+    permissions: {}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      release: ${{ steps.lanes.outputs.release }}
+    steps:
+      - name: Read the lanes
+        id: lanes
+        env:
+          GATE_SWEEP_LANES: ${{ vars.GATE_SWEEP_LANES }}
+        run: |
+          release=false
+          if [[ ",${GATE_SWEEP_LANES}," =~ ,[[:space:]]*release[[:space:]]*, ]]; then release=true; fi
+          echo "release=${release}" >> "${GITHUB_OUTPUT}"
+
+  release:
+    needs: lane
+    if: needs.lane.outputs.release == 'true'
+    environment: release
+    # Not the group `release-please`: a waiting job here would cancel a release run queued there.
+    concurrency:
+      group: release-sweep
+      cancel-in-progress: false
+    permissions:
+      actions: read
+      checks: read
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - id: app-token
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+      - name: Run the release lane
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          READ_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
+          RETRY_SECONDS: 5
+        run: |
+          repository="repos/${GH_REPO}"
+          say() { echo "$1"; echo "$1" >> "${GITHUB_STEP_SUMMARY}"; }
+          problem="a read of GitHub failed"
+          next="Read the error in the log, then run the workflow \`release-sweep\` again or wait for its next hour."
+          refuse() {
+            say "WHAT: The release lane stopped, because ${problem}."
+            say "WHY: The lane goes on only from facts that GitHub confirmed."
+            say "NEXT: ${next}"
+          }
+          trap 'if [ "$?" -ne 0 ]; then refuse; fi' EXIT
+          wait_for() { say "PR #${number} waits: $1"; exit 0; }
+          # Call the functions below as plain statements: `bash -e` ignores a failed read inside a condition.
+          read_runs() {
+            found="$(GH_TOKEN="${READ_TOKEN}" gh run list "$@" --json workflowName,url --jq '.[] | "\(.workflowName) \(.url)"')"
+          }
+          read_pull() {
+            pull="$(gh pr view "${number}" --json mergeStateStatus,headRefOid --jq '"\(.mergeStateStatus)|\(.headRefOid)"')"
+            IFS='|' read -r state head <<< "${pull}"
+          }
+          follow_on() {
+            for _ in 1 2 3 4 5; do
+              sleep "${RETRY_SECONDS}"
+              read_runs "$@"
+              if [ -n "${found}" ]; then break; fi
+            done
+            say "Follow-on runs: ${found:-none yet}"
+          }
+          # A run that is not finished may still rewrite the release PR. Main is read last, so a merge meanwhile shows.
+          rebuilt() {
+            rows="$(GH_TOKEN="${READ_TOKEN}" gh run list --workflow release-please.yml --limit 100 --json status,event,conclusion,headSha --jq '.[] | "\(.status)|\(.event)|\(.conclusion)|\(.headSha)"')"
+            main_head="$(gh api "${repository}/commits/main" --jq .sha)"
+            built=""
+            while IFS='|' read -r status event conclusion sha; do
+              if [ "${status}" != completed ]; then built=""; break; fi
+              if [ -z "${built}" ] && [ "${event}|${conclusion}" = 'workflow_dispatch|success' ]; then built="${sha}"; fi
+            done <<< "${rows}"
+            if [ -z "${built}" ] || [ "${built}" != "${main_head}" ]; then
+              wait_for "release-please.yml has not finished for the head of main; if no run is under way, dispatch it"
+            fi
+          }
+
+          # The read token does not see draft releases.
+          release="$(GH_TOKEN="${READ_TOKEN}" gh api "${repository}/releases?per_page=1" --jq '.[] | "\(.author.login)|\(.tag_name)"')"
+          if [ -z "${release}" ]; then
+            say "No release yet."
+          else
+            tag="${release#*|}"
+            read_runs --event release --branch "${tag}"
+            say "Newest release: version ${tag#v}, tag ${tag}, by ${release%%|*}. Its runs: ${found:-none}"
+          fi
+
+          rows="$(gh pr list --state open --base main --limit 1000 --json number,isCrossRepository,author,headRefName --jq '.[] | "\(.number)|\(.isCrossRepository)|\(.author.login)|\(.headRefName)"')"
+          pulls=()
+          while IFS='|' read -r number fork author branch; do
+            if [ "${fork}|${author}" = "false|app/${APP_SLUG}" ] && [[ "${branch}" == release-please--* ]]; then pulls+=("#${number}"); fi
+          done <<< "${rows}"
+          if [ "${#pulls[@]}" -eq 0 ]; then say "No open release PR."; exit 0; fi
+          if [ "${#pulls[@]}" -gt 1 ]; then
+            problem="there is more than one open release PR: ${pulls[*]}"
+            next="Close the one that release-please.yml does not update any more."
+            exit 1
+          fi
+          number="${pulls[0]#\#}"
+
+          for _ in 1 2 3 4 5; do
+            read_pull
+            if [ "${state}" != UNKNOWN ]; then break; fi
+            sleep "${RETRY_SECONDS}"
+          done
+          judged="${head}"
+          case "${state}" in
+            BEHIND)
+              rebuilt
+              problem="the update of PR #${number} or a read after it failed"
+              gh api --method PUT "${repository}/pulls/${number}/update-branch" -f "expected_head_sha=${judged}" --silent
+              say "PR #${number} updated by ${APP_SLUG}[bot] at head ${judged}"
+              for _ in 1 2 3 4 5; do
+                sleep "${RETRY_SECONDS}"
+                read_pull
+                if [ "${head}" != "${judged}" ]; then follow_on --commit "${head}"; exit 0; fi
+              done
+              say "Follow-on runs: none yet"
+              ;;
+            CLEAN)
+              rows="$(GH_TOKEN="${READ_TOKEN}" gh api --paginate "${repository}/commits/${judged}/check-runs?check_name=Gate&filter=all&per_page=100" --jq '.check_runs[] | "\(.id)|\(.app.slug)|\(.status)|\(.conclusion)"')"
+              newest=0 gate=missing unfinished=false
+              while IFS='|' read -r id app status conclusion; do
+                if [ "${app}" = "${APP_SLUG}" ] && [ "${status}" != completed ]; then unfinished=true; fi
+                if [ "${app}" = "${APP_SLUG}" ] && [ "${id}" -gt "${newest}" ]; then newest="${id}"; gate="${conclusion}"; fi
+              done <<< "${rows}"
+              if [ "${gate}" != success ]; then wait_for "Gate is ${gate} on head ${judged}"; fi
+              if [ "${unfinished}" = true ]; then wait_for "an older Gate check on head ${judged} is unfinished, which may block the PR until gate-sweep closes it"; fi
+              rebuilt
+              problem="the merge of PR #${number} or a read after it failed"
+              merger="${APP_SLUG}[bot]"
+              # GitHub merges an armed PR itself and can win the race.
+              if ! gh api --method PUT "${repository}/pulls/${number}/merge" -f "sha=${judged}" -f merge_method=squash --silent; then
+                pull="$(gh pr view "${number}" --json state,headRefOid,baseRefName --jq '"\(.state)|\(.headRefOid)|\(.baseRefName)"')"
+                if [ "${pull}" != "MERGED|${judged}|main" ]; then exit 1; fi
+                merger="GitHub's auto-merge"
+              fi
+              say "PR #${number} merged by ${merger} at head ${judged}"
+              follow_on --workflow release-please.yml --event pull_request --commit "${judged}"
+              ;;
+            *) wait_for "its merge state is ${state}" ;;
+          esac

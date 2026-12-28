@@ -50,6 +50,13 @@ async function readAgent({ client, root }) {
   return { name: env.GIT_AUTHOR_NAME, email: env.GIT_AUTHOR_EMAIL };
 }
 
+/** Asked, not read off the token: whatever a write creates belongs to the token's owner. */
+export async function requireAgent({ client, root }) {
+  const { viewer } = await client.graphql('query { viewer { login } }');
+  const { name } = await readAgent({ client, root });
+  if (viewer.login !== name) refuse(`GH_TOKEN belongs to ${viewer.login}, not to ${name}`, 'unset GH_TOKEN and rerun, because the command then starts itself through the wrapper');
+}
+
 async function localCommit(git, sha) {
   // Raw, because `git show` can run the signature program of the configuration.
   const [header, ...message] = (await git(['cat-file', 'commit', sha])).split('\n\n');
@@ -211,10 +218,7 @@ export async function writeInstall(request, { client, root, now }) {
   requireTarget(target);
   const branch = `issue/${issue}`;
   const api = { client, root, base: `/repos/${target}` };
-  // Asked, not read off the token: the pull request is opened by whoever owns it.
-  const { viewer } = await client.graphql('query { viewer { login } }');
-  const { name } = await readAgent(api);
-  if (viewer.login !== name) refuse(`GH_TOKEN belongs to ${viewer.login}, not to ${name}`, 'unset GH_TOKEN and rerun, because the command then starts itself through the wrapper');
+  await requireAgent(api);
   await requireNoPull(api, { target, branch, labels: request.labels });
   const preview = await previewInstall(request, { client, root, now });
   if (!preview.plan) refuse(`${preview.text}nothing was installed`, 'look at the preview before the next --write');

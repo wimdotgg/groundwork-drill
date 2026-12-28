@@ -1,8 +1,11 @@
-import { evaluateApprovals } from '../gate/approvals.mjs';
+import { requireGateFolder } from '../lib/gate-folder.mjs';
 import { leaseState, parseClaimCommit, parseFooter } from '../lib/issue-model.mjs';
 import { hasMarker, hasMarkerLine } from '../lib/markdown.mjs';
 import { isTrustedAuthor, normalizeLabel, sameLogin } from '../lib/trust.mjs';
 import { checksOf, hoursSince, judge, lastPush, loginOf, newestOf, rulesReader } from './work-facts.mjs';
+
+requireGateFolder();
+const { evaluateApprovals } = await import('../gate/approvals.mjs');
 
 /** @typedef {{ number: number, title: string, html_url: string, user: { login: string } }} Subject */
 /**
@@ -97,7 +100,7 @@ function branchRow({ number, issue, target }, details, context) {
   const pointers = details[`i${number}`].comments.nodes.filter(({ author, body }) => isAgent(author, context.config) && hasMarker(body, 'claim'));
   const since = newestOf(pointers.map(({ createdAt }) => createdAt)) ?? (claim ? target.committedDate : null);
   if (since && !isStale(since, context)) return null;
-  const next = `fill .github/pull_request_template.md (Closes #${number}, State, your own Agent footer) into a file, then `
+  const next = `fill .github/groundwork/templates/pull-request.md (Closes #${number}, State, your own Agent footer) into a file, then `
     + `${WRAPPER} gh pr create --draft --head issue/${number} --base <base> --title "<title>" --body-file <file> && ${claimStep(number)}`;
   const evidence = `session ${claim?.session ?? 'unknown'}`;
   return { kind: 'branch-without-pr', number, since, subject: issue, subjectKind: 'issue', urls: [issue.html_url], evidence, next };

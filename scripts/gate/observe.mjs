@@ -126,7 +126,7 @@ const postedWhats = ({ summary }) => summary.split(/\r?\n/).filter((line) => lin
 const saysTheSame = (posted, { result, failures }) => posted.title === TITLES[result]
   && isDeepStrictEqual(postedWhats(posted).sort(), failures.map(({ what }) => `WHAT: ${what}`).sort());
 
-// Only a new post of a final result closes the unfinished checks beside it; until then GitHub blocks the PR.
+// Only a new post of a final result closes the unfinished checks beside it; until then they may block the PR.
 const leavesUnfinished = (posted, { result }) => posted.hasUnfinished && result !== 'pending';
 
 const unread = (what, error) => ({ kind: 'result-unread', what: `${what}: ${quote(error.message)}`, why: UNREAD_WHY, next: RERUN_STEP });

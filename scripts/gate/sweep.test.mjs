@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { loadConfig } from '../lib/config.mjs';
@@ -12,7 +12,9 @@ import { run } from './sweep.mjs';
 
 const ROOT = fileURLToPath(new URL('../../', import.meta.url));
 const textOf = (file) => readFileSync(new URL(`../../${file}`, import.meta.url), 'utf8').replaceAll('\r\n', '\n');
-const config = await loadConfig({ root: ROOT });
+const shipped = await loadConfig({ root: ROOT });
+// A project has no required checks in its config until it switches Gate on.
+const config = shipped.checks.required.length > 0 ? shipped : { ...shipped, checks: { required: ['scripts'] } };
 const { pulls: PULLS, answers } = JSON.parse(textOf('scripts/ci/fixtures/gate-sweep.json'));
 const REPO = '/repos/wimdotgg/groundwork';
 const env = { GITHUB_ACTIONS: 'true', GITHUB_REPOSITORY: 'wimdotgg/groundwork', GITHUB_SERVER_URL: 'https://github.com', GITHUB_RUN_ID: '99', GITHUB_RUN_ATTEMPT: '1',
@@ -52,7 +54,7 @@ function gitHub({ change = {}, routes = {}, checks: before = PENDING, lastEdited
 
 async function start(name, world, extra) {
   let [log, output] = ['', ''];
-  const code = await run(name, { env: { ...env, ...extra }, stdout: (text) => { log += text; }, appendFile: async (_file, text) => { output += text; },
+  const code = await run(name, { config, env: { ...env, ...extra }, stdout: (text) => { log += text; }, appendFile: async (_file, text) => { output += text; },
     createClient: (options) => createClient({ ...options, fetchImpl: world.fetchImpl }),
     evaluators: { findCleanUpdates: async () => ({ from: [], stop: { commit: MAIN, reason: 'an ordinary commit' } }) } });
   assert.equal(code, 0);
@@ -74,10 +76,14 @@ function assertOnlyObserves(worlds) {
   }
 }
 
+const KEEPER_ENVIRONMENT = { repos: 'all', reviewers: [], prevent_self_review: false, can_admins_bypass: true,
+  deployment_refs: [{ name: 'main', type: 'branch' }], secrets: ['KEEPER_APP_KEY'], variables: ['KEEPER_APP_CLIENT_ID'] };
+
 test('settings.json declares the keeper environment for main only, and GATE_MODE neither there nor as drift', async () => {
   const { settings, ...desired } = await loadDesiredState({ root: ROOT });
-  assert.deepEqual(settings.environments.main, { repos: 'control', reviewers: [], prevent_self_review: false, can_admins_bypass: true,
-    deployment_refs: [{ name: 'main', type: 'branch' }], secrets: ['KEEPER_APP_KEY'], variables: ['KEEPER_APP_CLIENT_ID'] });
+  // An updated project declares it only when it switches Gate on.
+  const isProject = existsSync(new URL('../../.github/groundwork/kit-version.txt', import.meta.url));
+  assert.deepEqual(settings.environments.main ?? (isProject ? KEEPER_ENVIRONMENT : undefined), KEEPER_ENVIRONMENT);
   const rows = compareStates({ settings, ...desired }, { variables: { readable: true, value: [{ name: 'GATE_MODE', value: 'shadow' }] } },
     { repoKind: 'control', config, signals: { kitInstalled: true } });
   assert.deepEqual([rows.some(({ section }) => section === 'variables'), /GATE_MODE/.test(JSON.stringify([settings, rows]))], [true, false]);
@@ -292,22 +298,23 @@ function below(text, header) {
 }
 const entries = (text, header) => below(text, header).split('\n').map((line) => line.trim());
 
-test('the sweep starts hourly or by hand, on the default branch with a mode set, and shares the group of a judged event', () => {
-  assert.deepEqual(entries(SWEEP, 'on:'), ['schedule:', "- cron: '17 * * * *'", 'workflow_dispatch:']);
+test('the sweep starts hourly, by hand or after a run of Gate, on the default branch with a mode set, and shares the group of a judged event', () => {
+  const triggers = entries(SWEEP, 'on:').filter((line) => !line.startsWith('#')).map((line) => line.split(' #')[0]);
+  assert.deepEqual(triggers, ['schedule:', "- cron: '2,17,32,47 * * * *'", 'workflow_dispatch:', 'workflow_run:', 'workflows: [gate]', 'types: [completed]']);
   const [plan, sweep] = ['  plan:', '  sweep:'].map((header) => below(SWEEP, header));
-  assert.match(plan, /^ {4}if: github\.event_name == 'schedule' \|\| github\.ref_name == github\.event\.repository\.default_branch$/m);
+  assert.match(plan, /^ {4}if: vars\.GATE_MODE != '' && \(github\.event_name == 'schedule' \|\| github\.ref_name == github\.event\.repository\.default_branch\)$/m);
   assert.deepEqual(entries(plan, '    permissions:'), ['contents: read', 'pull-requests: read']);
   assert.ok(plan.includes(below(GATE, '  judge:').match(/ {4}steps:\n[^]*?(?= {6}- id: judge)/)[0]), 'plan checks out and sets up as gate.yml does');
-  assert.match(sweep, /^ {4}if: needs\.plan\.outputs\.heads != ''$/m);
+  assert.match(sweep, /^ {4}if: needs\.plan\.outputs\.heads != '' && github\.event_name != 'workflow_run'$/m);
   const judged = GATE.match(/^ {2}group: (.*)$/m)[1].replace(/\$\{\{ github\S+ \}\}/, 'SHA').replace(/\$\{\{ contains\(.*&& '(\w+)' \|\|.*\}\}/, '$1');
   assert.deepEqual(entries(sweep, '    concurrency:'), [`group: ${judged.replace('SHA', '${{ matrix.head.sha }}')}`, 'cancel-in-progress: false']);
   assert.deepEqual(entries(sweep, '    permissions:'), [...new Set(['  judge:', '  post:'].flatMap((job) => entries(below(CALLED, job), '    permissions:')))]);
 });
 
-test('only post can use the keeper key: the caller passes that one secret by name', () => {
+test('of plan and sweep only post can use the keeper key: the caller passes that one secret by name', () => {
   const passed = 'KEEPER_APP_KEY: ${{ secrets.KEEPER_APP_KEY }}';
   assert.deepEqual(entries(SWEEP, '    secrets:'), [passed]);
-  assert.doesNotMatch(SWEEP.replace(passed, ''), /KEEPER|inherit|environment:|secrets\./);
+  for (const job of ['  plan:', '  sweep:']) assert.doesNotMatch(below(SWEEP, job).replace(passed, ''), /KEEPER|inherit|environment:|secrets\./);
   assert.deepEqual(entries(CALLED, '    secrets:'), ['KEEPER_APP_KEY: { required: true }']);
   assert.doesNotMatch(below(CALLED, '  judge:'), /KEEPER|secrets|environment:/);
   for (const text of [SWEEP, CALLED]) assert.match(text, /^permissions: \{\}$/m);
@@ -323,5 +330,5 @@ test('judge and post are those of gate.yml apart from the listed replacements, a
   for (const header of Object.keys(replacements)) assert.equal(below(CALLED, header), replaced(header));
   assert.deepEqual(CALLED.split('\njobs:\n')[1].match(/^ {2}\w+:$/gm), Object.keys(replacements));
   const scripts = [...`${SWEEP}${CALLED}`.matchAll(/\brun: *(.*)$/gm)].map((match) => match[1]).join();
-  assert.equal(scripts, 'node scripts/gate/sweep.mjs plan,node scripts/gate/sweep.mjs judge,node scripts/gate/sweep.mjs post');
+  assert.equal(scripts, ['sweep.mjs plan', 'sweep.mjs drift', 'lanes.mjs choose', 'lanes.mjs act', 'sweep.mjs judge', 'sweep.mjs post'].map((command) => `node scripts/gate/${command}`).join());
 });

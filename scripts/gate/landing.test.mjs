@@ -6,7 +6,7 @@ import { lintClose } from '../agent/plan-lint.mjs';
 import { assertVoice } from './assert-voice.mjs';
 import { NEW_HEAD_STEP, RERUN_STEP } from './guidance.mjs';
 
-const TEMPLATE = readFileSync(new URL('../../.github/pull_request_template.md', import.meta.url), 'utf8')
+const TEMPLATE = readFileSync(new URL('../../.github/groundwork/templates/pull-request.md', import.meta.url), 'utf8')
   .replace(/\r\n/g, '\n');
 const PR_URL = 'https://github.com/o/r/pull/9';
 const HEADING = '## Release notes';
@@ -174,7 +174,6 @@ test('AC1, AC3: an unreadable or incomplete fact refuses and names it', () => {
     [{ descendants: [task(1, { subIssueCount: null })] }, /sub-issue count of #1\.$/],
     [{ epicBody: null }, /body of #10/],
     [{ pr: { body: null } }, /the PR body/],
-    [{ template: null }, /PR template/],
   ];
   for (const [facts, what] of cases) {
     const result = evaluate(facts);
@@ -182,6 +181,9 @@ test('AC1, AC3: an unreadable or incomplete fact refuses and names it', () => {
     assert.match(result.failures[0].what, what);
     assert.equal(result.failures[0].next, RERUN_STEP);
   }
+  const [{ what, next }] = evaluate({ template: null }).failures;
+  assert.match(what, /\.github\/groundwork\/templates\/pull-request\.md/);
+  assert.ok(next.startsWith('Restore ') && next.endsWith(RERUN_STEP), next);
 });
 
 test('a missing or malformed URL falls back to the PR, and without a PR URL the caller is told', () => {

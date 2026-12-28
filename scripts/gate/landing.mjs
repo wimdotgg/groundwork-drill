@@ -12,6 +12,9 @@ const NAME = 'landing';
 const COMPLETED = 'completed';
 const RELEASE_NOTES = 'Release notes';
 const URL_TEXT = /^https:\/\/\S+$/;
+const PR_TEMPLATE = '.github/groundwork/templates/pull-request.md';
+const RESTORE_TEMPLATE_STEP = thenRerun(`Restore \`${PR_TEMPLATE}\` on the default branch through a PR of its own, which Gate can pass. `
+  + 'A kit update brings it in the same merge as the scripts.');
 // Anywhere on the line, since comments or instructions may come first; a backtick marks a prose mention.
 const RAW_HEADING = /(?<![`#])##[ \t]+Release notes\b/i;
 const SECTION_HEADING = /^##[ \t]+Release notes[ \t]*(?:\([^()]*\))?[ \t]*$/;
@@ -174,7 +177,7 @@ function releaseNotesFailures({ pr, prUrl, template }) {
   const heading = views.findIndex(({ line }) => RAW_HEADING.test(line));
   const live = parseSections(pr.body).byName[RELEASE_NOTES] !== undefined;
   if (heading === -1 && !live) return [];
-  if (typeof template !== 'string') return [unreadable('the PR template', prUrl)];
+  if (typeof template !== 'string') return [unreadable(PR_TEMPLATE, prUrl, RESTORE_TEMPLATE_STEP)];
   const { index, inSection } = findHiddenLine(views, new Set(template.split('\n').map((line) => line.trim()).filter(isCommentLine)));
   if (index === -1 && live && inSection) return [];
   const at = index === -1 ? heading : index;

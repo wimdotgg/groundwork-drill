@@ -423,10 +423,29 @@ function report({ number, json }, outcome) {
   if (!ok) process.stderr.write(`${outcome.reason}\n`);
 }
 
+async function readTemplate(root, { name, use }) {
+  const file = `.github/groundwork/templates/${name}`;
+  try {
+    return await readFile(path.join(root, file), 'utf8');
+  } catch (error) {
+    throw new GitHubError(`claim: cannot read ${file} (${error.code}), so nothing was written; claim fills ${use} from it. `
+      + "Next: merge the PR's base branch into this checkout; if the file is missing there too, restore it with a kit update "
+      + "or from groundwork's release in .github/groundwork/kit-version.txt, then rerun claim");
+  }
+}
+
+// The PR body comes from our copy: a project may keep its own template at GitHub's path, which claim cannot fill.
+export async function loadTemplates(root) {
+  return {
+    claimComment: await readTemplate(root, { name: 'claim-comment.md', use: 'its comments' }),
+    pullRequest: await readTemplate(root, { name: 'pull-request.md', use: 'the PR body' }),
+  };
+}
+
 async function main(argv, env) {
   const cli = parseCli(argv, env);
   const root = repoRoot(import.meta.url);
-  const templatesDir = path.join(root, '.github');
+  const templates = await loadTemplates(root);
   const client = createClient({ env });
   const repo = env.GITHUB_REPOSITORY ? repoFromEnv(env) : await currentRepo();
   const config = await loadConfig({ root });
@@ -439,10 +458,7 @@ async function main(argv, env) {
     number: cli.number,
     session: cli.session,
     agent: cli.agent,
-    templates: {
-      claimComment: await readFile(path.join(templatesDir, 'groundwork', 'templates', 'claim-comment.md'), 'utf8'),
-      pullRequest: await readFile(path.join(templatesDir, 'pull_request_template.md'), 'utf8'),
-    },
+    templates,
     now,
     adoption,
     findUnmetReadiness: async (number) => unmetReadiness(await loadIssueFacts(client, { ...repo, number }, { config, adoption }), { config, now }),

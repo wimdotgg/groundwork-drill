@@ -109,3 +109,12 @@ test('C4 treats any other actor difference as ordinary drift', () => {
     assert.ok(line.endsWith('| differ |'), line);
   }
 });
+
+test('#425 AC2, AC6: a name that no file declares is "not ours" without its value, and a twin of a declared name is drift', () => {
+  const label = { name: 'bug', color: 'cc0000', description: '' };
+  const live = { labels: { readable: true, value: [label, { ...label, name: 'Bug' }, { ...label, name: 'theirs' }] }, variables: { readable: true, value: [{ name: 'THEIRS', value: 'their-value' }] } };
+  const { details } = evaluate({ eventName: 'pull_request', touched: true, repoKind: 'control', loadError: null, signals: {}, baseSettings: {}, desired: { settings: {}, labels: [label], rulesets: [] }, live }, config);
+  for (const line of ['labels | theirs', 'variables | THEIRS']) assert.ok(details.includes(`\n| ${line} |  |  | not ours |`), details);
+  assert.match(details, /^\| labels \| Bug \| "one of each name; the owner decides which one stays" \| "Bug" \| differ \|$/m);
+  assert.doesNotMatch(details, /their-value|\| extra \|/);
+});
