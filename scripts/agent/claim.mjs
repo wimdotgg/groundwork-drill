@@ -198,7 +198,8 @@ const labelNames = (pull) => (pull.labels ?? []).map((label) => (typeof label ==
 
 const FOOTER_TEXT = /Agent: \S+ · session (?:(?!<!--)\S)+/;
 function withoutFooter(line) {
-  if (FOOTER_TEXT.test(line)) return line.replace(FOOTER_TEXT, '');
+  const footer = FOOTER_TEXT.exec(line);
+  if (footer) return line.slice(0, footer.index) + line.slice(footer.index + footer[0].length);
   return FOOTER_TEXT.test(stripCommentsAndFences(line)) ? '' : null;
 }
 

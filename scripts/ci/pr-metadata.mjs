@@ -847,7 +847,7 @@ function landingMessageErrors(pr) {
   if (/Release-As|BREAKING(?:-| )CHANGE/i.test(`${pr.title}\n${notes}`)) errors.push('Landing title or Release notes contains a release footer; remove Release-As and BREAKING CHANGE text. Use bullets like `- Added the lane board.`; declare a breaking change with `!` in the landing title, not in the notes');
   if (COMMIT_MARKERS.test(`${pr.title}\n${pr.body}`)) errors.push('Landing title or body contains commit override or nested-commit markers; remove them everywhere, comments included');
   const message = landingSquashMessage(pr);
-  const closingText = `${message.subject}\n${message.body}`.replace(/[`~]|<!--|-->/g, ' ').replace(/\s+/g, ' ').replace(/\bGH-(\d+)\b/gi, '#$1');
+  const closingText = `${message.subject}\n${message.body}`.replace(/[`~]|<!--|--!?>/g, ' ').replace(/\s+/g, ' ').replace(/\bGH-(\d+)\b/gi, '#$1');
   if (findClosingRefs(closingText).length > 0) errors.push('Landing title or Release notes contains a closing keyword; remove it so the squash on main cannot close the Epic or another issue');
   return errors;
 }

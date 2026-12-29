@@ -362,7 +362,7 @@ test('#609 AC1, AC4 the drill merges, reviews and makes no PR of a worker, and t
 test('#609 AC3 a merged PR counts only alone, passed by Gate, with one file and the exact text', async () => {
   const text = (sha, message, files = COMMITS[sha].files) => ({ commits: { ...COMMITS, [sha]: { commit: { message }, files } } });
   const failures = [[/#11 is merged, but the text on main is `"chore: y \(#11\)"` and not `"chore: x \(#11\)"`/, text(READY, 'chore: y (#11)')],
-    ...['body', `body\n\n${CO}`, `${CO}\nbody`, CO.replace('\n', '\nbody\n')].map((rest) => [/the text on main is .*body/, text(READY, `chore: x (#11)\n\n${rest}`)]),
+    ...['body', `body\n\n${CO}`, `${CO}\nbody`, CO.replaceAll('\n', '\nbody\n')].map((rest) => [/the text on main is .*body/, text(READY, `chore: x (#11)\n\n${rest}`)]),
     [/the text on main is .*chore: y/, text(READY, `chore: y (#11)\n\n${CO}`)], [/the text on main is .*not .*Removed the file/, text(REMOVAL, `chore: x (#12)\n\n${CO}`)], [/#12 is merged, but the text on main is `"chore: x \(#12\)"` and not .*Removed the file/, text(REMOVAL, 'chore: x (#12)')],
     [/the list of files is `"added groundwork-drill\.txt, modified x"`/, text(READY, 'chore: x (#11)', [...COMMITS[READY].files, { filename: 'x', status: 'modified' }])],
     [/the list of files is `"added /, text(REMOVAL, COMMITS[REMOVAL].commit.message, COMMITS[READY].files)],
