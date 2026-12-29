@@ -792,8 +792,8 @@ test('takeover rewrites readable bodies and repairs hidden-footer refusals end t
     assert.equal(outcome.exitCode, EXIT_ERROR, name);
     assert.deepEqual(mutationKeys(first.calls), [], name);
     const closer = kind === 'comment' ? '-->' : 'the closing fence';
-    assert.match(outcome.reason, new RegExp(`PR #12.*unclosed ${kind} starting on body line ${line}.*close it with `), name);
-    assert.ok(outcome.reason.includes(`close it with ${closer}`), name);
+    assert.match(outcome.reason, new RegExp(`PR #12.*unclosed ${kind} starting on body line ${line} `), name);
+    assert.ok(outcome.reason.includes(`would hide the new footer; close it with ${closer} directly after the text it belongs to`), name);
     assert.ok(outcome.reason.includes('node scripts/agent/token.mjs exec -- gh pr view 12 --json body --jq .body'), name);
     assert.ok(outcome.reason.includes('node scripts/agent/token.mjs exec -- gh pr edit 12 --body-file <file>'), name);
     assert.ok(outcome.reason.endsWith('then rerun claim'), name);

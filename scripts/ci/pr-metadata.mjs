@@ -450,7 +450,7 @@ function tablePairs(text) {
 }
 
 function cleanUpdateText(text) {
-  return String(text ?? '').replace(/\r\n?/g, '\n').replace(LINK_SYNTAX, '$1').replace(HTML_TAG, ' ');
+  return String(text ?? '').replace(/\r\n?/g, '\n').replace(LINK_SYNTAX, '$1').split(HTML_TAG).join(' ');
 }
 
 function structuralUpdateType(title, body) {
@@ -684,7 +684,7 @@ function acceptanceCriteria(issue) {
 
 // Text that is left of a table cell once markup and invisible characters are gone.
 function visibleText(cell) {
-  return cell.replace(HTML_TAG, '').replace(HTML_ENTITY, '').replace(HIDDEN_CHARACTERS, '').trim();
+  return cell.split(HTML_TAG).join('').replace(HTML_ENTITY, '').replace(HIDDEN_CHARACTERS, '').trim();
 }
 
 function isSubstantiveEvidence(cell) {

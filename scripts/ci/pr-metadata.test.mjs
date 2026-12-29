@@ -484,7 +484,7 @@ test('landing Release notes ignore outside comments and footer groundwork marker
 test('landing squash rejects closing keywords after backticks are removed', () => {
   for (const [title, note] of [['docs: update `Closes #3`', ''], ['docs: update Epic', '`Closes #3`'], ['docs: update Epic', 'closes GH-3'],
     ['docs: land <!-- closes #3 -->', ''], ['docs: land <!<!---- closes #3 --->->', ''], ['docs: update Epic', 'This closes\n#3'],
-    ['docs: update Epic', '~~Closes~~ #3']]) {
+    ['docs: update Epic', '~~Closes~~ #3'], ['docs: update Epic', 'Closes --!> #3'], ['docs: update Epic', 'Closes <!----!> #3']]) {
     const input = pair('landing'); Object.assign(input.facts.pr, { title, body: `Epic: #3\n## Release notes\n${note}` });
     assert.match(evaluate(input.facts, config).errors.join('\n'), /closing keyword.*remove.*main.*close/);
   }
