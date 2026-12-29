@@ -38,7 +38,9 @@ export const check = (conclusion, extra = {}) => ({
   __typename: 'CheckRun', databaseId: 1, name: 'Check', status: 'COMPLETED', conclusion, completedAt: ago(90), summary: '',
   checkSuite: { app: { databaseId: 7 } }, ...extra,
 });
-export const SWEEP_RUNS = `GET ${BASE}/actions/workflows/gate-sweep.yml/runs?branch=main&event=schedule&per_page=100`;
+const sweepRunsBy = (event) => `GET ${BASE}/actions/workflows/gate-sweep.yml/runs?branch=main&event=${event}&per_page=100`;
+export const SWEEP_RUNS = sweepRunsBy('schedule');
+export const SWEEPS_BY_HAND = sweepRunsBy('workflow_dispatch');
 export const sweepRun = (hours, conclusion, status = 'completed') => ({ created_at: ago(hours), status, conclusion, html_url: `${HTML}/actions/runs/1` });
 const isRun = (result) => result.__typename === 'CheckRun';
 const runStatesOf = (checks) => checks.filter(isRun).map(({ status, conclusion }) => (status === 'COMPLETED' ? conclusion : status));
@@ -62,6 +64,10 @@ export const OWNER_WAIT = evaluateApprovals({
 
 export const RULES = ok([{ type: 'deletion' }, { type: 'required_status_checks', parameters: {
   strict_required_status_checks_policy: true, required_status_checks: [{ context: 'Check', integration_id: 7 }] } }]);
+/** GraphQL names no App for a check of a private one; REST does. */
+export const hiddenCheck = (conclusion, extra = {}) => check(conclusion, { checkSuite: { app: null }, ...extra });
+export const checkRunsOf = (number) => `GET ${BASE}/commits/${headOf(number)}/check-runs?check_name=Check&per_page=100`;
+export const postedBy = (...apps) => ok({ check_runs: apps.map((id, index) => ({ id: index + 1, app: id ? { id } : null })) });
 export const activityOf = (head) => `GET ${BASE}/activity?per_page=1&ref=${encodeURIComponent(`refs/heads/${head}`)}`;
 
 /** `details` overrides one alias of the detail query (p13, b13, i10, h12); `routes` one REST route. */
@@ -74,6 +80,7 @@ export function fixture({ issues = [], pulls = [], branches = [], details = {}, 
     [`GET ${BASE}/pulls?per_page=100&state=open`]: ok([]),
     [`GET ${BASE}/actions/runs?per_page=100&status=waiting`]: ok({ workflow_runs: [] }),
     [`GET ${BASE}/git/matching-refs/heads/issue/?per_page=100`]: ok([]),
+    [SWEEPS_BY_HAND]: ok({ workflow_runs: [] }),
     [`GET ${BASE}/rules/branches/main?per_page=100`]: RULES,
     [`GET ${BASE}/rules/branches/epic%2F9?per_page=100`]: RULES,
     ...Object.fromEntries(pulls.map(({ headRefName }) => [activityOf(headRefName), ok([{ timestamp: ago(80) }])])), ...routes,
@@ -96,5 +103,6 @@ export const everyKind = () => ({
     draft(111, 'issue/11', { comments: nodes(comment(50, 'x', AGENT)) }),
   ],
   branches: [branch(12, 40)],
-  details: { p113: checked([check('SUCCESS'), check('FAILURE', { databaseId: 2 })], { mergeable: 'CONFLICTING' }), b113: behind },
+  details: { p113: checked([check('SUCCESS'), check('FAILURE', { databaseId: 2 })], { mergeable: 'CONFLICTING' }), b113: behind, p114: checked([hiddenCheck('SUCCESS')]) },
+  routes: { [checkRunsOf(114)]: postedBy(7) },
 });

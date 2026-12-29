@@ -1,17 +1,19 @@
 # Adopting an existing repository
 
-Three steps: **Look** reads and reports, **install** adds groundwork's files in one pull request, **On** makes the rules binding. What exists stays as it is unless you decide otherwise for that item. The contract is spec 14.5. Placeholders follow [setup.md](setup.md), whose Part 1 comes first; `<account>/<repo>` is the repository to adopt, in an organization or on a personal account. If `<account>` is not the organization of Part 1, only Look works for now: how the Apps get there is settled in #419 ([setup.md](setup.md#existing-repositories), step 1).
+Three steps: **Look** reads and reports, **install** adds groundwork's files in one pull request, **On** makes the rules binding. What exists stays as it is unless you decide otherwise for that item. The contract is spec 14.5. Placeholders follow [setup.md](setup.md), whose Part 1 comes first; `<account>/<repo>` is the repository to adopt, in an organization or on a personal account. On any account other than the organization of Part 1 the Apps have to be public first, or the account needs a pair of its own ([setup.md](setup.md#existing-repositories), step 1).
 
-**On is not available yet**: its drill has not passed on a live project (#419). Until then the repository stays unadopted: the installed files are there, but no rule enforces them. The older in-place conversion, which replaces rulesets and labels, is described [at the end](#the-older-way-bootstrap-with-adopt); do not use it for a repository whose settings you want to keep.
+A repository counts as adopted only when the drill of On has passed. Look and the install enforce nothing; the rules bind from the import on, and the drill proves them. All three steps have run once from start to end, on a fresh personal repository, on 2026-12-29: [log](overhaul/log.md), "stage 6A closing".
+
+**Which projects still use the admin runner:** every project made by `bootstrap`, and every repository converted with `adopt: true` ([the older way](#the-older-way-bootstrap-with-adopt), which replaces rulesets and labels). They keep it until Stage 6D (#346). A repository adopted by the three steps here never needs it.
 
 ## Look
 
-- **Agent:** runs `node scripts/agent/token.mjs exec -- node scripts/look.mjs <account>/<repo>`. It only reads and can be repeated at any time. On a personal account, which has no issue types, it adds one `--type-label LABEL=Type` for each type that a label stands for, such as `--type-label type:maintenance=Chore`.
+- **Agent:** runs `node scripts/agent/token.mjs exec -- node scripts/look.mjs <account>/<repo>`. It only reads and can be repeated at any time. On a personal account, which has only the types Task, Bug and Feature, it adds one `--type-label LABEL=Type` for each type that a label stands for, such as `--type-label type:maintenance=Chore`.
 - **Owner:** reads the first line. `BLOCKED` names what stops On, each with its next step. `NOT PROVEN` means no blocker, but fields that Look could not read; today that is the best result. Follow the `NEXT` of every line under `unreadable`: most name a page for you to check, some name work for the agent.
 - **Owner:** also checks what Look does not read: who may bypass the existing rulesets, classic branch protection, and the environments.
 - **Verify:** the report lists every open issue, open pull request, label, ruleset, workflow and tag. A second run prints the same text.
 
-Common blockers: the repository is private, the default branch is not `main`, a repository-level secret exists (Look names it, never its value), a push to `main` deploys, releases do not go through a pull request, or a ruleset has the name of one of ours. They do not stop the install.
+Common blockers: the repository is private, the default branch is not `main`, a repository-level secret exists (GitHub refuses that list to the agent App, so you read the page that Look names), a push to `main` deploys, releases do not go through a pull request, or a ruleset has the name of one of ours. They do not stop the install.
 
 ## Install
 
@@ -37,6 +39,8 @@ Common blockers: the repository is private, the default branch is not `main`, a 
 A PR template you `keep` is what people get on GitHub's page. Agents' PRs use ours, `.github/groundwork/templates/pull-request.md`. To ask agents your own questions, add them to that file and list it in `.github/groundwork/kept-files.json`, so kit updates leave it alone.
 
 - **Agent:** runs the same command again for the preview, with `--label` for each label the project's own checks want, then once more with `--write`. That opens one pull request from `issue/<N>`.
+- **Agent:** adds a second commit to that pull request for what the project's own checks need; not every project needs all of it. A format, lint or test command that covers all files has to skip groundwork's files, or the install itself fails it. Each required check of the project also has to run for pull requests into `epic/*`, because Gate waits for it there too. A check of the project on the text, labels or issues of pull requests has to leave those of the agent App and the release App to Gate.
+- **Agent:** names the project's real test in `checks.required` of `.github/groundwork/config.json`, in the same commit. The install leaves that list out, and Gate refuses every pull request without it. Later it needs a pull request of its own with your approval.
 - **Owner:** reads the pull request: files with a decision, files added, workflows that start after the merge, what Look found and could not read. Merge it under the rules the repository has now; groundwork never merges it.
 - **Verify:** the project's rulesets, labels and settings are unchanged, and so is every issue but the setup issue, which the merge closes. Way back: revert this one pull request.
 
@@ -71,15 +75,15 @@ The contact page still shows the old phone number.
 - The parent stays. If #103 hangs under #90 and no Epic stands above it, #103 is a standalone task and still hangs under #90.
 - A native issue type wins. Without one, a label counts that `issueTypeLabels` names exactly, such as `type:maintenance` for `Chore`; two such labels are refused.
 
-## On (not available yet)
+## On
 
-`gw on` (#416, #604) and the drill (#605, #609, #615) are built, but the drill has not passed on a live project yet (#419). Do not import the rulesets before that, because only the drill proves them. The rule in the first row of the table of open pull requests below works already.
+The order matters: rules that require Gate before it has passed a pull request there would stop every merge.
 
 - **Owner:** the steps under "Existing repositories" in [setup.md](setup.md#existing-repositories): both Apps, the keeper key in an environment that only `main` can use, and `GATE_MODE`.
 - **Agent:** once Gate has passed one pull request, runs `node scripts/gw.mjs on <account>/<repo>`. It writes the rulesets as files, named `groundwork-main` and so on, and lists the labels of ours that are missing; `--create-labels` adds them.
-- **Owner:** imports the files under Settings, Rules, Rulesets. Your own rulesets stay.
-- **Agent:** runs the drill at once, `node scripts/gw.mjs drill <account>/<repo>`, with each `--name` that `gw on` got. It takes several runs. It proves that a forbidden merge and a forbidden tag are refused, that a missing or forged Gate does not count, that Epic branches can be created, and that the squash text is right.
-- **Owner:** if the drill fails, Settings, Rules, Rulesets: set each ruleset that its way back names to **Disabled**, and no other. The repository is not On; repair, then run Look again.
+- **Owner:** imports the files under Settings, Rules, Rulesets, and reads each bypass list before **Create**: only `groundwork-release-tag-creation` has an entry, the release App. Your own rulesets stay.
+- **Agent:** runs the drill at once, `node scripts/gw.mjs drill <account>/<repo>`, with each `--name` that `gw on` got. It takes several runs, as described below the table, and each run first reads the live rules and that the agent App can bypass no branch ruleset of On. It proves that a forbidden merge and a forbidden tag are refused, that a missing or forged Gate does not count, that Epic branches can be created, and that the squash text is right.
+- **Owner:** if the drill fails, Settings, Rules, Rulesets: set each ruleset that its way back names to **Disabled**, and no other. The repository is not On, and your own rulesets go on protecting it. The agent repairs the cause and runs Look and `gw on` again; you set the rulesets back to **Active** when it asks for that, and the drill starts over.
 - **Agent:** only after the drill has printed `passed`, handles each pull request that is older than the adoption (`adoptedAt` in `adoption.json`), one at a time. Gate may judge them earlier, but nobody takes them on before that:
 
 | Open pull request | What happens |
@@ -94,7 +98,7 @@ The contact page still shows the old phone number.
 Every run prints which of the six steps are proven and what comes next. Rerun it until its last line says `passed`; until then it exits 1. The owner leaves `GATE_SWEEP_LANES` unset until then, because a lane may merge or update the pull requests of the drill before their proof is made. After `passed` they switch the lanes on, one at a time.
 
 1. The first run makes two drill issues, and a rerun a minute later tries to merge a commit whose Gate is a forged commit status. The drill closes that pull request itself.
-2. A worker claims the first issue in a clone of the project. The last commit of its pull request has `[skip actions]` in the message. Mark it ready and rerun the drill, which tries to merge it without a Gate result. Leave it alone until the hourly sweep has answered, then rerun.
+2. A worker claims the first issue in a clone of the project. The last commit of its pull request has `[skip actions]` in the message. Mark it ready and rerun the drill, which tries to merge it without a Gate result. Leave it alone for 30 minutes, then start the sweep with `node scripts/agent/token.mjs exec -- gh workflow run gate-sweep.yml`, because the scheduled one can take hours. When it has finished, rerun the drill.
 3. Once step 5 is proven, the worker pushes an ordinary empty commit. The review comes from a second top-level session on the same machine with its own session ID, started with `Review the open groundwork PRs`. Merge with the command that the drill prints.
 4. The second issue removes the file again, with Release notes and the same kind of review. Rerun the drill.
 

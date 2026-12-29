@@ -17,7 +17,7 @@ flowchart TD
   D --> C[Checkpoints, checks and advisory review]
   C --> R[Ready for review]
   R -->|main with protected paths| PP{{Owner approves}}:::gate
-  PP --> Q[Merge queue]
+  PP --> Q[Merge on green Gate]
   R -->|main without protected paths| Q
   R -->|epic/E child| CM[Green checks; squash]
   CM --> CH[release --merged: close task and hand over]
@@ -76,7 +76,7 @@ Planner and reviewer sessions use two more scripts, driven by the `groundwork-pl
 |---|---|---|
 | Planner | `plan-lint N [--post]` | Lints the epic's plan and prints lane width; `--post` creates or updates the one report comment. `plan-lint.yml` posts it on epic events too |
 | Planner | `plan-lint N --close` | Checks the epic against the close list (4.5) before you close it; writes nothing |
-| Reviewer | `review-queue` | Ready PRs targeting the repository default branch with no review from the agent account on the current head, and Dependabot PRs to that branch. A review counts with a `Reviewer:` line first or last, on the current head. It does not exclude your own session |
+| Reviewer | `review-queue` | Ready PRs to the default branch, Dependabot included, whose second-agent review does not count under Gate's rule, and reviewed Dependabot minor and patch PRs to enqueue. A review counts with a `Reviewer:` line first or last, on the current head or before clean base updates that Gate recomputed. Release PRs and PRs into `epic/E` are absent. It does not exclude your own session |
 
 Sections: planning [6.2](spec.md), worker loop [6.3](spec.md), PR contract [7](spec.md), CI [8](spec.md), rulesets [9](spec.md), releases [11](spec.md).
 
@@ -90,7 +90,9 @@ Sections: planning [6.2](spec.md), worker loop [6.3](spec.md), PR contract [7](s
 - Approve each production deploy (the `production` environment, 10.1). A failed smoke rolls back to the previous release and the run still fails; the release notes carry the deploy record.
 - Approve kit updates: `kit-update` PRs touch `.github/`, so they need your approval. An update that would delete kit files is refused until the project has finished its own switch to Gate ("Gate in a project" in [setup](setup.md)); after that, `--allow-deletions` lets it delete the listed files (`kit-update.mjs` in [13.1](spec.md)).
 
-Other PRs to `main` merge on green checks through the queue. Children into `epic/E` merge on green checks alone, with review threads resolved.
+Other PRs to `main` merge on a green Gate. Children into `epic/E` merge on green checks alone, with review threads resolved.
+
+**Without a session,** once its lane is named, the sweep brings an approved green PR up to date and merges it, syncs and merges an approved landing, opens the Chore issue of a Dependabot PR and merges it, and publishes an approved release. **Left to a session or to you:** every review and approval, a conflict (one comment says `say: continue #N`), a red or missing check, an open review thread, and a full sweep by hand where no event starts one, for example for a PR in conflict.
 
 Gate, one check that will replace `Check`, `PR metadata` and `pr-size`, is built, was drilled in the drill repository ([#396](https://github.com/wimdotgg/groundwork/issues/396)) and is off here. It judges only when the repository variable `GATE_MODE` is `shadow` or `active`; in `shadow` it reports and can neither allow nor block a merge. No session sets that variable: you switch Gate on in [#389](https://github.com/wimdotgg/groundwork/issues/389), after the landing [#426](https://github.com/wimdotgg/groundwork/issues/426), along the [runbook](overhaul/cutover-gate.md). [#397](https://github.com/wimdotgg/groundwork/issues/397) then removes the three old jobs and the protected-label automation. The project's own checks stay: Gate reads their names from `checks.required` and passes only when each has passed.
 
@@ -98,7 +100,9 @@ When Gate refuses a PR, its comment says what is wrong and the next step. When i
 
 ## Your inbox
 
-`node scripts/agent/token.mjs exec -- node scripts/human/inbox.mjs` lists what waits for you: epics to accept, `needs-decision` issues, PRs on protected paths awaiting your approval, the release PR, pending `production` and `admin` approvals, alert issues, orphaned claims. `--json` prints the sections. A section the App cannot read prints `unreadable` (403 or 404). It prints links; you act in the browser.
+`node scripts/gw.mjs status` tells any session what can continue, what died and what waits for you, with the age and the next step of each item ([6.9](spec.md)).
+
+`node scripts/agent/token.mjs exec -- node scripts/human/inbox.mjs` lists only what waits for you: Epics whose plan needs a step, `needs-decision` issues, PRs on protected paths awaiting your approval, the release PR, pending `production` and `admin` approvals, alert issues, orphaned claims. `--json` prints the sections. A section the App cannot read prints `unreadable` (403 or 404). It prints links; you act in the browser.
 
 ## Admin tiers
 

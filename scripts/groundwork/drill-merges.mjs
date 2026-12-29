@@ -255,6 +255,8 @@ async function drillMissingSignal(facts) {
 }
 
 const plain = (text) => text.replace(/\r\n?/g, '\n').trim();
+/** The wanted text when GitHub only added empty or Co-authored-by lines below it, as `isMessage` in gate/lanes.mjs has it; else the text itself. */
+const sameOr = (text, wanted) => (text.startsWith(wanted) && /^(?:\n(?:co-authored-by: [^\n]*)?)*$/i.test(text.slice(wanted.length)) ? wanted : text);
 
 /** What is missing or wrong about the one merged PR of a drill issue, or null. */
 async function mergeProblem(facts, { issue, status, hasNotes, next }) {
@@ -271,9 +273,10 @@ async function mergeProblem(facts, { issue, status, hasNotes, next }) {
   const rulesets = await gateRulesets(facts);
   const { data } = await client.request('GET', apiPath(`${base}/commits/{sha}`, { sha: pull.merge_commit_sha }));
   const [{ commit, files }] = requireItems([data], isCommit, 'commit');
+  const wantedText = plain(hasNotes ? `${message.subject}\n\n${message.body}` : message.subject);
   const pairs = [[TITLES.pass, (await gateResult(facts, pull.head.sha))?.title ?? 'no result', 'the newest Gate result'],
     [`${status} ${DRILL_FILE}`, files.map((file) => `${file.status} ${file.filename}`).join(', '), 'the list of files'],
-    [plain(hasNotes ? `${message.subject}\n\n${message.body}` : message.subject), plain(commit.message), 'the text on main']];
+    [wantedText, sameOr(plain(commit.message), wantedText), 'the text on main']];
   const [wanted, found, where] = pairs.find(([left, right]) => left !== right) ?? [];
   return where ? broken({ ...repeat, what: `PR #${pull.number} is merged, but ${where} is ${said(found)} and not ${said(wanted)}` }, rulesets) : null;
 }

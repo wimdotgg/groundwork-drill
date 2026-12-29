@@ -300,7 +300,7 @@ const entries = (text, header) => below(text, header).split('\n').map((line) => 
 
 test('the sweep starts hourly, by hand or after a run of Gate, on the default branch with a mode set, and shares the group of a judged event', () => {
   const triggers = entries(SWEEP, 'on:').filter((line) => !line.startsWith('#')).map((line) => line.split(' #')[0]);
-  assert.deepEqual(triggers, ['schedule:', "- cron: '2,17,32,47 * * * *'", 'workflow_dispatch:', 'workflow_run:', 'workflows: [gate]', 'types: [completed]']);
+  assert.deepEqual(triggers, ['schedule:', "- cron: '17 * * * *'", 'workflow_dispatch:', 'workflow_run:', 'workflows: [gate]', 'types: [completed]']);
   const [plan, sweep] = ['  plan:', '  sweep:'].map((header) => below(SWEEP, header));
   assert.match(plan, /^ {4}if: vars\.GATE_MODE != '' && \(github\.event_name == 'schedule' \|\| github\.ref_name == github\.event\.repository\.default_branch\)$/m);
   assert.deepEqual(entries(plan, '    permissions:'), ['contents: read', 'pull-requests: read']);

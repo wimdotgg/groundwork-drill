@@ -7,7 +7,7 @@ import { IssueTypeError, countedBody, deriveStatus, epicPlanOf, loadIssueFacts, 
 import { requireGateFolder } from '../lib/gate-folder.mjs';
 import { findClosingRefs, parseSections, stripCommentsAndFences } from '../lib/markdown.mjs';
 import { isTrustedAuthor, normalizeLabel, resolveActor, sameLogin, untrustedBlock, validLabels } from '../lib/trust.mjs';
-import { WRAPPER, isStale } from './dead-work.mjs';
+import { WRAPPER } from './dead-work.mjs';
 import { hoursSince, readOverview } from './work-facts.mjs';
 import '../agent/token.mjs'; // exits on an unsupported Node before the script runs
 
@@ -35,7 +35,12 @@ const EMPTY_INBOX = 'inbox empty: nothing waits on you';
 const SWEEP = 'gate-sweep.yml';
 const SHADOW_GATE = 'Gate (shadow)';
 const NEXT_PREFIX = 'NEXT: ';
-const NO_RESULT = 'no result; wait for the next hourly gate-sweep run, which posts the cause and the repair step';
+// A sweep that a finished Gate starts (`workflow_run`) judges no head again, so it does not show that the full sweep works.
+const FULL_SWEEP_EVENTS = ['schedule', 'workflow_dispatch'];
+// GitHub starts an hourly schedule many hours late, so a shorter limit would report a sweep that works.
+const SWEEP_LIMIT_HOURS = 24;
+const START_SWEEP = `${WRAPPER} gh workflow run ${SWEEP} --ref main`;
+const NO_RESULT = `No result. A full sweep posts the cause and the repair step. Start one: \`${START_SWEEP}\`.`;
 const UNFINISHED = '; an older Gate check is unfinished and may block the PR; if the PR stays blocked, a new commit frees it';
 const MAX_LINE_LENGTH = 200;
 export const UNREACHABLE = 'github-unreachable';
@@ -59,43 +64,50 @@ export const plainLine = (line) => [...line.replace(/\s+/g, ' ').replace(/[\p{Cc
 // Only 403 and 404 mean "this token cannot read it"; any other failure is a real error and stops the run.
 const isUnreadable = (error) => error instanceof GitHubError && UNREADABLE_STATUSES.includes(error.status);
 
+const isOverdue = (run, { now }) => hoursSince(run.created_at, now) >= SWEEP_LIMIT_HOURS;
+
 function cancelledProblem(runs, source) {
   const oldest = runs.at(-1);
-  if (!oldest) return 'no scheduled run exists';
-  return isStale(oldest.created_at, source) ? `every scheduled run of the last ${hoursSince(oldest.created_at, source.now)}h was cancelled: ${runs[0].html_url}` : null;
+  if (!oldest) return 'no full sweep has run';
+  return isOverdue(oldest, source) ? `every full sweep of the last ${hoursSince(oldest.created_at, source.now)}h was cancelled: ${runs[0].html_url}` : null;
 }
 
 function sweepProblem(run, source) {
-  if (run.status === 'completed' && run.conclusion !== 'success') return `the newest scheduled run ended in ${run.conclusion}: ${run.html_url}`;
-  return isStale(run.created_at, source) ? `the newest scheduled run is ${hoursSince(run.created_at, source.now)}h old: ${run.html_url}` : null;
+  if (run.status === 'completed' && run.conclusion !== 'success') return `the newest full sweep ended in ${run.conclusion}: ${run.html_url}`;
+  return isOverdue(run, source) ? `the newest full sweep is ${hoursSince(run.created_at, source.now)}h old: ${run.html_url}` : null;
+}
+
+async function readFullSweeps({ client, repoRef }, branch) {
+  const path = apiPath(`${REPO_PATH}/actions/workflows/${SWEEP}/runs`, repoRef);
+  const answers = await Promise.all(FULL_SWEEP_EVENTS.map((event) => client.request('GET', path, { query: { branch, event, per_page: 100 } })));
+  return answers.flatMap(({ data }) => data.workflow_runs).sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at));
 }
 
 async function readSweep(source) {
   const { defaultBranch, hasSweep } = await source.overview();
   if (!hasSweep) return { problem: null, isGateOn: false };
-  const query = { branch: defaultBranch, event: 'schedule', per_page: 100 };
   try {
-    const { data } = await source.client.request('GET', apiPath(`${REPO_PATH}/actions/workflows/${SWEEP}/runs`, source.repoRef), { query });
+    const runs = await readFullSweeps(source, defaultBranch);
     // GitHub cancels a waiting sweep job when an event judgement of the same head replaces it, so that says nothing about the sweep.
-    const run = data.workflow_runs.find(({ conclusion }) => conclusion !== 'cancelled');
-    if (!run) return { problem: cancelledProblem(data.workflow_runs, source), isGateOn: false };
+    const run = runs.find(({ conclusion }) => conclusion !== 'cancelled');
+    if (!run) return { problem: cancelledProblem(runs, source), isGateOn: false };
     // A sweep is skipped while GATE_MODE is unset: Gate is off, not broken.
     const isGateOn = run.conclusion !== 'skipped';
     return { problem: isGateOn ? sweepProblem(run, source) : null, isGateOn };
   } catch (error) {
     if (!isUnreadable(error)) throw error;
-    return { problem: `the scheduled runs are unreadable (${error.message})`, isGateOn: false };
+    return { problem: `the full sweeps are unreadable (${error.message})`, isGateOn: false };
   }
 }
 
 export async function sweepNotices(source) {
   const { problem } = await source.sweep();
-  const next = `inspect .github/workflows/${SWEEP}: ${WRAPPER} gh run list --workflow ${SWEEP} --event schedule`;
+  const next = `Inspect .github/workflows/${SWEEP} and its newest run, then start a full sweep: \`${START_SWEEP}\`.`;
   return problem ? [{ kind: 'sweep-down', message: `${SWEEP}: ${problem}`, next, by: 'agent' }] : [];
 }
 
 export function unreachableNotice(reason) {
-  const next = 'check the network and https://www.githubstatus.com, then rerun node scripts/gw.mjs status';
+  const next = 'Check the network and https://www.githubstatus.com, then rerun `node scripts/gw.mjs status`.';
   return { kind: UNREACHABLE, message: reason, next, by: 'agent' };
 }
 

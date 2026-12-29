@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { AGENT, BASE, FLAG, HTML, NOW, OWNER_WAIT, RELEASED, activityOf, ago, behind, branch, check, checked, comment, config, draft, everyKind, fixture,
-  RULES, headOf, issue, landing, nodes, ok, pull, question, repoRef, review } from './fixtures/status-world.mjs';
+import { AGENT, BASE, FLAG, HTML, NOW, OWNER_WAIT, RELEASED, activityOf, ago, behind, branch, check, checkRunsOf, checked, comment, config, draft, everyKind, fixture,
+  RULES, headOf, hiddenCheck, issue, landing, nodes, ok, pull, question, repoRef, review } from './fixtures/status-world.mjs';
 import { arrange, deadWorkRows, surveyWork } from './dead-work.mjs';
 import { hoursSince, readDetails, readOverview } from './work-facts.mjs';
 
@@ -9,9 +9,9 @@ const W = 'node scripts/agent/token.mjs exec --';
 const CLAIM = (number) => `${W} node scripts/agent/claim.mjs ${number} --session SESSION_ID --agent MODEL/HARNESS`;
 const RESUME = (number) => `${W} node scripts/agent/resume.mjs ${number} --session SESSION_ID`;
 
-async function rowsOf(world) {
+async function rowsOf(world, settings = config) {
   const { client } = fixture(world);
-  const source = { client, repoRef, config, now: NOW };
+  const source = { client, repoRef, config: settings, now: NOW };
   const survey = surveyWork({ openIssues: world.issues ?? [], overview: await readOverview(source) }, source);
   const rows = await deadWorkRows({ ...survey, details: await readDetails(source, survey) }, source);
   return arrange(rows, new Set());
@@ -37,6 +37,21 @@ test('#403 AC1: lists the five kinds in order, each with age, evidence and next 
   const { subject, subjectKind, urls } = rows[0];
   assert.deepEqual(subject, { number: 111, title: 'pull 111', html_url: `${HTML}/pull/111`, user: { login: `${AGENT.login}[bot]` } });
   assert.deepEqual([subjectKind, rows[1].subjectKind, urls], ['pull-request', 'issue', [`${HTML}/pull/111`, `${HTML}/issues/11`]]);
+});
+
+test('#408: a required check whose App cannot be read says so and asks for no repair', async () => {
+  const world = everyKind();
+  const unread = { p114: checked([hiddenCheck('SUCCESS')]), p19: checked([hiddenCheck('SUCCESS')]) };
+  const routes = { [checkRunsOf(114)]: { status: 403, data: {} }, [checkRunsOf(19)]: { status: 403, data: {} } };
+  const rows = await rowsOf({ ...world, details: { ...world.details, ...unread }, routes });
+  const found = rows.filter(({ number }) => [114, 19].includes(number)).map(({ kind, evidence, next }) => [kind, evidence, next]);
+  const next = (number) => `the App of a required check could not be read, so nothing is known to be broken: ${W} gh pr checks ${number}`;
+  assert.deepEqual(found, [
+    ['stalled-pr', 'session s114; could not read who posted: Check', next(114)],
+    ['approved-landing', 'session s19; could not read who posted: Check', next(19)],
+  ]);
+  const young = { issues: [issue(14)], pulls: [pull(114, 'issue/14', { createdAt: ago(2) })], details: { p114: checked([hiddenCheck('SUCCESS', { completedAt: ago(2) })]) }, routes };
+  assert.deepEqual(await rowsOf(young, { ...config, staleHours: 1 }), [], 'waits for the lease like every stalled PR');
 });
 
 test('#403 AC1: a landing that is behind syncs and a red one is repaired', async () => {

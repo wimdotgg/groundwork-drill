@@ -358,7 +358,8 @@ async function remoteWithSync(t) {
   return { root, head: git('rev-parse HEAD') };
 }
 
-test('#590 AC4: Gate itself, without a stub, passes the sync PR that the lane opened for an Epic, and the next run merges it', async (t) => {
+/** The lane has opened its sync PR for an Epic, and `judge` judges it with Gate itself, without a stub. */
+async function openedSync(t) {
   const { root, head } = await remoteWithSync(t);
   const world = gitHub();
   await sweep(world);
@@ -378,6 +379,26 @@ test('#590 AC4: Gate itself, without a stub, passes the sync PR that the lane op
   world.answer = (key) => (['GET issues/9/parent', 'GET git/ref/heads/issue/9'].includes(key) ? status(404) : answers[key] && gives(answers[key]));
   const judge = (live, context) => (live.number === 3 ? { result: 'pass' } : judgePull({ ...context, repoUrl: `https://github.com/${OWN}`, config: { ...context.config, legacyEpics: [9] },
     env: { ...context.env, GITHUB_SERVER_URL: root } }, { live, openPulls: context.openPulls }));
+  return { world, judge, opened, head, answers };
+}
+
+test('#590 AC4: Gate itself, without a stub, passes the sync PR that the lane opened for an Epic, and the next run merges it', async (t) => {
+  const { world, judge } = await openedSync(t);
   const { code, log } = await sweep(world, { judge });
   assert.deepEqual([code, written(world).at(-1)], [0, 'PUT pulls/17/merge'], log);
+});
+
+test('#419 a sync PR that changes no file is merged when its tree is that of its merge base, and then the lane is done', async (t) => {
+  for (const [tree, expected] of [[ROOT, [...MADE, 'PUT pulls/17/merge']], [MAIN, MADE]]) {
+    const { world, judge, opened, head, answers } = await openedSync(t);
+    Object.assign(opened, { changed_files: 0, base: { ref: 'epic/9', sha: EPIC } });
+    Object.assign(answers, { 'GET pulls/17/files': [], [`GET compare/${EPIC}...${head}`]: { merge_base_commit: { sha: EPIC } },
+      [`GET git/commits/${EPIC}`]: { sha: EPIC, tree: { sha: ROOT } }, [`GET git/commits/${head}`]: { sha: head, tree: { sha: tree } } });
+    const { code, log } = await sweep(world, { judge });
+    assert.deepEqual([code, written(world)], [0, expected], log);
+    // GitHub moves the landing with its branch; this fake does not.
+    world.pulls[0].head.sha = world.refs['epic/9'];
+    for (let run = 0; run < 2; run += 1) await sweep(world, { judge });
+    assert.deepEqual(written(world), expected);
+  }
 });

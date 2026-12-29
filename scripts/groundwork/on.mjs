@@ -45,6 +45,9 @@ export function chooseNames(kits, pairs) {
   return names;
 }
 
+/** The names in the project of the kit rulesets for branches. */
+export const branchNamesOf = (rulesets, chosen) => rulesets.filter(({ target }) => target === 'branch').map(({ name }) => chosen.get(name));
+
 /** Only a name of this run with the prefix of On may be disabled: any other is not known to be On's, so its ruleset stays on. */
 export function splitByOn(names, chosen) {
   const isOn = (name) => hasOnPrefix(name) && [...chosen.values()].some((other) => isSameName(other, name));
@@ -135,9 +138,9 @@ function writeRulesets(folder, { kits, files }) {
 }
 
 /** Only the drill proves the rules, so what speaks against them here is told and does not stop the run. */
-async function liveRulesRow({ client, config, target }) {
+async function liveRulesRow({ client, config, target, branchNames }) {
   try {
-    await requireOnRules({ client, base: `/repos/${target}`, keeperId: await lookupAppId(KEEPER_KEY, { client, config }) });
+    await requireOnRules({ client, base: `/repos/${target}`, keeperId: await lookupAppId(KEEPER_KEY, { client, config }), branchNames });
     return 'they hold for the agent App';
   } catch (error) {
     return `not proven: ${quote(error.message)}`;
@@ -185,7 +188,7 @@ export async function planOn({ target, names, createLabels }, { client, root }) 
   if (createLabels) await createMissingLabels({ client, org: owner, repo: name, labels: desired.labels });
 
   const files = rulesets.filter((ruleset) => !taken.has(ruleset.name)).map((ruleset) => ({ kit: ruleset.name, ruleset: { ...ruleset, name: chosen.get(ruleset.name) } }));
-  const liveRules = files.length > 0 ? [] : section('live rules of main and the release tags', [await liveRulesRow({ client, config, target })]);
+  const liveRules = files.length > 0 ? [] : section('live rules of main and the release tags', [await liveRulesRow({ client, config, target, branchNames: branchNamesOf(rulesets, chosen) })]);
   const written = writeRulesets(path.join(root, '.artifacts/on', owner, name), { kits, files });
   return { text: [
     ...section('ruleset files', written),

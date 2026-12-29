@@ -36,7 +36,7 @@ function newestDecisions(reviews, owner) {
 }
 
 function approveStep(prUrl, headSha) {
-  return `Ask the owner to open ${prUrl}/files and submit Review changes, Approve, on head ${quote(headSha)}.`;
+  return `Ask the owner to open ${prUrl}/files and choose Submit review, Approve, Submit review on head ${quote(headSha)}.`;
 }
 
 /** Why an owner decision does not count for the head, or null when it does. Exception lines count under the same condition. */

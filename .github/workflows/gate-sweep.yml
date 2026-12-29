@@ -2,7 +2,7 @@ name: gate-sweep
 
 on:
   schedule:
-    - cron: '2,17,32,47 * * * *'
+    - cron: '17 * * * *'
   workflow_dispatch:
   # An approval, finished checks and a push to `main` all end in a run of Gate. Nothing of that run is read, however it ended:
   # a filter here would not help, because a run that does nothing still takes the waiting place of one that would.
@@ -67,7 +67,7 @@ jobs:
       - id: keeper
         uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
         with:
-          client-id: Iv23liaJleQs0W1ikljd
+          client-id: ${{ vars.KEEPER_APP_CLIENT_ID }}
           private-key: ${{ secrets.KEEPER_APP_KEY }}
           permission-actions: read
           permission-contents: read
@@ -167,7 +167,7 @@ jobs:
       - id: keeper
         uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
         with:
-          client-id: Iv23liaJleQs0W1ikljd
+          client-id: ${{ vars.KEEPER_APP_CLIENT_ID }}
           private-key: ${{ secrets.KEEPER_APP_KEY }}
           permission-contents: write
           permission-pull-requests: write

@@ -12,17 +12,18 @@ const gateRule = (check = {}, strict = true) => ({ type: 'required_status_checks
 const pullRule = (...methods) => ({ type: 'pull_request', ruleset_id: 3, parameters: { required_approving_review_count: 0, allowed_merge_methods: methods } });
 const tagRuleset = (change = {}) => ({ id: 1, name: HOSTILE, target: 'tag', source_type: 'Repository', source: 'acme/shop', enforcement: 'active',
   conditions: { ref_name: { exclude: [], include: ['refs/tags/v*'] } }, rules: [{ type: 'creation' }], current_user_can_bypass: 'never', ...change });
+const branchRuleset = (change = {}) => ({ id: 10, name: 'groundwork-main', target: 'branch', enforcement: 'active', current_user_can_bypass: 'never', ...change });
 const refNames = (include, exclude) => ({ conditions: { ref_name: { include, exclude } } });
 const GOOD_MAIN = [{ type: 'deletion', ruleset_id: 3, ruleset_source: 'acme/shop', ruleset_source_type: 'Repository' }, gateRule(), pullRule('squash')];
 const ok = (data) => ({ status: 200, data });
 const withPart = (answer, [key, ...rest], value) => Object.assign(structuredClone(answer), { [key]: rest.length > 0 ? withPart(answer[key], rest, value) : value });
 
-/** `answers` replaces single routes. Only the details of tag rulesets are there, so reading another one fails. */
-function check({ main = GOOD_MAIN, rulesets = [tagRuleset()], answers = {} } = {}) {
-  const details = rulesets.filter(({ target }) => target === 'tag').map((ruleset) => [`GET ${BASE}/rulesets/${ruleset.id}`, ok(ruleset)]);
-  const summaries = rulesets.map(({ conditions, rules, current_user_can_bypass, ...summary }) => summary);
+/** `answers` replaces single routes. Only the details of tag rulesets and of `branches` are there, so reading another one fails. */
+function check({ main = GOOD_MAIN, rulesets = [tagRuleset()], branches = [branchRuleset()], answers = {} } = {}) {
+  const details = [...rulesets.filter(({ target }) => target === 'tag'), ...branches].map((ruleset) => [`GET ${BASE}/rulesets/${ruleset.id}`, ok(ruleset)]);
+  const summaries = [...branches, ...rulesets].map(({ conditions, rules, current_user_can_bypass, ...summary }) => summary);
   const client = createFixtureClient({ [MAIN]: ok(main), [LIST]: ok(summaries), ...Object.fromEntries(details), ...answers });
-  return requireOnRules({ client, base: BASE, keeperId: KEEPER });
+  return requireOnRules({ client, base: BASE, keeperId: KEEPER, branchNames: ['groundwork-main'] });
 }
 
 describe('live rules of On', () => {
@@ -50,6 +51,18 @@ describe('live rules of On', () => {
     for (const bypass of ['always', 'exempt', 'unknown', undefined])
       await assert.rejects(check({ rulesets: [tagRuleset({ id: 8, current_user_can_bypass: bypass }), tagRuleset({ id: 9, rules: [{ type: 'deletion' }] })] }),
         /cannot create refs\/tags\/v\*; run this as the agent App, take it off the bypass list of ruleset 8, or import the rulesets/);
+  });
+
+  test('#419 a branch ruleset of On counts only when it is active and GitHub says that the agent App can never bypass it', async () => {
+    await check({ branches: [branchRuleset({ name: 'Groundwork-Main' })] });
+    const loose = [...['always', 'pull_requests_only', 'exempt', 'unknown', '', null, undefined].map((bypass) => ({ current_user_can_bypass: bypass })),
+      { enforcement: 'evaluate' }, { enforcement: 'disabled' }, { target: 'tag' }, { name: 'main' }];
+    const refused = /^Error: it is not proven that ruleset groundwork-main binds the agent App; run this as the agent App/;
+    for (const branches of [[], ...loose.map((change) => [branchRuleset(change)]), [branchRuleset(), branchRuleset({ id: 11, current_user_can_bypass: 'always' })]])
+      await assert.rejects(check({ branches }), refused, JSON.stringify(branches));
+    const route = `GET ${BASE}/rulesets/10`;
+    for (const data of [null, {}, [branchRuleset()], ...[{ id: 9 }, { target: 'tag' }, { target: undefined }, { name: 'main' }, { name: 7 }].map(branchRuleset)]) await assert.rejects(check({ answers: { [route]: ok(data) } }), refused);
+    await assert.rejects(check({ answers: { [route]: { status: 403, data: { message: 'no' } } } }), { name: 'GitHubError', status: 403 });
   });
 
   test('every part that the check relies on refuses when it is missing, of a wrong type or unknown, alone and beside good rules', async () => {

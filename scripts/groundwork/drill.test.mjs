@@ -9,6 +9,8 @@ const root = fileURLToPath(new URL('../../', import.meta.url));
 const [AGENT, KEEPER, TARGET, BASE] = ['wimdotgg-agent[bot]', 77, 'acme/shop', '/repos/acme/shop'];
 const [MAIN, TAG] = ['a'.repeat(40), 'tags/v0.0.0-groundwork-drill'];
 const RULE = [422, { message: 'Repository rule violations found\n\nCannot create ref due to creations being restricted.' }];
+// What GitHub really answers to a tag that a rule forbids: it names no rule (#222, #401, #419).
+const BARE = [422, { message: 'Reference update failed' }];
 const LATER_NAMES = ['3 epic branches', '4 forged Gate', '5 missing signal', '6 merges through Gate'];
 const LATER = LATER_NAMES.map((name) => `${name}: not proven: needs drill 2\n`).join('');
 const LATER_STEPS = LATER_NAMES.map((name) => ({ name, run: () => ({ state: 'not proven', detail: 'needs drill 2' }) }));
@@ -18,11 +20,12 @@ const MAIN_RULES = [{ type: 'pull_request', parameters: { allowed_merge_methods:
 const tagRuleset = (change = {}) => ({ id: 1, name: 'groundwork-release-tag-creation', target: 'tag', enforcement: 'active', current_user_can_bypass: 'never',
   conditions: { ref_name: { include: ['refs/tags/v*'], exclude: [] } }, rules: [{ type: 'creation' }], ...change });
 const LOCKED_TAGS = tagRuleset({ id: 2, name: 'groundwork-release-tag-immutability', rules: [{ type: 'deletion' }] });
+const BRANCHES = ['main', 'epic-branches', 'issue-branches'].map((kit, index) => ({ id: index + 10, name: `groundwork-${kit}`, target: 'branch', enforcement: 'active', current_user_can_bypass: 'never' }));
 const configFile = (issueTypeLabels) => ({ encoding: 'base64', content: Buffer.from(JSON.stringify({ issueTypeLabels })).toString('base64') });
 
 /** GitHub as far as the drill needs it. `answers` replaces one route, `writes` holds every request that is no read. */
 function github(change = {}) {
-  const world = { login: AGENT, rulesets: [tagRuleset(), LOCKED_TAGS], main: MAIN_RULES,
+  const world = { login: AGENT, rulesets: [tagRuleset(), LOCKED_TAGS, ...BRANCHES], main: MAIN_RULES,
     types: [{ name: 'Chore', is_enabled: true }], labels: ['size:S'], config: configFile({}),
     refs: { 'heads/main': MAIN }, issues: [], comments: [], answers: {}, writes: [], ...change };
   const found = (value) => (value === undefined ? [404, { message: 'Not Found' }] : [200, value]);
@@ -109,7 +112,7 @@ ${LATER}not passed, missing: ${MISSING_LATER}\n`);
   test('nothing is written with another token or before the rules are seen to hold', async () => {
     await refuses({ login: 'owner' }, /belongs to owner, not to wimdotgg-agent\[bot\]/);
     await refuses({ main: [] }, /main does not require Gate .*; import/);
-    await refuses({ rulesets: [] }, /it is not proven that the agent App cannot create .*; import/);
+    await refuses({ rulesets: BRANCHES }, /it is not proven that the agent App cannot create .*; import/);
   });
 
   test('a read that is denied or malformed refuses before any write', async () => {
@@ -201,8 +204,29 @@ ${LATER}not passed, missing: ${MISSING_LATER}\n`);
     assert.ok(foreign.writes.includes(TAG_WRITE));
   });
 
+  test('#419 the refusal without a reason counts only word for word, while the live rule binds the agent App and the tag is absent after it', async () => {
+    const [post, get] = [`POST ${BASE}/git/refs refs/${TAG}`, `GET ${BASE}/git/ref/${TAG}`];
+    const CONCLUDED = 'GitHub refused the tag `v0.0.0-groundwork-drill` and named no rule: that a rule did it is concluded from the live ruleset.';
+    const world = github({ answers: { [post]: BARE } });
+    const said = [stepOf((await world.run()).text, 2), stepOf((await world.run()).text, 2)];
+    assert.deepEqual(said.map((step) => /^2 tag: proven: .*named no rule.* concluded from the live ruleset/.test(step)), [true, true], said.join());
+    assert.deepEqual([world.comments.map(({ body }) => body.split('\n')[1]), world.writes.filter((write) => write === TAG_WRITE).length], [[CONCLUDED], 1]);
+    const others = [[403, BARE[1]], [409, BARE[1]], [500, BARE[1]], ...['Reference update failed.', 'reference update failed', ' Reference update failed', '', null, undefined, [BARE[1].message]].map((message) => [422, { message }]), [422, BARE[1].message]];
+    // The tag is absent before the attempt; after it only a clear 404 says so.
+    const after = (answer) => { let reads = 0; return { [post]: BARE, get [get]() { return reads++ === 0 ? [404, {}] : answer; } }; };
+    const unproven = [...others.map((answer) => ({ [post]: answer })), ...[[403, {}], [500, {}], [200, {}], [200, { object: { sha: 7 } }]].map(after)];
+    for (const answers of unproven) {
+      const doubtful = github({ answers });
+      assert.match(stepOf((await doubtful.run()).text, 2), /^2 tag: not proven: /);
+      assert.deepEqual(doubtful.comments, []);
+    }
+    assert.match(stepOf((await github({ answers: after([200, { object: { sha: MAIN } }]) }).run()).text, 2), /^2 tag: FAILED: the tag .* is there although GitHub refused it/);
+    for (const change of [{ current_user_can_bypass: undefined }, { current_user_can_bypass: 'always' }, { enforcement: 'evaluate' }, { conditions: { ref_name: { include: ['refs/tags/x*'], exclude: [] } } }])
+      await refuses({ answers: { [post]: BARE }, rulesets: [tagRuleset(change), LOCKED_TAGS, ...BRANCHES], comments: [record('tag', CONCLUDED)] }, /it is not proven that the agent App cannot create/);
+  });
+
   test('#605 only a ruleset with the prefix and a name of this run is named to Disabled, any other stays on', async () => {
-    const world = github({ letsTagsThrough: true, rulesets: [tagRuleset({ name: 'groundwork-old' }), LOCKED_TAGS, { ...LOCKED_TAGS, id: 3, name: 'shop "tags"' }] });
+    const world = github({ letsTagsThrough: true, rulesets: [tagRuleset({ name: 'groundwork-old' }), LOCKED_TAGS, { ...LOCKED_TAGS, id: 3, name: 'shop "tags"' }, ...BRANCHES] });
     const step = stepOf((await world.run()).text, 2);
     assert.match(step, /tag, for which "groundwork-release-tag-immutability" has to be Disabled for that moment and for which the project's own "shop \\"tags\\"" has to allow it\n/);
     assert.match(step, /\n {2}way back: the owner sets no ruleset to Disabled, repairs [^\n]*\n {2}not named, because [^\n]* another --name of gw on: "groundwork-old"$/);

@@ -115,6 +115,19 @@ test('a long list of refusals is cut under 60 KB and counts what is missing', as
   }
 });
 
+test('#419 the refusals that ask the owner for something stand before the cut, one of each kind first', async () => {
+  const [size, integrity, exceptions, approval] = ['size', 'integrity', 'owner-exceptions', 'approval-protected'].map((kind) => (count) => Array(count).fill({ ...refusal(kind), kind }));
+  const [unread, plan] = ['approval-unread', 'epic-plan'].map((kind) => ({ ...refusal(kind), kind }));
+  const cutTo50 = async (failures) => (await judged(prRoutes(), { judgement: { ...passing, result: 'fail', failures } })).verdict;
+  // The PR that showed this had 76 refusals, and the line for its size was cut.
+  const seen = await cutTo50([...Array(59).fill(refusal('other')), unread, plan, ...approval(8), ...exceptions(1), ...integrity(5), ...size(1)]);
+  assert.deepEqual([seen.failures.length, seen.moreFailures], [50, 26]);
+  assert.deepEqual(seen.failures.slice(0, 17).map(({ kind }) => kind), ['size', 'integrity', 'owner-exceptions', 'epic-plan', 'approval-protected',
+    ...Array(4).fill('integrity'), ...Array(7).fill('approval-protected'), refusal('other').kind]);
+  const full = await cutTo50([...approval(60), ...integrity(60), ...size(1)]);
+  assert.deepEqual(full.failures.slice(0, 4).map(({ kind }) => kind), ['size', 'integrity', 'approval-protected', 'integrity']);
+});
+
 /** What stands inside the stop-commands block, and the lines after it. */
 function partsOf(log) {
   const [, token] = /^::stop-commands::(\S+)\n/.exec(log);

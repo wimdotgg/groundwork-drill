@@ -1,38 +1,5 @@
 # Changelog
 
-## [0.13.0](https://github.com/wimdotgg/groundwork-drill/compare/v0.12.1...v0.13.0) (2026-12-29)
-
-
-### Features
-
-* **probes:** land the second note of Epic 110 ([#175](https://github.com/wimdotgg/groundwork-drill/issues/175)) ([ea5e7b0](https://github.com/wimdotgg/groundwork-drill/commit/ea5e7b0de7d0434f258f9db283912f3a0376a2d1))
-
-
-### Bug Fixes
-
-* **probes:** add the closing line of the lane drills ([#209](https://github.com/wimdotgg/groundwork-drill/issues/209)) ([1ca34e6](https://github.com/wimdotgg/groundwork-drill/commit/1ca34e6998a6b2fbdb56593a079136576aa93a2a))
-
-## [0.12.1](https://github.com/wimdotgg/groundwork-drill/compare/v0.12.0...v0.12.1) (2026-12-28)
-
-
-### Bug Fixes
-
-* **probes:** add the practice lines of the lane drills ([#150](https://github.com/wimdotgg/groundwork-drill/issues/150)) ([63226b3](https://github.com/wimdotgg/groundwork-drill/commit/63226b3ffac086fa6092aba71932cb78133c442d))
-
-## [0.12.0](https://github.com/wimdotgg/groundwork-drill/compare/v0.11.2...v0.12.0) (2026-12-27)
-
-
-### Features
-
-* **probes:** land the release probe Epic ([#124](https://github.com/wimdotgg/groundwork-drill/issues/124)) ([2b8ad46](https://github.com/wimdotgg/groundwork-drill/commit/2b8ad46f247abd2c85a0804fc99a170df37f4c7b))
-
-## [0.11.2](https://github.com/wimdotgg/groundwork-drill/compare/v0.11.1...v0.11.2) (2026-12-27)
-
-
-### Bug Fixes
-
-* **probes:** add the missing patch release note ([#111](https://github.com/wimdotgg/groundwork-drill/issues/111)) ([d982178](https://github.com/wimdotgg/groundwork-drill/commit/d9821787ef8c5d98aee890ab70cff8b38e9902b5))
-
 ## [0.11.1](https://github.com/wimdotgg/groundwork/compare/v0.11.0...v0.11.1) (2026-12-02)
 
 

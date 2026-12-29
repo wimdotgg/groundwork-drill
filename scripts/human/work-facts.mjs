@@ -6,6 +6,7 @@ const PASSING = ['SUCCESS', 'NEUTRAL', 'SKIPPED'];
 const FINISHED = [...PASSING, 'FAILURE', 'CANCELLED', 'TIMED_OUT', 'ACTION_REQUIRED', 'STARTUP_FAILURE', 'STALE', 'ERROR'];
 const OWNER_WAIT_LINE = 'WHAT: No current owner approval for ';
 const CUT_SUMMARY = /^\d+ (?:more refusals are not listed|blocks did not fit here; the job logs have them)\.$/;
+const UNREADABLE_STATUSES = [403, 404];
 const MS_PER_HOUR = 3_600_000;
 
 const OVERVIEW_QUERY = `query($owner: String!, $repo: String!, $pullCursor: String, $branchCursor: String) {
@@ -110,8 +111,30 @@ export function checksOf(number, details) {
 
 const newestBy = (results, valueOf) => results.toSorted((a, b) => valueOf(a) - valueOf(b)).at(-1);
 
-function newestResult({ context, integration_id: app }, results) {
-  const runs = results.filter((check) => check.name === context && (!app || check.checkSuite.app?.databaseId === app));
+async function checkRunsOf(name, sha, { client, repoRef }) {
+  const { data } = await client.request('GET', apiPath(`${REPO_PATH}/commits/{sha}/check-runs`, { ...repoRef, sha }),
+    { query: { check_name: name, per_page: 100 }, okStatuses: UNREADABLE_STATUSES });
+  return data.check_runs ?? [];
+}
+
+/** GraphQL hides a private App, so REST is asked, once per head and required name. @returns {Promise<Map<number, number>>} App by check run */
+export async function hiddenApps({ number, headRefOid }, details, { required, ...source }) {
+  const { results } = checksOf(number, details);
+  const isHidden = ({ context, integration_id: app }) => app && results.some((check) => check.name === context && !check.checkSuite.app);
+  const names = new Set(required.filter(isHidden).map(({ context }) => context));
+  const runs = await Promise.all([...names].map((name) => checkRunsOf(name, headRefOid, source)));
+  return new Map(runs.flat().filter(({ app }) => app).map(({ id, app }) => [id, app.id]));
+}
+
+const appOf = (check, apps) => check.checkSuite.app?.databaseId ?? apps.get(check.databaseId);
+
+/** A run that nobody names an App for, newer than every run of the required App, proves nothing in either direction. */
+function isUnread({ context, integration_id: app }, result, { results, apps }) {
+  return Boolean(app) && results.some((check) => check.name === context && !appOf(check, apps) && !(check.databaseId < result?.databaseId));
+}
+
+function newestResult({ context, integration_id: app }, { results, apps }) {
+  const runs = results.filter((check) => check.name === context && (!app || appOf(check, apps) === app));
   const run = newestBy(runs, ({ databaseId }) => databaseId);
   if (app) return run;
   const statuses = results.filter((check) => check.context === context);
@@ -128,14 +151,15 @@ function waitsForOwner(result) {
 
 /**
  * A PR that only waits for the owner has no problems and is not green either.
- * @returns {{ problems: string[], needsSync: boolean, isGreen: boolean }|null} null when it cannot tell whether a required check passed
+ * @returns {{ problems: string[], unread: string[], needsSync: boolean, isGreen: boolean }|null} null when it cannot tell whether a required check passed
  */
-export function judge(number, details, { required, isStrict }) {
+export function judge(number, details, { required, isStrict, apps = new Map() }) {
   const { results, isCut, isRunning } = checksOf(number, details);
   // A running check may still report, and past the first 100 there may be a newer result of any required check.
   if (isCut || isRunning) return null;
-  const unmet = required.map((entry) => ({ name: entry.context, result: newestResult(entry, results) }))
-    .filter(({ result }) => !result || !PASSING.includes(outcomeOf(result)));
+  const judged = required.map((entry) => ({ entry, name: entry.context, result: newestResult(entry, { results, apps }) }));
+  const [unnamed, named] = [true, false].map((wanted) => judged.filter(({ entry, result }) => isUnread(entry, result, { results, apps }) === wanted));
+  const unmet = named.filter(({ result }) => !result || !PASSING.includes(outcomeOf(result)));
   // A commit status does not say which App posted it, so it neither meets nor fails a rule that names one.
   if (unmet.some(({ name, result }) => !result && results.some(({ context }) => context === name))) return null;
   const failed = [...new Set(unmet.filter(({ result }) => !waitsForOwner(result)).map(({ name }) => name))];
@@ -144,5 +168,6 @@ export function judge(number, details, { required, isStrict }) {
     ...(isStrict && details[`b${number}`]?.compare?.behindBy > 0 ? ['behind'] : []),
   ];
   const problems = [...(failed.length > 0 ? [`failed checks: ${failed.join(', ')}`] : []), ...outdated];
-  return { problems, needsSync: outdated.length > 0, isGreen: unmet.length === 0 && problems.length === 0 };
+  const unread = unnamed.length > 0 ? [`could not read who posted: ${unnamed.map(({ name }) => name).join(', ')}`] : [];
+  return { problems, unread, needsSync: outdated.length > 0, isGreen: unmet.length + unread.length + problems.length === 0 };
 }

@@ -546,3 +546,23 @@ test('without our PR template an ordinary PR passes, and a landing with Release 
   assert.match(what, /\.github\/groundwork\/templates\/pull-request\.md/);
   assert.match(next, /^Restore `\.github\/groundwork\/templates\/pull-request\.md` on the default branch through a PR of its own.*kit update.*Re-run Gate/);
 });
+
+const commitAt = (sha, tree = BASE) => ok({ message: 'x', sha, tree: { sha: tree } });
+const emptied = (changes, world = mainRoutes) => ({ ...world(livePull({ changed_files: 0, ...changes })), ...mergeBase, [FILES]: ok([]),
+  [one(`git/commits/${HEAD}`)]: commitAt(HEAD), [one(`git/commits/${OTHER}`)]: commitAt(OTHER) });
+const DIFFERS = 'GitHub lists no changed file, although the tree of the head differs from the tree of its merge base: the changed files could not be read.';
+const UNPROVEN = 'GitHub lists no changed file, and whether the head has the same tree as its merge base could not be read.';
+
+test('#419 a PR that changes no file passes only when its tree is that of its merge base, and every other rule stands', async () => {
+  for (const routes of [emptied(), emptied({ base: { ref: 'epic/3', sha: BASE } }, childRoutes)]) assert.deepEqual(kinds(await judged(routes)), []);
+  const { failures } = await judged({ ...emptied(), [one(`git/commits/${OTHER}`)]: commitAt(OTHER, HEAD) });
+  assert.deepEqual(failures.map(({ kind, what }) => [kind, what]), [['size-unread', DIFFERS], ['integrity-unread', DIFFERS]]);
+  const broken = [HEAD, OTHER].flatMap((sha) => [undefined, ok({ message: 'x', sha }), commitAt(BASE)].map((answer) => ({ [one(`git/commits/${sha}`)]: answer })));
+  for (const change of [without(one(`compare/${BASE}...${HEAD}`)), ...broken]) {
+    const refused = await judged({ ...emptied(), ...change });
+    assert.ok(kinds(refused).includes('sameTree-unread'), String(kinds(refused)));
+    assert.equal(refused.failures.find(({ kind }) => kind === 'integrity-unread')?.what, UNPROVEN);
+  }
+  for (const [routes, kind] of [[{ ...emptied(), ...stale }, 'review-stale'], [{ ...emptied(), [JOBS]: jobs('completed', 'failure') }, 'check-failed'], [emptied({ title: 'feat: tidy notes' }), 'pr-title']]) assert.deepEqual(kinds(await judged(routes)), [kind]);
+  assert.match((await judged(emptied({ changed_files: 1 }))).failures.find(({ kind }) => kind === 'integrity-unread').what, /^The list of changed files is incomplete/);
+});

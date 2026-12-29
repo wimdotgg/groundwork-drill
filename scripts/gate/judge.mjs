@@ -195,7 +195,7 @@ async function evaluateAll(context, { subject, facts, evaluators }) {
   const below = landing ? await readDescendants(client, repo, landing.epic) : {};
   const shared = { prUrl, headSha, baseChangedAt: evidence.baseChangedAt };
   const reviews = { ...shared, reviews: evidence.reviews, agent, cleanBaseUpdateFrom: clean.from };
-  const counts = { changedFiles: evidence.changedFiles, pr: { number: live.number, headSha } };
+  const counts = { changedFiles: evidence.changedFiles, hasSameTree: evidence.hasSameTree, pr: { number: live.number, headSha } };
   const sizeFacts = () => ({ ...withGatePair(withoutUpdates(valueOf(collected.size), updates), { metadataFacts, judgeMetadata }),
     ...counts, files: evidence.files });
   const integrityFacts = () => {

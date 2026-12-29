@@ -129,11 +129,13 @@ function readable(facts) {
   return facts.eventName !== PULL_REQUEST_EVENT || isSha(facts.pr?.headSha);
 }
 
-// GitHub cuts a long file list off, and no fact says that a PR changes no file.
+// GitHub cuts a long file list off, and an empty one alone is no proof: only equal trees show that a PR changes no file.
 function unreadList(rule, facts) {
   if (facts.eventName !== PULL_REQUEST_EVENT || !rule.readsFiles(facts)) return null;
   if (facts.changedFiles !== facts.files.length) return 'The list of changed files is incomplete: the full list';
-  return facts.files.length === 0 ? UNREAD_FACTS : null;
+  if (facts.files.length > 0 || facts.hasSameTree === true) return null;
+  if (facts.hasSameTree === false) return 'GitHub lists no changed file, although the tree of the head differs from the tree of its merge base: the changed files';
+  return 'GitHub lists no changed file, and whether the head has the same tree as its merge base';
 }
 
 function evaluateGuarded(rule, facts, { config, exception, prUrl }) {

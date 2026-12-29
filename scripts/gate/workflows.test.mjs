@@ -91,7 +91,7 @@ test('only post names the keeper key or an environment, and its token writes onl
   assert.equal(count(GATE, 'environment:'), 1);
   assert.match(job('post'), /^ {4}environment: main$/m);
   assert.deepEqual(entries(stepsOf('post').find((step) => step.includes(APP_TOKEN)), '        with:'), [
-    'client-id: Iv23liaJleQs0W1ikljd', 'private-key: ${{ secrets.KEEPER_APP_KEY }}',
+    'client-id: ${{ vars.KEEPER_APP_CLIENT_ID }}', 'private-key: ${{ secrets.KEEPER_APP_KEY }}',
     'permission-checks: write', 'permission-pull-requests: write',
   ]);
 });

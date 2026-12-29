@@ -3,7 +3,7 @@ updates:
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
-      interval: "daily"
+      interval: "weekly"
     cooldown:
       default-days: 7
     groups:
@@ -18,13 +18,3 @@ updates:
     ignore:
       # kit-update owns the reusable-workflow SHA pins (spec 8.6).
       - dependency-name: "*/groundwork"
-  - package-ecosystem: "npm"
-    directories:
-      - "/docs/drill-408/deps/patch"
-      - "/docs/drill-408/deps/minor"
-    schedule:
-      interval: "daily"
-    labels:
-      - "dependencies"
-    commit-message:
-      prefix: "build"

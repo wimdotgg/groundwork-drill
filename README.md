@@ -35,8 +35,8 @@ To see what waits, run `node scripts/agent/token.mjs exec -- node scripts/gw.mjs
 
 ```text
 Notices
-  sweep-down: gate-sweep.yml: the newest scheduled run is 9h old: https://github.com/OWNER/REPO/actions/runs/1
-    next (agent): inspect .github/workflows/gate-sweep.yml: node scripts/agent/token.mjs exec -- gh run list --workflow gate-sweep.yml --event schedule
+  sweep-down: gate-sweep.yml: the newest full sweep is 30h old: https://github.com/OWNER/REPO/actions/runs/1
+    next (agent): Inspect .github/workflows/gate-sweep.yml and its newest run, then start a full sweep: `node scripts/agent/token.mjs exec -- gh workflow run gate-sweep.yml --ref main`.
 Answered (1)
   #41 feat: add export
     https://github.com/OWNER/REPO/issues/41

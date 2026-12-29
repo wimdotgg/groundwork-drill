@@ -34,9 +34,19 @@ async function requireMainRules({ client, base, keeperId }) {
   return new Set(rules.filter(({ type }) => type === CHECKS).flatMap(({ parameters }) => parameters.required_status_checks).map((check) => JSON.stringify([check.context, check.integration_id]))).size;
 }
 
+/** The refusals of an earlier run count only while the agent App cannot bypass the branch rulesets of On. */
+async function requireBound({ client, base, branchNames }, all) {
+  for (const name of branchNames) {
+    const isNamed = (item) => isRuleset(item) && item.target === 'branch' && item.name.toLowerCase() === name.toLowerCase();
+    const live = all.filter(isNamed);
+    const details = await Promise.all(live.map(({ id }) => client.request('GET', `${base}/rulesets/${id}`)));
+    const isBound = live.length > 0 && details.every(({ data }, index) => isNamed(data) && data.id === live[index].id && data.enforcement === 'active' && data.current_user_can_bypass === 'never');
+    if (!isBound) refuse(`it is not proven that ruleset ${name} binds the agent App`, `run this as the agent App with each --name that \`gw on\` got, set the ruleset to Active, take the App off its bypass list, or ${IMPORT_FIRST}`);
+  }
+}
+
 /** The tag rulesets with their rules, which the list leaves out. */
-async function readTagRulesets({ client, base }) {
-  const all = requireItems(await client.paginate(`${base}/rulesets`, { query: { includes_parents: true } }), isRuleset, 'rulesets');
+async function readTagRulesets({ client, base }, all) {
   return Promise.all(all.filter(({ target }) => target === 'tag').map(async ({ id }) => {
     const { data } = await client.request('GET', `${base}/rulesets/${id}`);
     return requireItems([data], (item) => isTagRuleset(item) && item.id === id, 'ruleset details')[0];
@@ -47,13 +57,15 @@ const coversReleaseTags = ({ enforcement, conditions: { ref_name: { include, exc
   enforcement === 'active' && exclude.length === 0 && include.some(isOneOf(...RELEASE_TAGS));
 
 /**
- * Refuses unless `main` takes only squashed pull requests that the keeper's Gate passed, and the agent App cannot create a release tag.
- * @param {{ client: import('../lib/github.mjs').GitHubClient, base: string, keeperId: number }} project `base` is /repos/OWNER/REPO
+ * Refuses unless `main` takes only squashed pull requests that the keeper's Gate passed, and the agent App can neither bypass a branch ruleset of On nor create a release tag.
+ * @param {{ client: import('../lib/github.mjs').GitHubClient, base: string, keeperId: number, branchNames: string[] }} project `base` is /repos/OWNER/REPO
  * @returns {Promise<{ checks: number, creation: string[], deletion: string[] }>} how many checks main requires; the rulesets that refuse to create or delete v* tags
  */
 export async function requireOnRules(project) {
   const checks = await requireMainRules(project);
-  const covering = (await readTagRulesets(project)).filter(coversReleaseTags);
+  const all = requireItems(await project.client.paginate(`${project.base}/rulesets`, { query: { includes_parents: true } }), isRuleset, 'rulesets');
+  await requireBound(project, all);
+  const covering = (await readTagRulesets(project, all)).filter(coversReleaseTags);
   const holding = (type) => covering.filter(({ rules }) => rules.some((rule) => rule.type === type));
   // GitHub names the bypass of whoever asks, here the agent App, and only when one ruleset is read by its id.
   const [creation, open] = [true, false].map((isBound) => holding('creation').filter((ruleset) => (ruleset.current_user_can_bypass === 'never') === isBound));

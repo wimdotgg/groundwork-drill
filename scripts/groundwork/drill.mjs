@@ -9,7 +9,7 @@ import { quote } from '../look-report.mjs';
 import { refuse, requireTarget } from './install-preview.mjs';
 import { requireAgent } from './install-write.mjs';
 import { requireItems, requireOnRules } from './live-rules.mjs';
-import { chooseNames, splitByOn } from './on.mjs';
+import { branchNamesOf, chooseNames, splitByOn } from './on.mjs';
 
 export const DRILL_FILE = 'groundwork-drill.txt';
 const [CHORE, SIZE_LABEL, TAG] = ['Chore', 'size:S', 'v0.0.0-groundwork-drill'];
@@ -20,6 +20,9 @@ const [KINDS, RULE_REFUSAL, RERUN] = [['add', 'remove'], 'Repository rule violat
 const NAMES_GATE = /required status check "Gate" is expected/i;
 const ALL_EXPECTED = /^(\d+) of \1 required status checks are expected\.?\r?$/im;
 const TAG_RECORD = `A repository rule refused to create the tag \`${TAG}\`.`;
+// GitHub's whole answer to a tag that a rule forbids: the reason has to come from the live ruleset, which every run reads first.
+const [BARE_REFUSAL, CONCLUDED] = ['Reference update failed', 'named no rule: that a rule did it is concluded from the live ruleset'];
+const CONCLUDED_RECORD = `GitHub refused the tag \`${TAG}\` and ${CONCLUDED}.`;
 // The reasons for a close that say the work was not done, and the others that GitHub gives.
 const [DROPPED, KEPT] = [['not_planned', 'duplicate'], ['completed', 'reopened', null]];
 const lineOf = (text, index) => String(text ?? '').split(/\r?\n/, index + 1)[index] ?? null;
@@ -91,9 +94,9 @@ export async function readSha({ client, base }, ref) {
 
 /** Every read that decides whether the drill may write at all. */
 async function preflight(context, config) {
-  const { client, base } = context;
+  const { client, base, branchNames } = context;
   await requireAgent(context);
-  const onRules = await requireOnRules({ client, base, keeperId: await lookupAppId('release', { client, config }) });
+  const onRules = await requireOnRules({ client, base, keeperId: await lookupAppId('release', { client, config }), branchNames });
   const type = await chooseType(context);
   const findIssues = await readIssues(context);
   const head = await readSha(context, 'heads/main') ?? refuse('the project has no branch main', 'groundwork needs one');
@@ -162,11 +165,16 @@ function tagExists({ chosen, onRules: { creation, deletion } }, how) {
 
 async function drillTag(facts) {
   if (await readSha(facts, `tags/${TAG}`)) return tagExists(facts, 'exists');
-  if (await readRecord(facts, 'tag') === TAG_RECORD) return proven(`an earlier run was refused the tag ${TAG} by a repository rule, and such a rule is in force now`);
+  const record = await readRecord(facts, 'tag');
+  if (record === CONCLUDED_RECORD) return proven(`in an earlier run GitHub refused the tag ${TAG} and ${CONCLUDED}, which is in force now too`);
+  if (record === TAG_RECORD) return proven(`an earlier run was refused the tag ${TAG} by a repository rule, and such a rule is in force now`);
   const { status, data } = await createRef(facts, `tags/${TAG}`);
   if (status === CREATED) return tagExists(facts, 'was created, no rule refused it');
-  if (!isRuleRefusal(status, data)) return notProven(`GitHub answered ${status} ${quote(data?.message)} to the tag ${TAG}, which is no refusal by a rule`);
-  await addRecord(facts, 'tag', TAG_RECORD);
+  const isBare = status === 422 && data?.message === BARE_REFUSAL;
+  if (!isBare && !isRuleRefusal(status, data)) return notProven(`GitHub answered ${status} ${quote(data?.message)} to the tag ${TAG}, which is no refusal by a rule`);
+  if (isBare && await readSha(facts, `tags/${TAG}`)) return tagExists(facts, 'is there although GitHub refused it');
+  await addRecord(facts, 'tag', isBare ? CONCLUDED_RECORD : TAG_RECORD);
+  if (isBare) return proven(`GitHub refused the tag ${TAG} and ${CONCLUDED}`);
   return proven(`a repository rule refused to create the tag ${TAG}`);
 }
 
@@ -186,7 +194,7 @@ export async function runDrill({ target, names: pairs = [] }, { client, root }, 
   requireTarget(target);
   const [config, { rulesets: kits }] = await Promise.all([loadConfig({ root }), loadDesiredState({ root })]);
   const chosen = chooseNames(kits.map(({ name }) => name), pairs);
-  const context = { client, root, config, chosen, target, base: `/repos/${target}`, agent: `${config.apps.agent}[bot]` };
+  const context = { client, root, config, chosen, branchNames: branchNamesOf(kits, chosen), target, base: `/repos/${target}`, agent: `${config.apps.agent}[bot]` };
   const facts = await preflight(context, config).catch((error) => {
     if (!(error instanceof GitHubError)) throw error;
     return refuse(`the drill wrote nothing, because it could not read what it needs: ${quote(error.message)}`, 'check the access of the agent App, then rerun');

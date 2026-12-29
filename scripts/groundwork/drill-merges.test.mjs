@@ -17,6 +17,7 @@ const OWNER_DISABLES = /\n {2}way back: the owner sets "groundwork-main" to Disa
 const RULES = { main: [{ type: 'pull_request', ruleset_id: 1, parameters: { allowed_merge_methods: ['squash'] } }, { type: 'required_status_checks', ruleset_id: 1,
   parameters: { strict_required_status_checks_policy: true, required_status_checks: [{ context: 'Gate', integration_id: KEEPER }] } }], 'epic/5': [{ type: 'deletion', ruleset_id: 3 }] };
 const TAGS = { id: 2, name: 'groundwork-release-tag-creation', target: 'tag', enforcement: 'active', current_user_can_bypass: 'never', conditions: { ref_name: { include: ['~ALL'], exclude: [] } }, rules: [{ type: 'creation' }] };
+const BRANCHES = [[1, 'main'], [3, 'epic-branches'], [5, 'issue-branches']].map(([id, kit]) => ({ id, name: `groundwork-${kit}`, target: 'branch', enforcement: 'active', current_user_can_bypass: 'never' }));
 const check = (title, summary = 'Gate', change = {}) => ({ id: 1, name: 'Gate', status: 'completed', conclusion: 'failure', app: { slug: 'wimdotgg-release' }, output: { title, summary }, ...change });
 const FORGED = { context: 'Gate', state: 'success', creator: { login: 'github-actions[bot]' } };
 const swept = (sha) => check('refused', `## Gate\n\nWHAT: Commit ${sha} has no Gate result and no run.\nWHY: It is missing.\nNEXT: Reopen it.`);
@@ -30,7 +31,7 @@ const pullOf = (number, issue, sha, change) => landed(number, issue, sha, { stat
 // What GitHub answers whatever the drill does.
 const FIXED = { 'POST graphql': { data: { viewer: { login: AGENT } } }, [`GET users/${AGENT}`]: { id: 1 }, 'GET apps/wimdotgg-release': { id: KEEPER },
   'GET issue-types': [{ name: 'Chore', is_enabled: true }], 'GET labels/size:S': { name: 'size:S' }, 'GET rulesets/2': TAGS,
-  'GET rulesets': [{ id: 1, name: 'groundwork-main', target: 'branch' }, TAGS, { id: 3, name: 'groundwork-epic-branches', target: 'branch' }, { id: 4, name: 'main', target: 'branch' }] };
+  ...Object.fromEntries(BRANCHES.map((ruleset) => [`GET rulesets/${ruleset.id}`, ruleset])), 'GET rulesets': [...BRANCHES, TAGS, { id: 4, name: 'main', target: 'branch' }] };
 
 /** Runs gw, and gives its exit code and what it wrote to stdout and to stderr. */
 async function gw(argv, options) {
@@ -53,7 +54,7 @@ function github(change = {}) {
     [/^POST issues$/, (_, { title, body, labels }) => add(world.issues, { number: world.issues.length + 5, title, body, state: 'open', state_reason: null, user: { login: AGENT }, type: { name: 'Chore' }, labels: labels.map((name) => ({ name })) })],
     [/^POST issues\/5\/comments$/, (_, { body }) => add(world.comments, { user: { login: AGENT }, body })],
     [/^GET git\/ref\/(.+)$/, ([, ref]) => found(world.refs[ref] && { object: { sha: world.refs[ref] } })],
-    [/^POST git\/refs$/, (_, { ref, sha }) => (ref.includes('tags/') ? refusal('Cannot create ref.') : [201, { sha: world.refs[ref.slice(5)] = sha }])],
+    [/^POST git\/refs$/, (_, { ref, sha }) => (ref.includes('tags/') ? [422, { message: 'Reference update failed' }] : [201, { sha: world.refs[ref.slice(5)] = sha }])],
     [/^DELETE git\/refs\/(.+)$/, ([, ref]) => [delete world.refs[ref] && 204]],
     [/^GET git\/commits\/a+$/, () => [200, { tree: { sha: REMOVAL } }]],
     [/^POST git\/(trees|commits)$/, ([, kind], body) => [201, { sha: String(world.writes.length + 10).repeat(20), body: world.made[kind] = body }]],
@@ -111,7 +112,9 @@ function others(world) {
 }
 const MERGED = [landed(11, 5, READY), landed(12, 6, REMOVAL, { body: `## Release notes\r\n${NOTES}\r\n\r\n## State\nDone: x` })];
 const PASSED = { [READY]: [check('passed')], [REMOVAL]: [check('refused'), check('passed', 'Gate', { id: 2 })] };
-const COMMITS = { [READY]: { commit: { message: 'chore: x (#11)' }, files: [{ filename: FILE, status: 'added' }] },
+// GitHub adds these lines to a squash itself, and not always; gate/lanes.test.mjs allows for them too.
+const CO = 'Co-authored-by: a[bot] <1+a[bot]@users.noreply.github.com>\nCo-authored-by: B\u2028C <b@c.d>';
+const COMMITS = { [READY]: { commit: { message: `chore: x (#11)\n\n${CO}` }, files: [{ filename: FILE, status: 'added' }] },
   [REMOVAL]: { commit: { message: `chore: x (#12)\n\n${NOTES}\n` }, files: [{ filename: FILE, status: 'removed' }] } };
 const { issues } = await (async () => { const world = github(); await world.run(); return world; })();
 const DONE = { issues, commits: COMMITS, refs: { 'heads/main': MAIN, [EPIC]: MAIN }, pulls: MERGED, checks: { ...PASSED, [SIGNAL]: [swept(SIGNAL)] },
@@ -124,6 +127,16 @@ async function at(number, change) {
   assert.match(text, /^not passed, missing: /m);
   return { step: stepOf(text, number), writes: world.writes, world };
 }
+
+test('#419 a finished drill does not say passed once a branch ruleset of On may be bypassed', async () => {
+  assert.match(await github(DONE).run(), /^passed: /m);
+  for (const [ruleset, bypass] of BRANCHES.flatMap((one) => [[one, 'always'], [one, undefined]])) {
+    const world = github({ ...DONE, answers: { [`GET rulesets/${ruleset.id}`]: [200, { ...ruleset, current_user_can_bypass: bypass }] } });
+    const text = await world.run();
+    assert.ok(text.startsWith(`drill refused\nit is not proven that ruleset ${ruleset.name} binds the agent App; `), text);
+    assert.deepEqual(world.writes, []);
+  }
+});
 
 test('#609 the drill passes over five runs, writes only what it names, and a rerun writes nothing', async () => {
   assert.match(readFileSync(`${root}docs/adopt.md`, 'utf8'), /leaves `GATE_SWEEP_LANES` unset until then/);
@@ -349,7 +362,8 @@ test('#609 AC1, AC4 the drill merges, reviews and makes no PR of a worker, and t
 test('#609 AC3 a merged PR counts only alone, passed by Gate, with one file and the exact text', async () => {
   const text = (sha, message, files = COMMITS[sha].files) => ({ commits: { ...COMMITS, [sha]: { commit: { message }, files } } });
   const failures = [[/#11 is merged, but the text on main is `"chore: y \(#11\)"` and not `"chore: x \(#11\)"`/, text(READY, 'chore: y (#11)')],
-    [/the text on main is .*body/, text(READY, 'chore: x (#11)\n\nbody')], [/#12 is merged, but the text on main is `"chore: x \(#12\)"` and not .*Removed the file/, text(REMOVAL, 'chore: x (#12)')],
+    ...['body', `body\n\n${CO}`, `${CO}\nbody`, CO.replace('\n', '\nbody\n')].map((rest) => [/the text on main is .*body/, text(READY, `chore: x (#11)\n\n${rest}`)]),
+    [/the text on main is .*chore: y/, text(READY, `chore: y (#11)\n\n${CO}`)], [/the text on main is .*not .*Removed the file/, text(REMOVAL, `chore: x (#12)\n\n${CO}`)], [/#12 is merged, but the text on main is `"chore: x \(#12\)"` and not .*Removed the file/, text(REMOVAL, 'chore: x (#12)')],
     [/the list of files is `"added groundwork-drill\.txt, modified x"`/, text(READY, 'chore: x (#11)', [...COMMITS[READY].files, { filename: 'x', status: 'modified' }])],
     [/the list of files is `"added /, text(REMOVAL, COMMITS[REMOVAL].commit.message, COMMITS[READY].files)],
     [/the newest Gate result is `"refused"` and not `"passed"`/, { checks: { ...DONE.checks, [READY]: [check('passed'), check('refused', 'Gate', { id: 2 })] } }],

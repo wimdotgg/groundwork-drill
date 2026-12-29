@@ -577,7 +577,7 @@ const contextOf = ({ client }) => ({ client, repoRef, config, root, now: world.N
 test('#559 AC1: the notices lead the sections, and a notice is never beside an empty inbox', async () => {
   const { sections, notices } = await collectReport(contextOf(gateWorld({ sweepRuns: [world.sweepRun(1, 'failure')] })));
   assert.match(formatOutput(sections, { json: false, notices }),
-    /^Notices\n  sweep-down: gate-sweep\.yml: the newest scheduled run ended in failure: \S+\n    next \(agent\): inspect \.github\/workflows\/gate-sweep\.yml: .*\nNeeds decision \(1\)\n/);
+    /^Notices\n  sweep-down: gate-sweep\.yml: the newest full sweep ended in failure: \S+\n    next \(agent\): Inspect \.github\/workflows\/gate-sweep\.yml and its newest run, .*\nNeeds decision \(1\)\n/);
   const onlyNotice = JSON.parse(formatOutput([], { json: true, notices }));
   assert.deepEqual([onlyNotice.empty, onlyNotice.notices, onlyNotice.sections], [false, notices, []]);
   assert.doesNotMatch(formatOutput([], { json: false, notices }), /inbox empty/);
@@ -592,7 +592,7 @@ test('#559 AC3, AC4: the inbox and gw status show the same Gate state and next s
     ...[['passed', 'passed'], ['refused', 'refused; later']].map(([title, state]) => [{ checks: [checkRun(1, 'x', { status: 'queued' }), checkRun(2, '', { output: { title, summary: 'NEXT: later' } })] }, `Gate: ${state}; an older Gate check is unfinished and may block the PR; if the PR stays blocked, a new commit frees it`]),
     [{ checks: [checkRun(1, '', { name: 'Gate (shadow)', output: refusal(hostile) })] }, `Gate (shadow): refused; run ${'x'.repeat(196)}`],
     [{ checks: [checkRun(1, 'waiting for project checks', { status: 'in_progress' })] }, 'Gate: waiting for project checks'],
-    [{ checks: [checkRun(1, 'passed', { app: { slug: 'other' } })] }, 'Gate: no result; wait for the next hourly gate-sweep run, which posts the cause and the repair step'],
+    [{ checks: [checkRun(1, 'passed', { app: { slug: 'other' } })] }, 'Gate: No result. A full sweep posts the cause and the repair step. Start one: `node scripts/agent/token.mjs exec -- gh workflow run gate-sweep.yml --ref main`.'],
     [{ checksStatus: 403 }, 'Gate: unreadable'], [{ checksStatus: 404 }, 'Gate: unreadable'],
     [{ checks: [checkRun(1, 'passed')], sweepRuns: [world.sweepRun(1, 'skipped')] }],
     [{ sweepRuns: [] }],
@@ -632,7 +632,7 @@ test('#559 AC2: without GitHub the command prints the outage notice and exits 1;
   });
   const [[textCode, text], [jsonCode, json], [usageCode, usage]] = await Promise.all([runInbox(), runInbox('--json'), runInbox('--all')]);
   assert.deepEqual([textCode, jsonCode, usageCode, usage], [1, 1, 1, '']);
-  assert.match(text, /^Notices\n  github-unreachable: refusing to call GitHub without the agent token.*\n    next \(agent\): check the network and /);
+  assert.match(text, /^Notices\n  github-unreachable: refusing to call GitHub without the agent token.*\n    next \(agent\): Check the network and /);
   const { ok, reason, notices } = JSON.parse(json);
   assert.deepEqual([ok, notices.map(({ kind, message }) => [kind, message])], [false, [['github-unreachable', reason]]]);
 });

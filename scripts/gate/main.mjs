@@ -15,6 +15,8 @@ const MERGE_GROUP_EVENT = 'merge_group';
 const JUDGED_EVENTS = ['pull_request', 'pull_request_review', MERGE_GROUP_EVENT];
 const MAX_VERDICT_BYTES = 60 * 1024;
 const MAX_FAILURES = 50;
+// The kinds that ask the owner for an exception line or an approval, in the order of the result.
+const OWNER_KINDS = [/^size$/, /^integrity$/, /^owner-exceptions$/, /^(?:epic|landing)-plan$/, /^approval-(?!unread$)/];
 const MAX_COMMENTS = 5;
 const MAX_FIELD_LENGTH = 2000;
 const RUN_ID = /^\d+$/;
@@ -91,8 +93,15 @@ const clip = (text) => (text.length > MAX_FIELD_LENGTH ? `${text.slice(0, MAX_FI
 const clipFailure = (failure) => createFailure(Object.fromEntries(Object.entries(failure).map(([name, text]) => [name, clip(text)])));
 const isTooLarge = (verdict) => Buffer.byteLength(JSON.stringify(verdict)) > MAX_VERDICT_BYTES;
 
+/** The list is cut from its end, so what only the owner can do stands first, one of each kind before the others. */
+function ownerFirst(failures) {
+  const kinds = failures.map(({ kind }) => OWNER_KINDS.findIndex((pattern) => pattern.test(kind)));
+  const rankOf = (kind, index) => (kind === -1 ? 2 * OWNER_KINDS.length : kind + (kinds.indexOf(kind) === index ? 0 : OWNER_KINDS.length));
+  return failures.map((failure, index) => ({ failure, rank: rankOf(kinds[index], index) })).sort((a, b) => a.rank - b.rank).map(({ failure }) => failure);
+}
+
 function makeVerdict(context, { pull, commentOn, result, failures, warnings = [], details = '' }) {
-  const kept = failures.slice(0, MAX_FAILURES).map(clipFailure);
+  const kept = ownerFirst(failures).slice(0, MAX_FAILURES).map(clipFailure);
   let verdict = { version: 1, attempt: context.env.GITHUB_RUN_ATTEMPT, mode: context.mode, headSha: context.headSha, result, pull,
     commentOn: commentOn.slice(0, MAX_COMMENTS),
     failures: kept, moreFailures: failures.length - kept.length, warnings, details };

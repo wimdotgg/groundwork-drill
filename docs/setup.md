@@ -119,9 +119,9 @@ No `--push` on `gh repo create`: the wizard pushes with its own hook-free Git af
 ### `app-agent` · browser
 
 - Page: https://github.com/organizations/<org>/settings/apps/new (the wizard opens it and lists these values).
-- Fields and values common to all three Apps: GitHub App name, the slug you chose (check the slug in the App's URL afterwards); Homepage URL `https://github.com/<org>`; Webhook "Active" unchecked; "Where can this GitHub App be installed?" "Only on this account"; no callback URL, user authorization or device flow.
+- Fields and values common to all three Apps: GitHub App name, the slug you chose (check the slug in the App's URL afterwards); Homepage URL `https://github.com/<org>`; Webhook "Active" unchecked; "Where can this GitHub App be installed?" "Only on this account" (for a project on another account see [Existing repositories](#existing-repositories)); no callback URL, user authorization or device flow.
 - Field: Repository permissions. Value: Contents RW, Pull requests RW, Issues RW, Workflows RW, Actions RW, Commit statuses R, Metadata R. No organization permissions.
-- Then: "Generate a private key" (the browser downloads a `.pem`); note the App ID and client ID; Install App, choose `<org>`, "All repositories".
+- Then: **Credentials**, **Key pairs**, **New key** (the browser downloads a `.pem`); note the App ID and client ID; Install App, choose `<org>`, "All repositories".
 - Verify: https://github.com/organizations/<org>/settings/installations lists `<app>` with "All repositories", and the App page URL ends in `/apps/<app>`.
 
 Slug recovery: if GitHub gives any App a slug other than the one `repo-copy` wrote (name taken, or slugified differently), correct `apps.*` and `accounts.agent` in `.github/groundwork/config.json`, commit that file by path and push to `main` before `apply-settings` (`main` is unprotected until then). On Windows, name the `agent-key-store` files after the corrected slug.
@@ -148,14 +148,14 @@ Your own `gh` and Git Credential Manager logins may stay on the machine. Agents 
 
 - Page: https://github.com/organizations/<org>/settings/apps/new, the common fields of `app-agent`, name `<admin-app>`.
 - Field: Repository permissions. Value: Administration RW, Contents RW, Environments RW, Secrets RW, Variables RW, Issues RW, Pull requests RW, Workflows RW, Actions RW, Metadata R. Field: Organization permissions. Value: Issue types RW, Members R.
-- Then: generate a private key and keep the `.pem` for `admin-secrets`; note the client ID; install on `<org>` with "All repositories".
+- Then: **Credentials**, **Key pairs**, **New key**; keep the `.pem` for `admin-secrets`; note the client ID; install on `<org>` with "All repositories".
 - Verify: the installations page lists `<admin-app>` with "All repositories", and the App page URL ends in `/apps/<admin-app>`, the `apps.admin` value in `config.json`.
 
 ### `app-release` · browser
 
 - Page: https://github.com/organizations/<org>/settings/apps/new, the common fields of `app-agent`, name `<release-app>`.
 - Field: Repository permissions. Value: Contents RW, Pull requests RW, Issues RW, Metadata R. No organization permissions.
-- Then: generate a private key and keep the `.pem` for `admin-secrets` and "Gate sweep: owner only"; note the App ID and client ID; install on `<org>` with "All repositories".
+- Then: **Credentials**, **Key pairs**, **New key**; keep the `.pem` for `admin-secrets` and "Gate sweep: owner only"; note the App ID and client ID; install on `<org>` with "All repositories".
 - Verify: the installations page lists `<release-app>` with "All repositories", and the App page URL ends in `/apps/<release-app>`, the `apps.release` value in `config.json`.
 
 ### `admin-environment` · wizard
@@ -227,19 +227,19 @@ The agent runs `node scripts/agent/token.mjs exec -- gh workflow run release-ple
 ### `release-merge` · browser
 
 - Page: https://github.com/<org>/groundwork/pulls, the release PR by `<release-app>[bot]`.
-- Field: "Review changes". Value: Approve (you are the code owner of the version files). Then "Merge when ready". Agents never merge release PRs.
+- On **Files changed**: **Submit review** (top right), **Approve**, **Submit review** (you are the code owner of the version files). Then "Squash and merge", or leave it to the lane `release` when that is on. Agents never merge release PRs.
 - Verify: https://github.com/<org>/groundwork/tags lists `v0.1.0`. Setup and consent end here; bootstrap refuses to run without a release tag. Next: item 4 of the order under `apply-settings`.
 
 ## Gate sweep: owner only
 
-`gate-sweep` judges every open PR to `main` and `epic/*` each hour (spec 7.2) and does nothing until step 4. Keep this order: GitHub creates a missing environment without protection as soon as a job names it. Agents have no route to write any of these values. On this repository you do this in #389.
+`gate-sweep` judges every open PR to `main` and `epic/*` by schedule or by hand (spec 7.2) and does nothing until step 4. Keep this order: GitHub creates a missing environment without protection as soon as a job names it. Agents have no route to write any of these values. On this repository you do this in #389.
 
 1. Keeper permission, on `<release-app>`: https://github.com/organizations/<org>/settings/apps/<release-app>/permissions
    - Field: Repository permissions, Checks. Value: Read and write; leave the others. Save. Then: https://github.com/organizations/<org>/settings/installations, `<release-app>`, Configure: accept the new permission.
 2. Environment, before step 4. `apply-settings` creates it; if it is missing: https://github.com/<org>/groundwork/settings/environments/new
    - Field: Name. Value: `main`. No required reviewers. Field: Deployment branches and tags. Value: "Selected branches and tags", one rule: branch `main`.
 3. On the page of environment `main`:
-   - Environment secret `KEEPER_APP_KEY`: the `.pem` kept from `admin-secrets`. Only if it is gone, open https://github.com/organizations/<org>/settings/apps/<release-app>, Private keys, "Generate a private key"; the old key stays valid. Paste the full file, BEGIN and END lines included, then delete it.
+   - Environment secret `KEEPER_APP_KEY`: the `.pem` kept from `admin-secrets`. Only if it is gone, open https://github.com/organizations/<org>/settings/apps/<release-app>, **Credentials**, **Key pairs**, **New key**; the old key stays valid. Paste the full file, BEGIN and END lines included, then delete it.
    - Environment variable `KEEPER_APP_CLIENT_ID`: the `<release-app>` client ID.
 4. Last: https://github.com/<org>/groundwork/settings/variables/actions
    - New repository variable `GATE_MODE`. Value: `shadow`. It belongs neither in the environment nor in `settings.json`.
@@ -247,13 +247,26 @@ The agent runs `node scripts/agent/token.mjs exec -- gh workflow run release-ple
 
 To switch off: delete `GATE_MODE`, or open Actions, `gate-sweep`, "Disable workflow" (`gate` then still judges events).
 
+### Sweep lanes, one at a time
+
+A lane lets the keeper finish approved work without a session. The environment variable `GATE_SWEEP_LANES` names the lanes; unset, empty or unknown values turn nothing on. The order here, for #389:
+
+1. One clean full sweep in `shadow`, started by hand, then `GATE_MODE` = `active`, exports, `check`, the apply and its read-back, as in "On `groundwork`" above. You approve two runs in the environment `admin`: `check`, which changes nothing, then `apply-settings`.
+2. The PRs of #389 and #613 have merged on Gate alone. The live `main` ruleset has no merge queue, requires an up-to-date branch and requires `Gate` from `<release-app>`: without all three no lane works, and the run says which one is missing.
+3. You open https://github.com/<org>/groundwork/settings/environments, `main`, and add the environment variable `GATE_SWEEP_LANES` with the first lane. The next finished `gate`, for example after an approval, starts `gate-sweep`; when none comes, the agent starts it: `node scripts/agent/token.mjs exec -- gh workflow run gate-sweep.yml --ref main`. It reads the log: every open PR has one line, and only the named lane wrote.
+4. After that clean run you add the next lane, separated by a comma. All five passed their drill (log entry of stage 5). The order here: `merge` ([run](https://github.com/wimdotgg/groundwork-drill/actions/runs/52469927144)), `update` ([run](https://github.com/wimdotgg/groundwork-drill/actions/runs/52356379803)), `sync` ([run](https://github.com/wimdotgg/groundwork-drill/actions/runs/52392968236)), `dependency` ([run](https://github.com/wimdotgg/groundwork-drill/actions/runs/52470169234)), `release` ([run](https://github.com/wimdotgg/groundwork-drill/actions/runs/52350592541)). The lane `release` stays out until #427 has merged.
+
+- To stop one lane: take its name out of the variable; the next run no longer uses it. To stop all: delete the variable.
+- A lane that stopped at a PR says so in one comment with the cause and `say: continue #N`. It leaves that PR alone until its head changes.
+- Do not take the merge queue back while `merge` or `update` is on: empty the variable first.
+
 ## Part 2: each project
 
 Pass 1, the probe and pass 2 run through `request.mjs`; every `admin` run waits for your approval in the browser. The path is spec 14.2. For a repository that already has work in it, see "Existing repositories" below; only the older conversion at the end of [adopt.md](adopt.md) continues here at step 2.
 
 1. Agent runs `node scripts/agent/token.mjs exec -- node scripts/admin/request.mjs bootstrap --repo <name> --args '{"description":"..."}'`. On Windows, run this command in Git Bash. You open the run URL, read the plan, approve. Pass 1 creates the repo, creates the labels, pushes a single `chore: bootstrap from groundwork vX.Y.Z` commit (reusable workflows pinned to the tag's commit SHA), applies settings, team access, environments and security settings, applies rulesets last, sets `GROUNDWORK_READY`, opens the "Project setup" epic (unaccepted), runs a final labels pass and ends with `check`. GitHub's default labels are gone afterwards. It also creates the same `active` `protected-labels-events` policy under **Settings -> Actions -> Policies**: only `.github/workflows/protected-labels.yml`, only `issues` and `pull_request_target`, and no actor allowlist.
 2. Agent runs `node scripts/agent/token.mjs exec -- node scripts/admin/request.mjs probe --repo <name>`. No approval. The push to `main` must be rejected (`"protected": true`, status 409 or 422).
-3. You apply the `accepted` label to the "Project setup" epic. Agents then choose the stack, fill `scripts/verify`, add Dependabot ecosystems, define hotspots and write the README. If the project deploys, they move the stubs in `scripts/stubs/deploy/` to `scripts/`, replace their bodies and list the production secret names in `settings.json`; otherwise they set `"deploy": "none"` in `config.json`. A project bootstrapped before `v0.7.0` has no stubs and writes the scripts directly.
+3. The "Project setup" epic waits for an approved plan, and `next` names the step that is missing. The agent creates `epic/E` and opens the `plan/E` PR into it with `docs/plans/E.md` (spec 7.1), E being the number of the epic. You open that PR, **Files changed**, **Submit review**, **Approve**, **Submit review**; the agent merges it, and `next` offers the first task. While `PR metadata` still runs in the project, it also asks for your `accepted` label on the epic. Agents then choose the stack, fill `scripts/verify`, add Dependabot ecosystems, define hotspots and write the README. If the project deploys, they move the stubs in `scripts/stubs/deploy/` to `scripts/`, replace their bodies and list the production secret names in `settings.json`; otherwise they set `"deploy": "none"` in `config.json`. A project bootstrapped before `v0.7.0` has no stubs and writes the scripts directly.
 4. Agent runs `node scripts/agent/token.mjs exec -- node scripts/admin/request.mjs bootstrap-pass2 --repo <name>`. You approve once. It refuses while `scripts/verify` is still the stub, missing or unreadable. It enables CodeQL default setup, waits for the first CodeQL run on `main`, adds the `code_scanning` rule to the live `main` ruleset, sets `DEPLOY_ENABLED=true` unless `deploy` is `none`, prints the deploy secrets you must enter in the run summary and ends with `check`. Enter those secrets in the project's `production` environment yourself. A release PR opened before pass 2 has no CodeQL run, so the new `code_scanning` rule blocks it until its branch gets a new head: close and reopen the PR so release-please pushes one, then approve it again (a merge-queue repository offers no "Update branch"). Pass 2 refuses without the `code_scanning` rule in `.github/groundwork/rulesets/main.json`: a project from template `v0.6.0` or later has it, an older one adds it first (setup task 05).
 
 Available now for existing repos: `apply-settings --repo <name> [--ref <sha>]` (after a settings PR merges; you also approve the PR as CODEOWNER), `check --repo <name>` (read-only drift check), `script --repo <name> --script <admin-ops file> [--ref <sha>] [--args <json>]` (one reviewed script from `admin-ops/`; the delegated approval needs `ref` equal to the `main` head) and `selftest` (bootstraps a throwaway `selftest-<run id>` repository, runs `check` and four probes, archives it; deleting it stays yours).
@@ -286,9 +299,11 @@ A repository that already has work in it goes through Look, install and On: [ado
 
 What only you can do there, `<account>` being the organization or personal account that owns `<repo>`:
 
-1. Install both Apps on `<repo>`: https://github.com/apps/<app>/installations/new and https://github.com/apps/<release-app>/installations/new. The Apps of Part 1 are private to `<org>`, so this works only when `<account>` is `<org>`. For any other account, a personal one included, it is not settled yet whether the Apps become public or that account gets its own (#419). Until then only Look works there, not `install --write` and not On.
-2. Merge the install PR under the rules the repository has now.
-3. For On, not available yet (#609, #615): follow steps 2 to 4 of "Gate sweep: owner only" with `<account>/<repo>` in the place of `<org>/groundwork`. The environment `main` with its branch rule comes before the key, the key goes only there, and `GATE_MODE` comes last, here as `active`. Import the rulesets only after Gate has passed one PR there, and let the drill follow at once.
+1. Install both Apps on `<repo>`: https://github.com/apps/<app>/installations/new and https://github.com/apps/<release-app>/installations/new. Choose **Only select repositories** and add `<repo>`. The Apps of Part 1 are private to `<org>`. For any other `<account>`, a personal one included, make both public first: https://github.com/organizations/<org>/settings/apps/<app>/advanced, Danger zone, **Make public**, and the same for `<release-app>`. Others can then install them on their own repositories; they get no key and no access to yours. GitHub does not let you make an App private again while another account has it installed. Seen on 2026-12-29: once public, both Apps could be installed on a personal account for a single repository; the button there says **Approve & Install**.
+2. Before Look can come out without a blocker: switch the dependency graph on (https://github.com/<account>/<repo>/settings/security_analysis) and allow squash merging and auto-merge (https://github.com/<account>/<repo>/settings). A new repository has the first and the last of these off.
+3. Merge the install PR under the rules the repository has now.
+4. Check by hand what the report of Look lists under `unreadable`, and what it does not read: who may bypass the existing rulesets, classic branch protection and the environments.
+5. For On: follow steps 2 to 4 of "Gate sweep: owner only" with `<account>/<repo>` in the place of `<org>/groundwork`. The environment `main` with its branch rule comes before the key, the key goes only there, and `GATE_MODE` comes last, here as `active`. `checks.required` has to name the project's test by then; the agent adds it to the install PR. Import the rulesets only after Gate has passed one PR there, and let the drill follow at once.
 
 ## Upstream updates
 

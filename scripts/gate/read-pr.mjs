@@ -185,11 +185,28 @@ async function compareContents(client, repo, { pull, listed }) {
   return { files, unread: uncomparedEntries(candidates.length, failures) };
 }
 
+async function readTree(client, repo, sha) {
+  const path = apiPath(`${REPO_PATH}/git/commits/{sha}`, { ...repo, sha });
+  const { data } = await client.request('GET', path);
+  if (data?.sha !== sha || !isSha(data.tree?.sha)) throw new Error(`GET ${path}: GitHub returned no tree`);
+  return data.tree.sha;
+}
+
+async function readSameTree(client, repo, pull) {
+  const mergeBase = await readMergeBase(client, repo, pull);
+  const [head, base] = await Promise.all([pull.head.sha, mergeBase].map((sha) => readTree(client, repo, sha)));
+  return head === base;
+}
+
 // changedFiles is GitHub's own count, so that a list GitHub cut short can be seen.
 async function readFiles(client, repo, pull) {
   if (!isCount(pull.changed_files)) throw new Error('changed_files of the PR is unreadable');
   const listed = await readList(client, pullPath('pulls/{number}/files', repo, pull), { isItem: isFile });
-  return { ...await compareContents(client, repo, { pull, listed }), changedFiles: pull.changed_files };
+  const evidence = { ...await compareContents(client, repo, { pull, listed }), changedFiles: pull.changed_files };
+  if (listed.length > 0 || pull.changed_files > 0) return evidence;
+  // An empty list may also be a fault, so the trees have to show that nothing changed.
+  const proof = await attempt('sameTree', () => readSameTree(client, repo, pull));
+  return { ...evidence, hasSameTree: proof.value, unread: 'message' in proof ? [proof] : [] };
 }
 
 // The head repository holds the branch: a branch of the same name elsewhere says nothing about this PR.
@@ -241,6 +258,7 @@ export async function readPullEvidence(client, repo, pull) {
   const viewed = await addViews(client, pull, facts.reviews);
   return {
     ...facts, reviews: viewed.reviews, files: evidence.files, changedFiles: evidence.changedFiles, ...footerState(pull.body),
+    ...('hasSameTree' in evidence && { hasSameTree: evidence.hasSameTree }),
     unread: [...outcomes.filter((outcome) => 'message' in outcome), ...viewed.unread, ...(evidence.unread ?? [])],
   };
 }

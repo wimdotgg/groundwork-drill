@@ -2,7 +2,7 @@ import { requireGateFolder } from '../lib/gate-folder.mjs';
 import { leaseState, parseClaimCommit, parseFooter } from '../lib/issue-model.mjs';
 import { hasMarker, hasMarkerLine } from '../lib/markdown.mjs';
 import { isTrustedAuthor, normalizeLabel, sameLogin } from '../lib/trust.mjs';
-import { checksOf, hoursSince, judge, lastPush, loginOf, newestOf, rulesReader } from './work-facts.mjs';
+import { checksOf, hiddenApps, hoursSince, judge, lastPush, loginOf, newestOf, rulesReader } from './work-facts.mjs';
 
 requireGateFolder();
 const { evaluateApprovals } = await import('../gate/approvals.mjs');
@@ -114,15 +114,18 @@ function syncStep(epic, pulls) {
     + `then ${WRAPPER} gh pr merge <PR> --merge`;
 }
 
-function landingStep({ number, task }, { isGreen, needsSync }, pulls) {
+const unreadStep = (number) => `the App of a required check could not be read, so nothing is known to be broken: ${WRAPPER} gh pr checks ${number}`;
+
+function landingStep({ number, task }, { problems, unread, isGreen, needsSync }, pulls) {
   if (needsSync) return syncStep(task, pulls);
+  if (unread.length > 0 && problems.length === 0) return unreadStep(number);
   if (isGreen) return `${WRAPPER} gh pr merge ${number} --auto --squash --subject "<title> (#${number})" --body "<release notes or empty>"`;
   return `${WRAPPER} gh pr checks ${number}, then repair through a child of #${task}`;
 }
 
 function landingState(pull, verdict, pulls) {
-  if (!verdict.isGreen && verdict.problems.length === 0) return null;
-  const evidence = [pull.session, ...(verdict.isGreen ? ['green'] : verdict.problems)].join('; ');
+  if (!verdict.isGreen && verdict.problems.length + verdict.unread.length === 0) return null;
+  const evidence = [pull.session, ...(verdict.isGreen ? ['green'] : [...verdict.problems, ...verdict.unread])].join('; ');
   return { kind: 'approved-landing', evidence, next: landingStep(pull, verdict, pulls) };
 }
 
@@ -137,8 +140,10 @@ function greenState({ number, task, session, headRefOid }) {
   return { kind: 'stalled-green-child', evidence: `${session}; head ${headRefOid}`, next };
 }
 
-function readyState(pull, { problems, isGreen }, context) {
-  if (problems.length > 0) return leaseExpired(pull, context) ? brokenState(pull, problems) : null;
+function readyState(pull, { problems, unread, isGreen }, context) {
+  if (problems.length + unread.length > 0 && !leaseExpired(pull, context)) return null;
+  if (problems.length > 0) return brokenState(pull, [...problems, ...unread]);
+  if (unread.length > 0) return { kind: 'stalled-pr', evidence: [pull.session, ...unread].join('; '), next: unreadStep(pull.number) };
   return isGreen && EPIC_BRANCH.test(pull.baseRefName) ? greenState(pull) : null;
 }
 
@@ -154,7 +159,8 @@ async function stalledState(pull, verdict, context) {
 async function stateOf(pull, { details, pulls }, context) {
   if (pull.checks.isRunning) return null;
   if (pull.isDraft) return { kind: 'stale-draft', evidence: pull.session, next: `${claimStep(pull.task)} && ${resumeStep(pull.task)}` };
-  const verdict = judge(pull.number, details, await context.rulesOf(pull.baseRefName));
+  const rules = await context.rulesOf(pull.baseRefName);
+  const verdict = judge(pull.number, details, { ...rules, apps: await hiddenApps(pull, details, { ...context, required: rules.required }) });
   if (!verdict) return null;
   return pull.lane === 'epic' ? landingState(pull, verdict, pulls) : stalledState(pull, verdict, context);
 }

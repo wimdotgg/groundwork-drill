@@ -95,7 +95,7 @@ Enforcers, one row per bullet above, in order. The `.claude/settings.json` deny 
 
 ## Adoption
 
-- Look is read-only and rerunnable. On is the only adopted state. On is not available yet: say so. Adoption never permits using the owner login.
+- Look is read-only and rerunnable. On is the only adopted state, reached when `gw drill` has printed `passed`. The way there is `docs/adopt.md` of groundwork. Adoption never permits using the owner login.
 - An adoption baseline records existing issues. Each stays unchanged until explicitly picked up; never convert in bulk. The native issue type wins; `issueTypeLabels` labels are only the fallback.
 - A picked-up issue without an Epic ancestor is standalone, its parent link unchanged. Required headings wrap its original text, never replace it.
 - Every colliding path and existing PR gets its own additive decision: keep, merge or add-beside. Existing CI and project files stay. Never bulk-delete or rename labels, rulesets or workflows. Link an open PR that Look lists on its existing branch, to trusted issues only.
@@ -175,7 +175,7 @@ Comment the question and options on the issue, apply `needs-decision` to the iss
 |---|---|---|---|---|
 | `stale-draft` | Draft `issue/N` PR without the released marker | Last agent-account PR comment, else PR creation | Footer session | `claim N`, then `resume N` |
 | `branch-without-pr` | `issue/N` branch that never had a PR, issue open | Claim pointer comment, else claim commit; neither: `unknown`, still listed | Claim commit's session | Fill `templates/pull-request.md` (`Closes #N`, State, your own Agent footer) into a file, then `W gh pr create --draft --head issue/N --base <base> --title "<title>" --body-file <file>`, then `claim N` (`claim` reuses that PR and does not repair its title or body) |
-| `stalled-pr` | Ready `issue/N` PR that is red, conflicted or behind | Newest of: marked ready, last push (repository activity), agent-account comment, check result on the head | Footer session; failed checks, `conflicted` or `behind` | `W gh pr ready <PR> --undo`, `claim N`, `resume N`, then repair |
+| `stalled-pr` | Ready `issue/N` PR that is red, conflicted or behind, or whose required check nobody can name an App for | Newest of: marked ready, last push (repository activity), agent-account comment, check result on the head | Footer session; failed checks, `conflicted`, `behind` or `could not read who posted` | `W gh pr ready <PR> --undo`, `claim N`, `resume N`, then repair; only unread: `W gh pr checks <PR>` |
 | `stalled-green-child` | Ready `issue/N` PR into `epic/E`, green, current and unmerged | As `stalled-pr` | Footer session, head SHA | The chained merge and handover under Commands |
 | `approved-landing` | Ready `epic/E` PR to `main` with an owner approval that still counts, unmerged | That approval | Footer session; failed checks, `conflicted` or `behind` | Green: `W gh pr merge <PR> --auto --squash --subject "<title> (#<PR>)" --body "<release notes or empty>"`. Behind or conflicted: sync, below. Red: `W gh pr checks <PR>`, then repair through a child of E |
 
@@ -184,7 +184,7 @@ Comment the question and options on the issue, apply `needs-decision` to the iss
 - Red means a required check failed, or has no result while no check on the head is queued or running. A PR with a queued or running check is not dead work. A check that only waits for the owner is not red.
 - Never stale, however old: an issue without a branch or PR (locked future tasks included), an unanswered `needs-decision`, and work whose only missing item is the owner.
 - Owner waits are the `inbox` sections, minus items already shown.
-- Notices are never an empty inbox: `github-unreachable` when a GitHub read fails, with what is known locally; `sweep-down` when `gate-sweep.yml` is on `main` and its newest scheduled run is missing, failed or `staleHours` old or older, naming that workflow. A cancelled run is passed over for the newest other one; when every run is cancelled, the age of the oldest one read decides. A skipped run means Gate is off, so there is no notice.
+- Notices are never an empty inbox: `github-unreachable` when a GitHub read fails, with what is known locally; `sweep-down` when `gate-sweep.yml` is on `main` and its newest full sweep is missing, failed or 24 hours old or older, naming that workflow; a full sweep is one by schedule or by hand, a sweep started by a finished `gate` does not count. A cancelled run is passed over for the newest other one; when every run is cancelled, the age of the oldest one read decides. A skipped run means Gate is off, so there is no notice.
 
 ## Trust boundary (6.7)
 

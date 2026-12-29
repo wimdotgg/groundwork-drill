@@ -45,7 +45,7 @@ for (const row of fixtures.viewCases) {
       cleanBaseUpdateFrom: row.cleanFrom && row.cleanFrom.map(sha) }));
     if (!row.why) return assert.equal(result.conclusion, 'pass');
     assertRefused(result, row.why);
-    assert.ok(result.failures.every((failure) => failure.next.includes('Approve')), result.failures[0].next);
+    assert.ok(result.failures.every((failure) => failure.next.includes('/files and choose Submit review, Approve, Submit review on head')), result.failures[0].next);
   });
 }
 
