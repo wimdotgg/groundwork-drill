@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.13.0](https://github.com/wimdotgg/groundwork-drill/compare/v0.12.1...v0.13.0) (2026-12-29)
+
+
+### Features
+
+* **probes:** land the second note of Epic 110 ([#175](https://github.com/wimdotgg/groundwork-drill/issues/175)) ([ea5e7b0](https://github.com/wimdotgg/groundwork-drill/commit/ea5e7b0de7d0434f258f9db283912f3a0376a2d1))
+
+
+### Bug Fixes
+
+* **probes:** add the closing line of the lane drills ([#209](https://github.com/wimdotgg/groundwork-drill/issues/209)) ([1ca34e6](https://github.com/wimdotgg/groundwork-drill/commit/1ca34e6998a6b2fbdb56593a079136576aa93a2a))
+
 ## [0.12.1](https://github.com/wimdotgg/groundwork-drill/compare/v0.12.0...v0.12.1) (2026-12-28)
 
 
