@@ -563,7 +563,7 @@ test('AC2 each App step opens the new-App page for the org, prints every spec pe
 
 test('AC3 admin-secrets sends each key only on stdin; argv, output and setup-state.json never hold it', async () => {
   const files = { '/keys/admin.pem': KEY('ADMIN-SECRET-MATERIAL'), '/keys/release.pem': KEY('RELEASE-SECRET-MATERIAL'), [STATE_PATH]: JSON.stringify(stateWith()) };
-  const answers = ['', '/keys/admin.pem', 'y', 'Iv23liAdmin', 'y', '"/keys/release.pem"', 'y', '5796650', 'y', 'y', 'n'];
+  const answers = ['', '/keys/admin.pem', 'y', 'Iv23liAdmin', 'y', '"/keys/release.pem"', 'y', '5796650', 'y', 'y'];
   const io = fakeIo({ answers, files });
   assert.equal(await main(io, ['--step', 'admin-secrets']), 0);
   assert.deepEqual(io.piped, [
@@ -577,12 +577,38 @@ test('AC3 admin-secrets sends each key only on stdin; argv, output and setup-sta
   assert.doesNotMatch(io.files.get(STATE_PATH), /SECRET-MATERIAL/);
   assert.equal(JSON.parse(io.files.get(STATE_PATH)).steps['admin-secrets'].status, 'done');
   assert.deepEqual(io.removed, ['/keys/admin.pem']);
+  assert.equal(io.output.filter((line) => line.startsWith('Delete the downloaded key?')).length, 1);
+  assert.ok(io.output.some((line) => line.startsWith('Keep /keys/release.pem') && line.includes('KEEPER_APP_KEY')));
   const notKey = fakeIo({ answers: ['/keys/x.pem'], files: { '/keys/x.pem': 'ADMIN-SECRET-MATERIAL' } });
   await assert.rejects(STEP_HANDLERS['admin-secrets'](notKey, context()), /\/keys\/x\.pem is not a PEM private key/);
   assert.doesNotMatch(everything(notKey), /SECRET-MATERIAL/);
   const failing = fakeIo({ answers: ['/keys/admin.pem', 'y'], files, replies: { 'gh secret set': { status: 1, stdout: '', stderr: 'HTTP 404' } } });
   await assert.rejects(STEP_HANDLERS['admin-secrets'](failing, context()),
     /gh secret set ADMIN_APP_KEY failed with exit 1; its output is hidden because it read a key; run it yourself to see why: gh secret set ADMIN_APP_KEY --env admin --repo acme\/groundwork < \/keys\/admin\.pem$/);
+});
+
+test('#578 AC2, AC3 the wizard, docs/setup.md and the skill give a new organization one order and keep the release key', async () => {
+  const files = { '/keys/admin.pem': KEY('A'), '/keys/release.pem': KEY('R') };
+  const io = fakeIo({ answers: ['/keys/admin.pem', 'y', 'Iv23liAdmin', 'y', '/keys/release.pem', 'y', '5796650', 'y'], files });
+  assert.equal(await STEP_HANDLERS['admin-secrets'](io, context()), true);
+  const sectionOf = (file, start) => readFileSync(path.resolve(file), 'utf8').split(start)[1].split('\n#')[0];
+  const texts = {
+    wizard: io.output.join('\n').split('Next, in this order:')[1],
+    docs: sectionOf('docs/setup.md', 'In a new organization, keep this order:'),
+    skill: sectionOf('.claude/skills/groundwork-setup/SKILL.md', '### Order from here'),
+  };
+  const order = ['App ID', 'apply-settings', 'release-dispatch', 'release-merge', 'Gate sweep: owner only', 'shadow', 'checks.required', 'active', 'apply-settings'];
+  for (const [name, text] of Object.entries(texts)) {
+    let position = 0;
+    for (const step of order) {
+      const found = text.indexOf(step, position);
+      assert.notEqual(found, -1, `${name}: ${step} after ${text.slice(0, position)}`);
+      position = found + step.length;
+    }
+  }
+  assert.doesNotMatch(readFileSync(path.resolve('.claude/skills/groundwork-setup/SKILL.md'), 'utf8'), /delete both/i);
+  assert.match(readFileSync(path.resolve('docs/setup.md'), 'utf8'), /secret `KEEPER_APP_KEY`: the `\.pem` kept from `admin-secrets`\. Only if it is gone, /);
+  assert.match(readFileSync(path.resolve('docs/setup.md'), 'utf8'), /Rotate a key.*RELEASE_APP_KEY.*KEEPER_APP_KEY.*only then delete the old key/);
 });
 
 const SIGNED_IN = { 'gh api user': { ...OK, stdout: 'WianVDM 4242\n' } };
@@ -750,4 +776,32 @@ test('#308 AC3 a default slug over 34 characters refuses before config.json or C
   await assert.rejects(STEP_HANDLERS['repo-copy'](io, { state: { ...stateWith(), org: longOrg }, statePath: STATE_PATH }), /34/);
   assert.deepEqual(snapshotCopyFiles(clone), before);
   assert.ok(!io.calls.some((call) => call.startsWith('git commit') || call.startsWith('gh repo')));
+});
+
+test('repo-copy removes groundwork legacyEpics and checks and keeps the layout of the rest', async (t) => {
+  const { clone, org, upstream } = cloneFixture(t);
+  const own = `  "legacyEpics": [334],\n  "checks": {\n    "required": [\n      "scripts"\n    ]\n  },\n`;
+  write(upstream, CONFIG_PATH, CONFIG_TEXT.replace('  "trustedAuthors"', `${own}  "trustedAuthors"`));
+  git(upstream, '-c', 'user.name=Upstream', '-c', 'user.email=upstream@example.com', 'commit', '-q', '-am', 'gate settings');
+  git(clone, 'pull', '-q', 'origin', 'main');
+  const io = cloneIo(clone, { answers: [...COPY_ANSWERS], org });
+  assert.equal(await repoCopy(io), true);
+  const text = readFileSync(path.join(clone, CONFIG_PATH), 'utf8');
+  assert.deepEqual(Object.keys(JSON.parse(text)).filter((key) => ['legacyEpics', 'checks'].includes(key)), []);
+  assert.ok(text.includes(`\n${INLINE_LINE}\n`));
+  assert.ok(io.output.includes("remove from it, as groundwork's own settings: legacyEpics, checks"));
+});
+
+test('repo-copy refuses by naming only the Gate key or the field it cannot rewrite', async (t) => {
+  const cases = [
+    ['  "trustedAuthors"', '  "checks": { "required": ["scripts"] }, "trustedAuthors"', /: delete checks from it, then rerun$/],
+    ['"accounts": {', '"accounts": { "note": {},', /^cannot update accounts in /],
+  ];
+  for (const [from, to, reason] of cases) {
+    const { clone, org, upstream } = cloneFixture(t);
+    write(upstream, CONFIG_PATH, CONFIG_TEXT.replace(from, to));
+    git(upstream, '-c', 'user.name=Upstream', '-c', 'user.email=upstream@example.com', 'commit', '-q', '-am', 'layout');
+    git(clone, 'pull', '-q', 'origin', 'main');
+    await assert.rejects(repoCopy(cloneIo(clone, { answers: [...COPY_ANSWERS], org })), { message: reason });
+  }
 });

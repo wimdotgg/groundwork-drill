@@ -1,0 +1,22 @@
+name: gate-signal
+
+# Only starts Gate (gate.yml). On pull request events GitHub runs the PR's own copy of this file, so the judge
+# trusts nothing it prints or concludes.
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened, ready_for_review, labeled, unlabeled]
+  pull_request_review:
+  merge_group:
+
+permissions: {}
+
+jobs:
+  signal:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha }}
+        run: echo "event=${EVENT_NAME} pr=${PR_NUMBER} sha=${HEAD_SHA}"

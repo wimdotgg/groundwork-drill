@@ -2,18 +2,21 @@ name: issue-format
 
 on:
   issues:
-    types: [opened, edited, reopened, typed, untyped]
+    types: [opened, edited, reopened, typed, untyped, labeled, unlabeled]
 
 permissions:
   contents: read
 
-# Out-of-order runs must not strip needs-format: the newest event runs last and an in-progress run is never cancelled.
+# Out-of-order runs must not strip needs-format: the newest checked event runs last and an in-progress run is never cancelled.
+# Label events that check nothing (native type, or needs-format itself) get their own group, so they replace no pending check.
 concurrency:
-  group: issue-format-${{ github.event.issue.number }}
+  group: issue-format-${{ github.event.issue.number }}${{ github.event.label && (github.event.issue.type || github.event.label.name == 'needs-format') && '-ignored' || '' }}
   cancel-in-progress: false
 
 jobs:
   issue-format:
+    if: >-
+      !github.event.label || (!github.event.issue.type && github.event.label.name != 'needs-format')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

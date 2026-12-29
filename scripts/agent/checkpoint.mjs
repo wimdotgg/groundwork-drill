@@ -4,11 +4,12 @@ import { spawn } from 'node:child_process';
 import { readFile, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
+import { MEANINGFUL_CHARACTER, PLACEHOLDER_TOKEN, stateFields } from '../ci/pr-metadata.mjs';
 import { CONFIG_DIR, ConfigError, loadConfig, repoRoot } from '../lib/config.mjs';
-import { apiPath, currentRepo, createClient, GitHubError } from '../lib/github.mjs';
-import { isValidSessionId, parseFooter } from '../lib/issue-model.mjs';
+import { apiPath, currentRepo, createClient, GitHubError, repoFromEnv } from '../lib/github.mjs';
+import { DEFAULT_BASE, footerRefusal, isValidSessionId, parseFooter } from '../lib/issue-model.mjs';
 import {
-  fillTemplate, parseSections, parseStateSection, replaceSection, templatePlaceholders,
+  fillTemplate, hasMarker, hasMarkerLine, parseSections, parseStateSection, replaceSection, stripCommentsAndFences, templatePlaceholders,
 } from '../lib/markdown.mjs';
 import './token.mjs'; // exits on an unsupported Node before the script runs
 
@@ -27,6 +28,10 @@ export class CheckpointError extends Error {
   }
 }
 
+const hasUnclosedComment = (text) => text.replace(/<!--[\s\S]*?-->/g, ' ').includes('<!--');
+const hasUnclosedBlock = (text) => hasUnclosedComment(text)
+  || !stripCommentsAndFences(`x${text}\nEND`).endsWith('END');
+
 function parseInput(text) {
   let input;
   try {
@@ -43,9 +48,22 @@ function parseInput(text) {
   if (typeof input.journal !== 'string' || input.journal.trim() === '') {
     throw new CheckpointError('input journal missing or empty');
   }
-  const splitters = STATE_FIELDS.filter((name) => fields[name].split(/\r?\n/).some((line) => line === FOOTER_BREAK || line.startsWith('## ')));
+  const splitters = STATE_FIELDS.filter((name) => fields[name].split(/\r\n?|\n/).some((line) => line === FOOTER_BREAK || line.startsWith('## ')));
   if (splitters.length > 0) throw new CheckpointError(`input fields would split the State section: ${splitters.join(', ')}`);
+  const comments = STATE_FIELDS.filter((name) => hasUnclosedBlock(fields[name]));
+  if (comments.length > 0) {
+    throw new CheckpointError(`input fields have an unclosed comment or code fence: ${comments.join(', ')}; close or remove the comment or fence`);
+  }
   return { fields, journal: input.journal.trim() };
+}
+
+// Reads a value as Gate does, so that a checkpoint never writes a State section that Gate refuses.
+function refuseUnusableFields(fields) {
+  const shown = (name) => parseSections(`## State\n${name}: ${fields[name]}`).byName.State;
+  const empty = STATE_FIELDS.filter((name) => !MEANINGFUL_CHARACTER.test(stateFields(shown(name)).get(name.toLowerCase()) ?? ''));
+  if (empty.length > 0) throw new CheckpointError(`input fields in which Gate finds no letter or digit: ${empty.join(', ')}`);
+  const bracketed = STATE_FIELDS.filter((name) => shown(name).match(PLACEHOLDER_TOKEN));
+  if (bracketed.length > 0) throw new CheckpointError(`input fields hold text between < and >: ${bracketed.join(', ')}; Gate reads it as a placeholder, also in backticks, so write it without them`);
 }
 
 function currentCheckpointNumber(body) {
@@ -65,6 +83,12 @@ function render({ input, header, templates, limits }) {
   const keys = { ...header };
   for (const name of STATE_FIELDS) keys[name.toLowerCase()] = input.fields[name];
   const state = fillTemplate(templates.state, keys).text.trimEnd();
+  // Backticks of two fields can pair up, so the fields are checked together as well.
+  if ([state, ...STATE_FIELDS.map((name) => input.fields[name])].some((text) => hasMarkerLine(text, 'released'))) {
+    const released = STATE_FIELDS.filter((name) => hasMarker(input.fields[name], 'released'));
+    throw new CheckpointError(`input fields hold the released marker alone on a line, which would release this claim: ${released.join(', ')}; name it without its angle brackets or remove it`);
+  }
+  refuseUnusableFields(input.fields);
   const comment = fillTemplate(templates.comment, { ...header, journal: input.journal });
   if (comment.unfilled.length > 0) throw new CheckpointError(`journal comment has unfilled ${comment.unfilled.join(', ')}`);
   if (templatePlaceholders(state).length > 0) throw new CheckpointError('State still has a <...> placeholder');
@@ -76,16 +100,25 @@ function render({ input, header, templates, limits }) {
 }
 
 async function findPullRequest({ client, repo, branch }) {
-  const pulls = await client.request('GET', apiPath('/repos/{owner}/{repo}/pulls', repo), {
+  const pulls = await client.paginate(apiPath('/repos/{owner}/{repo}/pulls', repo), {
     query: { head: `${repo.owner}:${branch}`, state: 'open' },
   });
-  return pulls.data[0] ?? null;
+  // GitHub answers `head=owner:branch` with PRs from the owner's forks too.
+  const ownRepository = `${repo.owner}/${repo.repo}`.toLowerCase();
+  return pulls.find((pull) => pull.head?.repo?.full_name?.toLowerCase() === ownRepository) ?? null;
 }
 
-async function push({ git, branch }) {
+async function push({ git, branch, base }) {
   const { code, stderr } = await git(['push', 'origin', branch]);
   if (code === 0) return;
-  throw new CheckpointError(`push of ${branch} was rejected: ${stderr.trim().split('\n')[0] || `git exit ${code}`}`);
+  const lines = stderr.trim().split(/\r?\n/).map((line) => line.trim());
+  const selected = lines.find((line) => /^! \[(?:rejected|remote rejected|remote failure)\]/.test(line))
+    ?? lines.find((line) => /^remote:\s*\S/.test(line))
+    ?? lines.find((line) => line.startsWith('fatal:'))
+    ?? lines[0];
+  const baseStep = base === DEFAULT_BASE || /^epic\/\d+$/.test(base) ? `update from the base with git merge origin/${base}` : 'the PR base is unexpected; stop and ask';
+  const nextStep = `if the remote branch moved, merge origin/${branch}; ${baseStep}; never rebase or force`;
+  throw new CheckpointError(`push of ${branch} was rejected: ${selected || `git exit ${code}`}; ${nextStep}`);
 }
 
 async function readInput(file) {
@@ -145,9 +178,10 @@ export async function runCheckpoint({ options, root, client, repo, git, now = ()
   if (pr === null && auto) return { ok: true, skipped: `no open PR for ${branch}` };
   if (pr === null) throw new CheckpointError(`no open PR for ${branch}`);
   if (auto && !pr.draft) return { ok: true, skipped: 'PR is not a draft' };
+  const base = pr.base.ref;
 
   const footer = parseFooter(pr.body ?? '');
-  if (footer === null) throw new CheckpointError('PR body has no Agent footer');
+  if (footer === null) throw new CheckpointError(footerRefusal(pr.body ?? '', pr.number));
   if (footer.session !== session) {
     throw new CheckpointError(`PR footer names session ${footer.session}`, EXIT_HELD);
   }
@@ -155,8 +189,8 @@ export async function runCheckpoint({ options, root, client, repo, git, now = ()
   if (inputText === null && !auto) throw new CheckpointError(`input file ${options.input} not found`);
   const current = currentCheckpointNumber(pr.body);
   if (inputText === null) {
-    await push({ git, branch });
-    return { ok: true, number, pr: pr.number, checkpoint: current };
+    await push({ git, branch, base });
+    return { ok: true, number, pr: pr.number, checkpoint: current, base };
   }
 
   const checkpoint = current + 1;
@@ -167,11 +201,11 @@ export async function runCheckpoint({ options, root, client, repo, git, now = ()
   const rendered = render({
     input: parseInput(inputText), header, templates: await loadTemplates(root), limits: config.limits,
   });
-  await push({ git, branch });
+  await push({ git, branch, base });
   await postState({ client, repo, pr, body: pr.body, state: rendered.state });
   await postJournal({ client, repo, pr, comment: rendered.comment });
   await removeInput(path.resolve(root, options.input));
-  return { ok: true, number, pr: pr.number, checkpoint };
+  return { ok: true, number, pr: pr.number, checkpoint, base };
 }
 
 const gitIn = (cwd) => (args) => {
@@ -238,7 +272,7 @@ function parseOptions(argv, env) {
 function report(result, json) {
   if (json) return `${JSON.stringify(result)}\n`;
   if (result.skipped) return `checkpoint skipped: ${result.skipped}\n`;
-  return `checkpoint ${result.checkpoint} done on PR #${result.pr}\n`;
+  return `checkpoint ${result.checkpoint} done on PR #${result.pr} (base ${result.base})\n`;
 }
 
 async function main(argv, env) {
@@ -250,7 +284,8 @@ async function main(argv, env) {
   }
   const root = repoRoot(import.meta.url);
   const result = await runCheckpoint({
-    options, root, client: createClient({ env }), repo: await currentRepo(), git: gitIn(root),
+    options, root, client: createClient({ env }),
+    repo: env.GITHUB_REPOSITORY ? repoFromEnv(env) : await currentRepo(), git: gitIn(root),
   });
   process.stdout.write(report(result, options.json));
   return 0;
@@ -266,6 +301,6 @@ if (import.meta.main) {
       ? error.message.split(/\r?\n/)[0] : 'checkpoint: failed';
     process.exitCode = error.exitCode ?? EXIT_ERROR;
     if (wantsJson) process.stdout.write(`${JSON.stringify({ ok: false, reason })}\n`);
-    else console.error(reason);
+    console.error(reason);
   }
 }

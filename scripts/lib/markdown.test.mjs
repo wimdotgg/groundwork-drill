@@ -2,9 +2,10 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   stripCommentsAndFences, parseSections, findClosingRefs, criterionIds, parseTable,
-  parseStateSection, templatePlaceholders, replaceSection, hasMarker, addMarker,
-  removeMarker, formFieldLabels, fillTemplate, templateSection,
+  parseStateSection, templatePlaceholders, replaceSection, hasMarker, hasMarkerLine, removeMarkerLine, addMarker,
+  removeMarker, formFieldLabels, fillTemplate, templateSection, unclosedComment, firstHiddenLine,
 } from './markdown.mjs';
+import { validateIssueBody } from './issue-model.mjs';
 
 test('stripCommentsAndFences removes backtick and tilde fences and multi-line comments', () => {
   const text = ['a', '```js', 'x', '```', 'b', '~~~~', 'y', '~~~~', 'c <!-- one', 'two --> d'].join('\n');
@@ -153,6 +154,21 @@ test('markers: has, add (idempotent), remove', () => {
   assert.equal(hasMarker('<!-- groundwork:released -->', 'claim'), false);
 });
 
+test('hasMarkerLine accepts only a standalone live marker line', () => {
+  const marker = '<!-- groundwork:released -->';
+  const cases = [
+    [marker, true], [`   ${marker} \t`, true], [`    ${marker}`, false],
+    [`\`${marker}\``, false], [`${marker} text`, false],
+    [`<!--\n${marker}\n-->`, false], [`\`\`\`\n${marker}\n\`\`\``, false],
+    [`<!-- open\n${marker}`, false], [`<!-- other -->\n${marker}`, true],
+    [`<!-- open\n${marker}\n\ntext\n${marker}`, true],
+  ];
+  for (const [body, expected] of cases) assert.equal(hasMarkerLine(body, 'released'), expected, body);
+  assert.equal(hasMarkerLine(marker, 'claim'), false);
+  const mixed = `<!-- open\n${marker}\ntext\n${marker}\n\`${marker}\``;
+  assert.equal(removeMarkerLine(mixed, 'released'), `<!-- open\n${marker}\ntext\n\`${marker}\``);
+});
+
 test('formFieldLabels reads label values by regex', () => {
   const yaml = [
     'name: Feature', 'body:', '  - type: textarea', '    attributes:', '      label: Outcome',
@@ -219,10 +235,79 @@ test('parseSections handles a "constructor" heading', () => {
   assert.deepEqual(result.duplicates, []);
 });
 
-test('replaceSection treats an unclosed comment as live text, like the strip scan', () => {
-  const body = '<!-- never closed\n## A\nold\n';
-  assert.equal(stripCommentsAndFences(body), body);
-  assert.equal(replaceSection(body, 'A', 'new'), '<!-- never closed\n## A\nnew\n');
+test('unclosed line-start comments hide the tail from every Markdown scan', () => {
+  assert.deepEqual(findClosingRefs('<!-- hidden\nCloses #7'), []);
+  assert.deepEqual(findClosingRefs('before <!-- literal\nCloses #7').map((ref) => ref.number), [7]);
+  for (const indent of ['', ' ', '  ', '   ']) {
+    assert.deepEqual(findClosingRefs(`${indent}<!-- hidden\nCloses #7`), []);
+  }
+  for (const indent of ['    ', '\t']) {
+    assert.deepEqual(findClosingRefs(`${indent}<!-- literal\nCloses #7`).map((ref) => ref.number), [7]);
+  }
+  const body = '## Visible\nyes\n   <!-- hidden\n## Hidden\nCloses #7';
+  assert.deepEqual(parseSections(body).sections.map((section) => section.name), ['Visible']);
+  assert.deepEqual(findClosingRefs(body), []);
+  assert.equal(replaceSection(body, 'Visible', 'new'), '## Visible\nnew\n\n   <!-- hidden\n## Hidden\nCloses #7\n');
+});
+
+test('unclosed comment masking handles literal openers, short comments and CRLF', () => {
+  const mixed = 'before <!-- literal\nCloses #7\n<!-- hidden\nCloses #8';
+  assert.deepEqual(findClosingRefs(mixed).map((ref) => ref.number), [7]);
+  const closedFirst = '<!-- Closes #6 -->\nCloses #7\n<!-- hidden\nCloses #8';
+  assert.deepEqual(findClosingRefs(closedFirst).map((ref) => ref.number), [7]);
+  for (const opener of ['<!-->', '<!--->']) {
+    assert.deepEqual(findClosingRefs(`${opener}\nCloses #7`).map((ref) => ref.number), [7]);
+    const followedByComment = `Closes #5\n${opener}\nCloses #999\n<!-- closed -->`;
+    assert.deepEqual(findClosingRefs(followedByComment).map((ref) => ref.number), [5, 999]);
+  }
+  assert.deepEqual(findClosingRefs(crlf('Closes #6\n<!-- hidden\nCloses #7')).map((ref) => ref.number), [6]);
+  assert.deepEqual(findClosingRefs('Closes #6\n<!--').map((ref) => ref.number), [6]);
+  assert.equal(stripCommentsAndFences('Closes #6\n<!--'), 'Closes #6\n');
+  assert.deepEqual(findClosingRefs('```\n<!-- hidden\n```\nCloses #7').map((ref) => ref.number), [7]);
+});
+
+test('replaceSection inserts before a hidden tail and replaces it on a second run', () => {
+  const tail = '  <!-- hidden\n## State\nold\nkeep these bytes !\n';
+  const once = replaceSection(`## A\nx\n${tail}`, 'State', 'new');
+  assert.equal(once, `## A\nx\n\n## State\nnew\n\n${tail}`);
+  assert.ok(once.endsWith(tail));
+  assert.equal(replaceSection(once, 'State', 'next'), `## A\nx\n\n## State\nnext\n\n${tail}`);
+});
+
+test('replaceSection ends a visible last section at the hidden tail', () => {
+  const body = '## A\nold\n<!-- hidden\nkeep\n';
+  assert.equal(replaceSection(body, 'A', 'new'), '## A\nnew\n\n<!-- hidden\nkeep\n');
+  assert.equal(replaceSection(crlf(body), 'A', 'new'), '## A\nnew\n\n<!-- hidden\nkeep\n');
+});
+
+test('templateSection stops at the hidden tail and round-trips through replaceSection', () => {
+  const body = '## Decisions\nold\n<!-- hidden\nkeep\n';
+  const section = templateSection(body, 'Decisions');
+  assert.equal(section, 'old');
+  const updated = replaceSection(body, 'Decisions', `${section}\n- new line`);
+  assert.equal(updated, '## Decisions\nold\n- new line\n\n<!-- hidden\nkeep\n');
+  assert.equal(updated.match(/<!-- hidden/g).length, 1);
+  assert.ok(updated.indexOf('- new line') < updated.indexOf('<!-- hidden'));
+});
+
+test('replaceSection inserts before the first of two hidden-tail openers', () => {
+  const body = '## A\nx\n<!-- first\nhidden\n<!-- second\nmore\n';
+  assert.equal(
+    replaceSection(body, 'Decisions', 'new'),
+    '## A\nx\n\n## Decisions\nnew\n\n<!-- first\nhidden\n<!-- second\nmore\n',
+  );
+});
+
+test('validateIssueBody rejects Spike sections hidden by an unclosed comment', () => {
+  const sections = '## Question\nQ\n## Serves\nE1\n## Timebox\n1h\n## Output\nO';
+  assert.deepEqual(validateIssueBody({ type: 'Spike', body: sections }), { ok: true, errors: [] });
+  const result = validateIssueBody({ type: 'Spike', body: `<!-- hidden\n${sections}` });
+  assert.equal(result.ok, false);
+  const suffix = ': the unclosed comment on line 1 hides it; close the comment with --> before that heading.';
+  assert.deepEqual(result.errors, [
+    `Missing section ## Question${suffix}`, `Missing section ## Serves${suffix}`,
+    `Missing section ## Timebox${suffix}`, `Missing section ## Output${suffix}`,
+  ]);
 });
 
 test('parseStateSection appends continuation lines to the previous field', () => {
@@ -286,4 +371,56 @@ test('templateSection returns the raw section with markers, or null', () => {
   assert.equal(templateSection(file, 'One'), 'first <n>\n<!-- groundwork:claim -->');
   assert.equal(templateSection(file, 'Two'), '<!-- ## Three -->\nsecond');
   assert.equal(templateSection(file, 'Three'), null);
+});
+
+test('unclosedComment names the hidden tail headings and source line', () => {
+  const body = crlf('## Visible\nyes\n<!-- hidden\n## Goal (draft)\ng\n## State  (checkpoint 1)\n');
+  assert.deepEqual(unclosedComment(body), { line: 3, sections: ['Goal', 'State'] });
+  assert.equal(unclosedComment('<!-- closed -->\n## Goal'), null);
+  assert.equal(unclosedComment('before <!-- literal\n## Goal'), null);
+});
+
+test('firstHiddenLine returns the first full hidden source line in one section', () => {
+  const cases = [
+    ['## Release notes\n<!-- note -->', '<!-- note -->'],
+    ['## Release notes\n- ok <!-- note -->', '- ok <!-- note -->'],
+    ['## Release notes\n```js\n- x\n```', '```js'],
+    ['## Release notes\n- ok\n<!-- hidden', '<!-- hidden'],
+    ['<!-- outside -->\n## Release notes\n- `ok`', null],
+    ['## Release notes\n- ok\n## State\n<!-- hidden -->', null],
+    ['## Release notes\n- ok\n---\nAgent: a/b · session s1\n<!-- groundwork:released -->', null],
+  ];
+  for (const [body, expected] of cases) assert.equal(firstHiddenLine(body, 'Release notes'), expected, body);
+});
+
+test('a comment opener inside an inline code span stays text; the first opener wins', () => {
+  const cases = [
+    ['span before a second reference', 'Closes #1\nuse `<!--` here\nCloses #2\n<!-- note -->', [1, 2]],
+    ['double backtick span', 'a ``<!-- ` x`` b\nCloses #2\n<!-- note -->', [2]],
+    ['escaped backtick', 'a \\`<!-- b\nCloses #9\n-->\nCloses #2', [2]],
+    ['unmatched backtick before a comment', 'a ` b <!-- Closes #9 --> c\nCloses #2', [2]],
+    ['comment holding backticks', 'x <!-- a ` b --> Closes #2 ` y', [2]],
+    ['HTML block line inside an open run', 'a ` b\n<!-- Closes #9 -->\nCloses #2 `', [2]],
+    ['block quote continuation', '>> see `foo\n>> bar` Closes #2 and `x`\n\n> ```\n> Closes #8\n> ```', [2]],
+    ['raw HTML block', '<section>\n`<!-- x` Closes #9 -->\n</section>\n\nCloses #2', [2]],
+    ['fence in a list item', '1. a\n\n    ```\n    b\n\n    Closes #8\n    ```\n\nCloses #2', [2]],
+    ['table cell', '| a | b |\n|---|---|\n| x ` | <!-- q ` Closes #9 --> |\n\nCloses #2', [2]],
+    ['span cut by a blank line', 'a ` b\n\nc <!-- Closes #9 --> d ` e\nCloses #2', [2]],
+    ...[['1. a', '2.'], ['9) a', '10)'], ['- a', '    -'], ['| a', '|'], ['a', '===\n']].map(([first, next]) => [next, `${first} \` b\n${next} c <!-- Closes #9 --> d \` e\nCloses #2`, [2]]),
+    ['heading', '## a ` b\nc <!-- Closes #9 --> d ` e\nCloses #2', [2]],
+    ['closing reference in a span', 'Use `Closes #1 <!--` and ``Fixes #2``\nCloses #3\n<!-- note -->', [3]],
+  ];
+  for (const [name, body, numbers] of cases) assert.deepEqual(findClosingRefs(body).map((ref) => ref.number), numbers, name);
+  for (const [name, body] of cases) assert.doesNotMatch(stripCommentsAndFences(body), /#9/, name);
+  assert.equal(stripCommentsAndFences('a `<!-- b` c\n<!-- d -->'), 'a `<!-- b` c\n');
+  const criteria = '## Acceptance criteria\n- [ ] AC1 quote `<!--` here\n- [ ] AC2 two\n\n<!-- note -->\n';
+  assert.deepEqual(criterionIds(parseSections(criteria).byName['Acceptance criteria'], 'AC'), ['AC1', 'AC2']);
+  assert.deepEqual(criterionIds(stripCommentsAndFences('<details>\n<summary>`<!--` old</summary>\n\n- [ ] AC9 hidden\n-->\n</details>\n\n- [ ] AC1 x'), 'AC'), ['AC1']);
+});
+
+test('the scan stays linear on many unmatched backtick runs', () => {
+  const lengths = Array.from({ length: 400 }, (_, index) => '`'.repeat(index + 1)).join(' ');
+  for (const text of [lengths, `a ${'`'.repeat(100000)}`, '` '.repeat(50001), 'a `b\n'.repeat(50000)]) {
+    assert.equal(stripCommentsAndFences(`${text}\n<!-- x -->`), `${text}\n`);
+  }
 });

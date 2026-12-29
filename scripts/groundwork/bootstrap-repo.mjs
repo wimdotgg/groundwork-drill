@@ -1,9 +1,8 @@
 import { createHash } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { GitHubError, apiPath } from '../lib/github.mjs';
-import { validateIssueBody } from '../lib/issue-model.mjs';
-import { SettingsError } from '../lib/settings.mjs';
-import { rulesetNameLiteral } from './apply-settings.mjs';
+import { validateIssueSyntax } from '../lib/issue-model.mjs';
+import { SettingsError, rulesetNameLiteral } from '../lib/settings.mjs';
 import { normalizeLabel, sameLogin } from '../lib/trust.mjs';
 import { ADOPT_KEPT_PATHS, ADOPT_UNWRITTEN_PATHS, CODEOWNERS_PATH, SYMLINK_MODE } from './bootstrap-tree.mjs';
 
@@ -234,22 +233,6 @@ export async function requireMainHead({ client, org, repo, headSha }) {
   return head;
 }
 
-/**
- * Spec 14.4: before the kit merge an adopted repository only gains the kit labels it lacks (Dependabot needs
- * `dependencies`), so a refused commit leaves no project label changed or deleted.
- * @param {{ client: import('../lib/github.mjs').GitHubClient, org: string, repo: string,
- *   labels: Array<{ name: string, color: string, description: string }> }} options the kit labels
- * @returns {Promise<number>} how many were created
- */
-export async function createMissingLabels({ client, org, repo, labels }) {
-  const live = new Set((await client.paginate(repoPath(org, repo, '/labels'))).map((label) => normalizeLabel(label.name)));
-  const missing = labels.filter((label) => !live.has(normalizeLabel(label.name)));
-  for (const { name, color, description } of missing) {
-    await client.request('POST', repoPath(org, repo, '/labels'), { body: { name, color, description } });
-  }
-  return missing.length;
-}
-
 async function readMainHead({ client, org, repo }) {
   const { data: ref } = await client.request('GET', repoPath(org, repo, `/git/ref/heads/${DEFAULT_BRANCH}`));
   return ref.object.sha;
@@ -477,7 +460,7 @@ export async function readAdoptionReport({ client, org, repo, kitLabels, empty, 
   const tags = empty ? [] : (await client.paginate(repoPath(org, repo, '/git/matching-refs/tags/v'))).map((ref) => String(ref.ref).slice(TAG_REF_PREFIX.length));
   const environments = await client.paginate(repoPath(org, repo, '/environments'), { itemsKey: 'environments' });
   const issues = (await client.paginate(repoPath(org, repo, '/issues'), { query: { state: 'open' } })).filter((issue) => !issue.pull_request);
-  const unformatted = issues.filter((issue) => !validateIssueBody({ type: issue.type?.name ?? null, body: issue.body ?? '' }).ok);
+  const unformatted = issues.filter((issue) => !validateIssueSyntax({ type: issue.type?.name ?? null, body: issue.body ?? '' }).ok);
   return [
     ...rulesetRows(rulesets, 'rulesets the sync deletes'),
     { name: 'labels the sync deletes', detail: listNames(labels) },

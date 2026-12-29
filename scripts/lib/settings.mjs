@@ -2,7 +2,7 @@ import { readdir, readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { CONFIG_DIR, ConfigError } from './config.mjs';
 import { GitHubError, apiPath } from './github.mjs';
-import { resolveActor, sameLogin } from './trust.mjs';
+import { normalizeLabel, resolveActor, sameLogin } from './trust.mjs';
 
 /** @typedef {import('./config.mjs').Config} Config */
 /** @typedef {{ name: string, color: string, description: string }} Label */
@@ -18,8 +18,9 @@ import { resolveActor, sameLogin } from './trust.mjs';
  *   teamAccess:   Array<{ team: string, permission: string }>, one entry per team with access to the repo
  *   security:     { private_vulnerability_reporting: boolean, vulnerability_alerts: boolean,
  *                   automated_security_fixes: boolean, code_scanning_default_setup: { state: string } }
- *   actions:      { permissions: object, workflow: object, fork_pr_contributor_approval: object },
- *                 the bodies of the three /actions/permissions endpoints
+ *   actions:      { permissions: object, workflow: object, fork_pr_contributor_approval: object,
+ *                   eventPolicies?: object[]|null }, the three /actions/permissions bodies and, only when requested,
+ *                 full named event-policy details; null means policy reads were denied or missing
  *   variables:    Array<{ name: string, value: string }>, GET /actions/variables `variables`
  *   environments: Array<{ name: string, can_admins_bypass: boolean, prevent_self_review: boolean,
  *                   reviewers: string[], deployment_refs: Array<{ name: string, type: 'branch'|'tag' }>,
@@ -43,6 +44,8 @@ const SETTINGS_KEYS = [
   'schemaVersion', 'repository', 'controlRepository', 'teamAccess', 'security', 'actions', 'variables', 'environments',
 ];
 const ARRAY_SECTIONS = ['teamAccess', 'variables', 'environments', 'labels', 'rulesets'];
+const KEEPER_ENVIRONMENT = 'main';
+const GATE_SWITCH = 'GATE_MODE';
 const ENVIRONMENT_STRING_LISTS = ['reviewers', 'secrets', 'variables'];
 const ENVIRONMENT_REPOS =['all', 'projects', 'control'];
 const ASSERT_WHEN_VALUES =['kitInstalled', 'deployReady'];
@@ -50,6 +53,17 @@ const CODE_SCANNING_RULE = 'code_scanning';
 const CODE_SCANNING_SETUP_KEY = 'code_scanning_default_setup';
 const ORGANIZATION_ADMIN = 'OrganizationAdmin';
 const MAIN_RULESET = 'main';
+// GitHub sets these on a rule and no write accepts them, so their presence is not drift.
+const READ_ONLY_RULE_KEYS = ['ruleset_id', 'ruleset_source', 'ruleset_source_type'];
+// Objects GitHub leaves out of a response when the token lacks the permission, by path.
+const REDACTION_PERMISSIONS = { security_and_analysis: 'needs admin access to the repository' };
+
+export const PROTECTED_LABELS_EVENT_POLICY = Object.freeze({
+  name: 'protected-labels-events',
+  enforcement: 'active',
+  conditions: { workflow_path: { include: ['.github/workflows/protected-labels.yml'], exclude: [] } },
+  rules: [{ type: 'restrict_action_events', parameters: { allowed_events: ['issues', 'pull_request_target'] } }],
+});
 
 export class SettingsError extends Error {
   /**
@@ -62,6 +76,12 @@ export class SettingsError extends Error {
     this.file = file;
   }
 }
+
+/**
+ * A ruleset name as an ASCII JSON string literal that pastes into `--args`: run pages show printable ASCII only and turn
+ * `<>|` and backticks into quotes, so those characters and every non-ASCII one become `\u` escapes.
+ */
+export const rulesetNameLiteral = (name) => JSON.stringify(name).replace(/[^\x20-\x7e]|[`<>|]/g, (char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, '0')}`);
 
 const isPlainObject = (value) => typeof value === 'object' && value !== null && !Array.isArray(value);
 
@@ -99,6 +119,11 @@ function checkSettings(file, settings) {
     }
   }
   for (const [name, environment] of Object.entries(settings.environments ?? {})) checkEnvironment(file, name, environment);
+  const policies = settings.actions?.eventPolicies;
+  if (policies === undefined) return;
+  const valid = Array.isArray(policies) && policies.length <= 1 && policies.every((policy) =>
+    covers(policy, PROTECTED_LABELS_EVENT_POLICY) && covers(PROTECTED_LABELS_EVENT_POLICY, policy));
+  if (!valid) throw new SettingsError(`${SETTINGS_FILE}: actions.eventPolicies allows only the exact protected-labels-events policy`, file);
 }
 
 function checkEnvironment(file, name, environment) {
@@ -206,7 +231,7 @@ export async function loadDesiredState({ root }) {
   return { settings, labels: labelsJson.labels, rulesets };
 }
 
-async function lookupAppId(key, { client, config }) {
+export async function lookupAppId(key, { client, config }) {
   if (!Object.hasOwn(config.apps, key)) throw new SettingsError(`placeholder {{app-id:${key}}}: unknown app key "${key}"`);
   const slug = config.apps[key];
   let response;
@@ -269,14 +294,39 @@ export function covers(live, desired) {
   return live === desired;
 }
 
-function coversEach(live, desired) {
+const eventPolicyBody = (policy) => ({
+  name: policy?.name, enforcement: policy?.enforcement, conditions: policy?.conditions, rules: policy?.rules,
+});
+
+export const namedEventPolicies = (policies, name) => policies.filter((policy) => policy?.name?.toLowerCase() === name.toLowerCase());
+
+/** Covers both directions so an extra live rule or pattern is a difference; metadata is ignored. */
+export function sameEventPolicy(live, desired) {
+  return covers(eventPolicyBody(live), eventPolicyBody(desired)) && covers(eventPolicyBody(desired), eventPolicyBody(live));
+}
+
+function coversEach(live, desired, matches = covers) {
   const unused = [...live];
   return desired.every((item) => {
-    const index = unused.findIndex((candidate) => covers(candidate, item));
+    const index = unused.findIndex((candidate) => matches(candidate, item));
     if (index === -1) return false;
     unused.splice(index, 1);
     return true;
   });
+}
+
+/** Like covers, but an undeclared live value must be empty or off: apply sends only the desired state and drops it. */
+function coversWritable(live, desired) {
+  if (Array.isArray(desired)) return Array.isArray(live) && live.length === desired.length && coversEach(live, desired, coversWritable);
+  if (!isPlainObject(desired)) return live === desired;
+  if (!isPlainObject(live)) return false;
+  const extrasOff = Object.entries(live).every(([key, value]) => Object.hasOwn(desired, key) || isEmptyOrOff(value));
+  return extrasOff && Object.entries(desired).every(([key, value]) => coversWritable(live[key], value));
+}
+
+function coversRule(liveRule, desiredRule) {
+  const writable = Object.entries(liveRule).filter(([key]) => !READ_ONLY_RULE_KEYS.includes(key));
+  return coversWritable(Object.fromEntries(writable), desiredRule);
 }
 
 function flattenLeaves(value, prefix = '') {
@@ -316,6 +366,28 @@ function leafRow(section, item, liveValue, mismatch) {
   return row(section, item.key, item.desired, liveValue, mismatch);
 }
 
+/**
+ * The parent that hides a leaf: a non-object at any depth, or an absent first segment, which is a field GitHub left out
+ * of the response. An absent parent further down is only a missing leaf.
+ */
+function hiddenParent(value, keyPath) {
+  const names = keyPath.split('.').slice(0, -1);
+  let current = value;
+  for (const [depth, name] of names.entries()) {
+    current = current?.[name];
+    if (isPlainObject(current)) continue;
+    if (current === undefined && depth > 0) return null;
+    return { parentPath: names.slice(0, depth + 1).join('.'), value: current };
+  }
+  return null;
+}
+
+function hiddenLive({ parentPath, value }) {
+  const permission = REDACTION_PERMISSIONS[parentPath];
+  if (!permission) return value ?? null;
+  return `redacted (${value === undefined ? 'absent' : JSON.stringify(value)}); ${permission}`;
+}
+
 function compareLeaves(section, desiredObject, live, signals) {
   const items = flattenLeaves(desiredObject ?? {}).filter((item) => item.key !== '');
   const read = readableSection(live, section);
@@ -323,7 +395,11 @@ function compareLeaves(section, desiredObject, live, signals) {
   return items.map((item) => {
     const deferrable = section === 'security'
       && (item.key === CODE_SCANNING_SETUP_KEY || item.key.startsWith(`${CODE_SCANNING_SETUP_KEY}.`));
-    return leafRow(section, item, getPath(read.value, item.key), deferrable ? codeScanningMismatch(signals) : 'differ');
+    const mismatch = deferrable ? codeScanningMismatch(signals) : 'differ';
+    // A leaf not asserted yet keeps its deferred or undecidable result; an asserted one under a hidden parent was never read.
+    const parent = mismatch === 'differ' ? hiddenParent(read.value, item.key) : null;
+    if (parent) return row(section, item.key, item.desired, hiddenLive(parent), 'unreadable');
+    return leafRow(section, item, getPath(read.value, item.key), mismatch);
   });
 }
 
@@ -388,7 +464,13 @@ function sameMembers(live, desired, same) {
   return live.length === desired.length && desired.every((item) => live.some((candidate) => same(candidate, item)));
 }
 
-function compareEnvironment(name, spec, liveEnvironment, config) {
+/** Gate alone uses the keeper values, so they are due once it is switched on; an unreadable switch counts as on. */
+function absentValueResult(name, live) {
+  const read = name === KEEPER_ENVIRONMENT ? readableSection(live, 'variables') : null;
+  return read && !read.value.some((variable) => variable?.name === GATE_SWITCH) ? 'deferred' : 'missing';
+}
+
+function compareEnvironment({ name, spec, liveEnvironment, config, absent }) {
   const rows = [];
   const add = (key, desired, live, matches) => rows.push(row('environments', `${name}.${key}`, desired, live, matches ? 'match' : 'differ'));
   add('can_admins_bypass', spec.can_admins_bypass, liveEnvironment.can_admins_bypass, liveEnvironment.can_admins_bypass === spec.can_admins_bypass);
@@ -402,7 +484,7 @@ function compareEnvironment(name, spec, liveEnvironment, config) {
   for (const kind of ['secrets', 'variables']) {
     for (const entry of spec[kind] ?? []) {
       const present = (liveEnvironment[kind] ?? []).includes(entry);
-      rows.push(row('environments', `${name}.${kind}.${entry}`, entry, present ? entry : null, present ? 'match' : 'missing'));
+      rows.push(row('environments', `${name}.${kind}.${entry}`, entry, present ? entry : null, present ? 'match' : absent));
     }
   }
   return rows;
@@ -415,8 +497,21 @@ function compareEnvironments(settings, live, { repoKind: kind, config }) {
   return selected.flatMap(([name, spec]) => {
     const liveEnvironment = read.value.find((candidate) => candidate?.name === name);
     if (!liveEnvironment) return [row('environments', name, spec, null, 'missing')];
-    return compareEnvironment(name, spec, liveEnvironment, config);
+    return compareEnvironment({ name, spec, liveEnvironment, config, absent: absentValueResult(name, live) });
   });
+}
+
+function compareEventPolicies(settings, live) {
+  const [desired] = settings.actions?.eventPolicies ?? [];
+  if (!desired) return [];
+  const key = `eventPolicies.${desired.name}`;
+  const read = readableSection(live, 'actions');
+  if (!read || !Array.isArray(read.value.eventPolicies)) return [row('actions', key, desired, null, 'unreadable')];
+  const matches = namedEventPolicies(read.value.eventPolicies, desired.name);
+  if (matches.length === 0) return [row('actions', key, desired, null, 'missing')];
+  const isMatch = matches.length === 1 && matches[0].name === desired.name && matches[0].source_type === 'Repository'
+    && sameEventPolicy(matches[0], desired);
+  return [row('actions', key, desired, matches.length === 1 ? matches[0] : matches, isMatch ? 'match' : 'differ')];
 }
 
 function compareLabels(labels, live) {
@@ -448,6 +543,26 @@ function sameBypassActors(live, desired) {
   return left.length === right.length && coversEach(left, right);
 }
 
+function isEmptyOrOff(value) {
+  if (value === null || value === undefined || value === false || value === '') return true;
+  if (Array.isArray(value)) return value.length === 0;
+  if (isPlainObject(value)) return Object.values(value).every(isEmptyOrOff);
+  return false;
+}
+
+function undeclaredParameterRows(rulesetName, desiredRule, liveRule) {
+  const declared = desiredRule.parameters ?? {};
+  return Object.entries(liveRule.parameters ?? {})
+    .filter(([parameter, value]) => !Object.hasOwn(declared, parameter) && !isEmptyOrOff(value))
+    .map(([parameter, value]) => row(
+      'rulesets',
+      `${rulesetName}.rules.${desiredRule.type}.${parameter}`,
+      'undeclared; owner decides: declare it in the ruleset file or turn it off live',
+      value,
+      'extra',
+    ));
+}
+
 /**
  * A live-only rule type is `extra`, including `code_scanning` on a template `main` that lacks it: projects commit
  * the rule before pass 2 (spec 14.2 step 4). A live rule that exists but is weaker than desired is always `differ`.
@@ -455,13 +570,14 @@ function sameBypassActors(live, desired) {
 function compareRules(rulesetName, desiredRules, liveRules, signals) {
   const liveByType = new Map(liveRules.map((rule) => [rule.type, rule]));
   const desiredTypes = new Set(desiredRules.map((rule) => rule.type));
-  const rows = desiredRules.map((rule) => {
+  const rows = desiredRules.flatMap((rule) => {
     const key = `${rulesetName}.rules.${rule.type}`;
     const liveRule = liveByType.get(rule.type);
     const deferrable = rulesetName === MAIN_RULESET && rule.type === CODE_SCANNING_RULE;
     const mismatch = deferrable ? codeScanningMismatch(signals) : 'differ';
-    if (!liveRule) return row('rulesets', key, rule, null, mismatch === 'differ' ? 'missing' : mismatch);
-    return row('rulesets', key, rule, liveRule, covers(liveRule, rule) ? 'match' : 'differ');
+    if (!liveRule) return [row('rulesets', key, rule, null, mismatch === 'differ' ? 'missing' : mismatch)];
+    const result = coversRule(liveRule, rule) ? 'match' : 'differ';
+    return [row('rulesets', key, rule, liveRule, result), ...undeclaredParameterRows(rulesetName, rule, liveRule)];
   });
   const extras = liveRules.filter((rule) => !desiredTypes.has(rule.type));
   return [...rows, ...extras.map((rule) => row('rulesets', `${rulesetName}.rules.${rule.type}`, null, rule, 'extra'))];
@@ -480,7 +596,7 @@ function compareRuleset(desired, liveRuleset, signals) {
   return [
     field('target', liveRuleset.target === desired.target),
     field('enforcement', liveRuleset.enforcement === desired.enforcement),
-    field('conditions', covers(liveRuleset.conditions, desired.conditions)),
+    field('conditions', coversWritable(liveRuleset.conditions, desired.conditions)),
     bypassActorsRow(desired, liveRuleset),
     ...compareRules(name, desired.rules ?? [], liveRuleset.rules ?? [], signals),
   ];
@@ -510,11 +626,13 @@ function compareRulesets(rulesets, live, signals) {
  */
 export function compareStates(desired, live, context) {
   const { settings } = desired;
+  const { eventPolicies: _eventPolicies, ...actions } = settings.actions ?? {};
   return [
     ...compareRepository(settings, live, context),
     ...compareTeamAccess(settings, live),
     ...compareLeaves('security', settings.security, live, context.signals),
-    ...compareLeaves('actions', settings.actions, live, context.signals),
+    ...compareLeaves('actions', actions, live, context.signals),
+    ...compareEventPolicies(settings, live),
     ...compareVariables(settings, live, context),
     ...compareEnvironments(settings, live, context),
     ...compareLabels(desired.labels, live),
@@ -559,11 +677,26 @@ async function readSecurity(client, repo) {
   };
 }
 
-async function readActions(client, repo) {
+async function readEventPolicies(client, repo) {
+  const policies = await list(client, `${REPO_PATH}/actions/policies`, repo, { itemsKey: 'policies', query: { has_parents: false } });
+  const matches = namedEventPolicies(policies, PROTECTED_LABELS_EVENT_POLICY.name);
+  const details = [];
+  for (const policy of matches) details.push((await get(client, `${REPO_PATH}/actions/policies/{id}`, repo, { id: policy.id })).data);
+  return details;
+}
+
+async function readActions(client, repo, { eventPolicies = false } = {}) {
   const permissions = await get(client, `${REPO_PATH}/actions/permissions`, repo);
   const workflow = await get(client, `${REPO_PATH}/actions/permissions/workflow`, repo);
   const approval = await get(client, `${REPO_PATH}/actions/permissions/fork-pr-contributor-approval`, repo);
-  return { permissions: permissions.data, workflow: workflow.data, fork_pr_contributor_approval: approval.data };
+  const actions = { permissions: permissions.data, workflow: workflow.data, fork_pr_contributor_approval: approval.data };
+  if (!eventPolicies) return actions;
+  try {
+    return { ...actions, eventPolicies: await readEventPolicies(client, repo) };
+  } catch (error) {
+    if (error instanceof GitHubError && UNREADABLE_STATUSES.includes(error.status)) return { ...actions, eventPolicies: null };
+    throw error;
+  }
 }
 
 async function readVariables(client, repo) {
@@ -653,15 +786,16 @@ async function readSection(reader, client, repo, options) {
  * 403 and 404 on any request of a section make that section unreadable; other errors throw.
  * @param {import('./github.mjs').GitHubClient} client
  * @param {import('./github.mjs').RepoRef} repo
- * @param {{ sections?: string[], environmentNames?: string[] }} [options] `environmentNames` limits the per-environment
+ * @param {{ sections?: string[], environmentNames?: string[], eventPolicies?: boolean }} [options] `environmentNames` limits the per-environment
  *   sub-requests (branch policies, secrets, variables) to those environments; others come back as `{ name }` only.
+ * `eventPolicies` opts into named policy reads (no requests without it); denied reads give `eventPolicies: null`.
  * @returns {Promise<Record<string, LiveSection>>}
  */
-export async function readLiveState(client, repo, { sections = Object.keys(SECTION_READERS), environmentNames } = {}) {
+export async function readLiveState(client, repo, { sections = Object.keys(SECTION_READERS), environmentNames, eventPolicies } = {}) {
   const unknown = sections.find((name) => !Object.hasOwn(SECTION_READERS, name));
   if (unknown !== undefined) throw new SettingsError(`readLiveState: unknown section "${unknown}"`);
   const live = {};
-  for (const name of sections) live[name] = await readSection(SECTION_READERS[name], client, repo, { environmentNames });
+  for (const name of sections) live[name] = await readSection(SECTION_READERS[name], client, repo, { environmentNames, eventPolicies });
   return live;
 }
 
@@ -703,4 +837,19 @@ export async function readSignals(client, repo, { repoKind: kind }) {
   });
   const pass2Ran = await nullWhenUnreadable(() => readPass2Ran(client, repo));
   return { kitInstalled, codeScanningConfigured, pass2Ran };
+}
+
+/**
+ * Spec 14.4: before the kit merge an adopted repository only gains the kit labels it lacks (Dependabot needs
+ * `dependencies`), so a refused commit leaves no project label changed or deleted.
+ * @param {{ client: import('./github.mjs').GitHubClient, org: string, repo: string, labels: Label[] }} options the kit labels
+ * @returns {Promise<number>} how many were created
+ */
+export async function createMissingLabels({ client, org, repo, labels }) {
+  const live = new Set((await list(client, `${REPO_PATH}/labels`, { owner: org, repo })).map((label) => normalizeLabel(label.name)));
+  const missing = labels.filter((label) => !live.has(normalizeLabel(label.name)));
+  for (const { name, color, description } of missing) {
+    await client.request('POST', apiPath(`${REPO_PATH}/labels`, { owner: org, repo }), { body: { name, color, description } });
+  }
+  return missing.length;
 }

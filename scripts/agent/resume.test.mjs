@@ -1,5 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { createFixtureClient } from '../lib/github.mjs';
 import { resume } from './resume.mjs';
 
@@ -11,6 +13,7 @@ const config = {
   trustedAuthors: [{ actor: 'owner', scope: 'any' }, { actor: 'agent', scope: 'any' }],
   labelActors: {},
   limits: { resumeLines: 300 },
+  legacyEpics: [1],
 };
 const found = (data) => ({ status: 200, data, headers: {} });
 const missing = { status: 404, data: {}, headers: {} };
@@ -25,6 +28,7 @@ const issueBody = '## Outcome\nShip the briefing.\n\n## Acceptance criteria\n- [
 
 function routes(overrides = {}) {
   return {
+    [`GET ${REPO}/contents/.github%2Fgroundwork%2Fadoption.json`]: missing,
     [`GET ${REPO}/issues/5`]: found({ number: 5, title: 'resume.mjs', type: { name: 'Feature' }, state: 'open', user: { login: 'owner1' }, body: issueBody, labels: [] }),
     [`GET ${REPO}/issues/5/timeline?per_page=100`]: found([]),
     [`GET ${REPO}/issues/5/parent`]: found({ number: 1, type: { name: 'Epic' }, labels: [], repository_url: 'https://api.github.com/repos/acme/app' }),
@@ -38,11 +42,12 @@ function routes(overrides = {}) {
     [`GET ${REPO}/pulls?head=acme:issue/5&per_page=100&state=all`]: found([
       { number: 7, state: 'open', draft: true, created_at: '2026-11-20T01:00:00Z', head: { ref: 'issue/5', repo: { full_name: 'acme/app' } }, body: STATE_BODY },
     ]),
+    [`GET ${REPO}/pulls?head=acme:plan/1&per_page=100&state=all`]: found([]),
     [`GET ${REPO}/issues/7/comments?per_page=100`]: found([
       journal(1, 'oldest'), journal(2, 'second'), journal(3, 'third'), journal(4, 'fourth'), journal(5, 'forged', 'intruder'),
       { user: { login: 'agent-bot[bot]' }, created_at: '2026-11-20T06:00:00Z', body: 'plain comment' },
     ]),
-    [`GET ${REPO}/pulls/7`]: found({ number: 7, user: { login: 'agent-bot[bot]' }, body: STATE_BODY, head: { sha: 'headsha' } }),
+    [`GET ${REPO}/pulls/7`]: found({ number: 7, user: { login: 'agent-bot[bot]' }, body: STATE_BODY, head: { sha: 'headsha' }, base: { ref: 'main' } }),
     [`GET ${REPO}/pulls/7/reviews?per_page=100`]: found([]),
     [`GET ${REPO}/pulls/7/files?per_page=100`]: found([{ filename: 'scripts/agent/resume.mjs', additions: 10, deletions: 2 }]),
     [`GET ${REPO}/commits/headsha/check-runs?per_page=100`]: found({ check_runs: [
@@ -57,6 +62,24 @@ function routes(overrides = {}) {
 }
 
 const run = (overrides, target = TARGET, cfg = config) => resume(createFixtureClient(routes(overrides)), target, { config: cfg });
+const SCRIPT = fileURLToPath(new URL('./resume.mjs', import.meta.url));
+
+function runScript(args) {
+  const stub = `
+    const routes = ${JSON.stringify(routes())};
+    globalThis.fetch = async (input, init) => {
+      const url = new URL(input);
+      const route = routes[\`\${init.method} \${url.pathname}\${url.search}\`]
+        ?? routes[\`\${init.method} \${url.pathname}\${decodeURIComponent(url.search)}\`];
+      if (!route) throw new Error(\`no fixture for \${init.method} \${url.pathname}\${url.search}\`);
+      const response = Array.isArray(route) ? route[0] : route;
+      return new Response(JSON.stringify(response.data), { status: response.status });
+    };`;
+  return spawnSync(process.execPath, ['--import', `data:text/javascript,${encodeURIComponent(stub)}`, SCRIPT, ...args], {
+    env: { ...process.env, GH_TOKEN: 'test', GITHUB_ACTIONS: 'true', GITHUB_TOKEN: 'test', GITHUB_REPOSITORY: 'acme/app' },
+    encoding: 'utf8',
+  });
+}
 
 test('AC1: the briefing holds all eight parts', async () => {
   const { exitCode, result } = await run();
@@ -72,6 +95,26 @@ test('AC1: the briefing holds all eight parts', async () => {
   assert.ok(!text.includes('Check: success'), 'only the latest run per check is listed');
   assert.ok(!text.includes('src/done.mjs'), 'resolved threads are left out');
   assert.ok(!text.includes('Open questions'), 'epic part keeps goal and decisions only');
+});
+
+test('diff: main and epic/334 headings include their base update guidance', async () => {
+  for (const base of ['main', 'epic/334']) {
+    const pull = { number: 7, user: { login: 'agent-bot[bot]' }, body: STATE_BODY, head: { sha: 'headsha' }, base: { ref: base } };
+    const { result } = await run({ [`GET ${REPO}/pulls/7`]: found(pull) });
+    const diff = result.briefing.split('\n\n').find((part) => part.startsWith('=== Diff against'));
+    assert.ok(diff.startsWith(`=== Diff against ${base} ===`), diff);
+    assert.ok(diff.includes(`Update from the base with git merge origin/${base}; never rebase`), diff);
+    assert.ok(!diff.includes('```'), 'base guidance is plain text');
+  }
+});
+
+test('diff: an unexpected base prints no merge command and control characters are stripped', async () => {
+  const pull = { number: 7, user: { login: 'agent-bot[bot]' }, body: STATE_BODY, head: { sha: 'headsha' }, base: { ref: 'feature/\tINJECT' } };
+  const { result } = await run({ [`GET ${REPO}/pulls/7`]: found(pull) });
+  const diff = result.briefing.split('\n\n').find((part) => part.startsWith('=== Diff against'));
+  assert.ok(diff.startsWith('=== Diff against feature/ INJECT ==='), diff);
+  assert.ok(diff.includes('PR base feature/ INJECT is unexpected; stop and ask before updating'), diff);
+  assert.ok(!diff.includes('git merge origin'), diff);
 });
 
 test('journal: the last 3 agent checkpoint comments, never a forged one', async () => {
@@ -90,6 +133,8 @@ test('no PR: PR-bound parts say so and the briefing still builds', async () => {
   assert.equal(result.pr, null);
   assert.equal(result.session, null);
   assert.equal(result.briefing.split('no PR yet').length - 1, 4);
+  assert.ok(result.briefing.includes('=== Diff ==='));
+  assert.ok(!result.briefing.includes('Diff against main'));
 });
 
 test('AC2: output stays within resumeLines and marks truncation', async () => {
@@ -136,8 +181,19 @@ test('AC4: a PR footer naming another session exits 3', async () => {
   assert.equal((await run()).exitCode, 0);
 });
 
+test('resume wrong-session failures write matching JSON and stderr in --json mode', () => {
+  const reason = 'PR #7 footer names session s1, not other';
+  for (const json of [true, false]) {
+    const result = runScript(['5', '--session', 'other', ...(json ? ['--json'] : [])]);
+    assert.equal(result.status, 3, JSON.stringify({ stdout: result.stdout, stderr: result.stderr }));
+    assert.equal(result.stderr, `${reason}\n`);
+    if (json) assert.deepEqual(JSON.parse(result.stdout), { ok: false, reason, number: 5, session: 's1' });
+    else assert.equal(result.stdout, '');
+  }
+});
+
 test('AC2: with --session, a PR without a footer exits 1 with one reason line; without --session it still resumes', async () => {
-  const noFooter = { [`GET ${REPO}/pulls/7`]: found({ number: 7, user: { login: 'agent-bot[bot]' }, body: 'Closes #5', head: { sha: 'headsha' } }) };
+  const noFooter = { [`GET ${REPO}/pulls/7`]: found({ number: 7, user: { login: 'agent-bot[bot]' }, body: 'Closes #5', head: { sha: 'headsha' }, base: { ref: 'main' } }) };
   const refused = await run(noFooter, { ...TARGET, session: 'other' });
   assert.equal(refused.exitCode, 1);
   assert.deepEqual([refused.result.ok, refused.result.reason.includes('\n')], [false, false]);
@@ -146,12 +202,12 @@ test('AC2: with --session, a PR without a footer exits 1 with one reason line; w
 });
 
 test('AC2: an Agent line without a --- break is not a footer, so --session exits 1', async () => {
-  const unbroken = { [`GET ${REPO}/pulls/7`]: found({ number: 7, user: { login: 'agent-bot[bot]' }, body: 'Closes #5\nAgent: a/b · session s1\n', head: { sha: 'headsha' } }) };
+  const unbroken = { [`GET ${REPO}/pulls/7`]: found({ number: 7, user: { login: 'agent-bot[bot]' }, body: 'Closes #5\nAgent: a/b · session s1\n', head: { sha: 'headsha' }, base: { ref: 'main' } }) };
   assert.equal((await run(unbroken, { ...TARGET, session: 'other' })).exitCode, 1);
 });
 
 test('AC4: a released PR still names its session', async () => {
-  const released = { [`GET ${REPO}/pulls/7`]: found({ number: 7, user: { login: 'agent-bot[bot]' }, body: `${STATE_BODY}\n\n<!-- groundwork:released -->\n`, head: { sha: 'headsha' } }) };
+  const released = { [`GET ${REPO}/pulls/7`]: found({ number: 7, user: { login: 'agent-bot[bot]' }, body: `${STATE_BODY}\n\n<!-- groundwork:released -->\n`, head: { sha: 'headsha' }, base: { ref: 'main' } }) };
   assert.equal((await run(released, { ...TARGET, session: 'other' })).exitCode, 3);
 });
 
@@ -180,4 +236,16 @@ test('R4/R6: resumeLines below the format minimum is refused; check names stay o
   const runs = { check_runs: [{ id: 1, name: 'a\nINJECT', status: 'completed', conclusion: 'success' }] };
   const { briefing } = (await run({ [`GET ${REPO}/commits/headsha/check-runs?per_page=100`]: found(runs) })).result;
   assert.ok(briefing.includes('a INJECT: success'));
+});
+
+test('#573 AC3: resume judges a baselined issue by the baseline it is given', async () => {
+  const adoption = { adopted: true, adoptedAt: Date.parse('2026-02-01T00:00:00Z'), baselined: new Set([5]) };
+  const { result } = await resume(createFixtureClient(routes()), TARGET, { config, adoption });
+  assert.match(result.briefing, /Status: proposed \(in the adoption baseline\. .*pick-up --issue N/);
+});
+
+test('#573 AC4: the Epic section of a picked-up Epic reads above its old text only', async () => {
+  const body = '<!-- groundwork:picked-up -->\n## Goal\nnew\n\n## Original text\n## Decisions\nold decision';
+  const { result } = await run({ [`GET ${REPO}/issues/1`]: found({ number: 1, title: 'Phase 3', user: { login: 'owner1' }, body }) });
+  assert.match(result.briefing, /## Goal\nnew\n\n## Decisions\n\(missing\)/);
 });

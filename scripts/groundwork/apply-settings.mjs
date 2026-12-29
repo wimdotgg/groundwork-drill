@@ -2,9 +2,10 @@ import { spawn } from 'node:child_process';
 import { ConfigError } from '../lib/config.mjs';
 import { GitHubError, apiPath } from '../lib/github.mjs';
 import {
-  SettingsError, appliesToKind, assertionState, loadDesiredState, readSignals, repoKind, resolvePlaceholders,
+  SettingsError, appliesToKind, assertionState, loadDesiredState, namedEventPolicies, readSignals, repoKind, resolvePlaceholders, sameEventPolicy,
 } from '../lib/settings.mjs';
 import { normalizeLabel, resolveActor } from '../lib/trust.mjs';
+import { OLD_CHECKS_VALUE, REQUIRED_CHECKS_ARG, asksForOldChecks, oldRulesets, rulesetsFor } from './gate-rules.mjs';
 
 /** @typedef {import('../lib/github.mjs').GitHubClient} GitHubClient */
 /** @typedef {import('../lib/settings.mjs').DesiredState} DesiredState */
@@ -63,7 +64,9 @@ const refKey = (ref) => `${ref.type}:${ref.name}`;
  */
 export function validateArgs(args) {
   if (!isPlainObject(args)) return ['args must be a JSON object'];
-  return Object.keys(args).map((key) => `unknown key "${key}"`);
+  const problems = Object.keys(args).filter((key) => key !== REQUIRED_CHECKS_ARG).map((key) => `unknown key "${key}"`);
+  const isKnown = !Object.hasOwn(args, REQUIRED_CHECKS_ARG) || args[REQUIRED_CHECKS_ARG] === OLD_CHECKS_VALUE;
+  return isKnown ? problems : [...problems, `${REQUIRED_CHECKS_ARG} must be "${OLD_CHECKS_VALUE}" when given`];
 }
 
 /** @returns {Promise<{ code: number|null, stderr: string }>} */
@@ -133,16 +136,40 @@ async function applySecurity(context) {
   return `${applied} switch(es) applied`;
 }
 
+/** Resolves the only permitted policy before any apply write; unrelated policies are never read by id. */
+async function planEventPolicy(context) {
+  const [desired] = context.desired.settings.actions?.eventPolicies ?? [];
+  if (!desired) return null;
+  const live = await repoList(context, { suffix: '/actions/policies', itemsKey: 'policies', query: { has_parents: false } });
+  const matches = namedEventPolicies(live, desired.name);
+  if (matches.length === 0) return { action: 'created', body: desired };
+  const [existing] = matches;
+  const invalid = matches.length > 1 || existing.name !== desired.name || existing.source_type !== REPOSITORY_RULESET_SOURCE
+    || !Number.isInteger(existing.id);
+  if (invalid) throw new SettingsError(`live Actions policy ${desired.name} is unusable: duplicate, case variant, non-Repository source or non-integer id`);
+  const detail = (await repoRequest(context, { method: 'GET', suffix: '/actions/policies/{id}', params: { id: existing.id } })).data;
+  if (detail.name !== desired.name || detail.source_type !== REPOSITORY_RULESET_SOURCE) {
+    throw new SettingsError(`live Actions policy ${existing.id} changed identity`);
+  }
+  return { action: sameEventPolicy(detail, desired) ? 'unchanged' : 'updated', id: existing.id, body: desired };
+}
+
 async function applyActions(context) {
   const actions = context.desired.settings.actions ?? {};
-  assertKnownKeys('actions', actions, Object.keys(ACTIONS_ENDPOINTS));
+  assertKnownKeys('actions', actions, [...Object.keys(ACTIONS_ENDPOINTS), 'eventPolicies']);
   let applied = 0;
   for (const [key, suffix] of Object.entries(ACTIONS_ENDPOINTS)) {
     if (actions[key] === undefined) continue;
     await repoRequest(context, { method: 'PUT', suffix, body: actions[key] });
     applied += 1;
   }
-  return `${applied} endpoint(s) applied`;
+  const plan = context.eventPolicyPlan;
+  if (plan?.action === 'created') await repoRequest(context, { method: 'POST', suffix: '/actions/policies', body: plan.body });
+  if (plan?.action === 'updated') {
+    await repoRequest(context, { method: 'PUT', suffix: '/actions/policies/{id}', params: { id: plan.id }, body: plan.body });
+  }
+  const endpoints = `${applied} endpoint(s) applied`;
+  return plan ? `${endpoints}; event policy: 1 ${plan.action}` : endpoints;
 }
 
 async function applyVariables(context) {
@@ -329,15 +356,17 @@ function assertNamedForDeletion(undeclared, replaceRulesets) {
 }
 
 async function applyRulesets(context) {
+  const { rulesets } = context.desired;
+  const chosen = context.isWayBack ? oldRulesets(rulesets) : await rulesetsFor({ ...context, rulesets });
   const bodies = [];
-  for (const ruleset of context.desired.rulesets) {
+  for (const ruleset of chosen.rulesets) {
     const resolved = await resolvePlaceholders(ruleset, context);
     bodies.push(withoutDeferredRules(resolved, context.signals));
   }
   const live = await repoList(context, { suffix: '/rulesets', query: { includes_parents: false } });
   assertNoCaseOnlyNameClash(live, bodies);
   const desiredNames = new Set(bodies.map((body) => body.name));
-  const undeclared = live.filter((candidate) => candidate.source_type === REPOSITORY_RULESET_SOURCE && !desiredNames.has(candidate.name));
+  const undeclared = context.isWayBack ? [] : live.filter((candidate) => candidate.source_type === REPOSITORY_RULESET_SOURCE && !desiredNames.has(candidate.name));
   assertNamedForDeletion(undeclared, context.replaceRulesets);
   const counts = { created: 0, updated: 0, deleted: 0 };
   for (const body of bodies) {
@@ -354,7 +383,7 @@ async function applyRulesets(context) {
     await repoRequest(context, { method: 'DELETE', suffix: '/rulesets/{id}', params: { id: entry.id } });
     counts.deleted += 1;
   }
-  return describeCounts(counts);
+  return chosen.notice ? `${describeCounts(counts)}; ${chosen.notice}` : describeCounts(counts);
 }
 
 /** `settings` is repository, team access, security, Actions and environments (spec 13.1). */
@@ -413,6 +442,7 @@ export async function applySections(ctx, groups, dependencies = DEFAULT_DEPENDEN
   const signals = await runStep(ctx.log, 'reading live signals', () => readSignals(ctx.client, repoRef, { repoKind: kind }));
   if (groups.includes('rulesets')) assertPass2Gate(desired.rulesets, signals);
   const context = { ...ctx, desired, kind, repoRef, dependencies, signals };
+  context.eventPolicyPlan = groups.includes('settings') ? await planEventPolicy(context) : null;
   const selected = STEPS.filter((step) => groups.includes(step.group));
   const outcomes = [];
   for (const [index, step] of selected.entries()) {
@@ -422,7 +452,8 @@ export async function applySections(ctx, groups, dependencies = DEFAULT_DEPENDEN
   return { ok: true, summary: [`### ${OP} ${ctx.org}/${ctx.repo}`, '', ...outcomes].join('\n') };
 }
 
-/** Syncs every group, in the fixed step order. */
+/** Syncs every group, in the fixed step order. The way back runs the rulesets step alone, so that no other step can stop it. */
 export function run(ctx, dependencies = DEFAULT_DEPENDENCIES) {
+  if (asksForOldChecks(ctx.env)) return applySections({ ...ctx, isWayBack: true }, ['rulesets'], dependencies);
   return applySections(ctx, SECTION_GROUPS, dependencies);
 }

@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { GitHubError, createFixtureClient } from '../lib/github.mjs';
-import { SettingsError } from '../lib/settings.mjs';
+import { SettingsError, loadDesiredState, resolvePlaceholders } from '../lib/settings.mjs';
 import { OP, PERMISSIONS, SECTION_GROUPS, TOKEN_SCOPE, applySections, run, validateArgs } from './apply-settings.mjs';
 
 const REAL_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -16,6 +16,8 @@ const CONFIG = {
   apps: { admin: 'wimdotgg-admin', release: 'wimdotgg-release' },
   deploy: 'scripts',
 };
+const KEEPER_ID = 5796650;
+const OLD_CHECKS = ['Check', 'PR metadata', 'pr-size'].map((context) => ({ context, integration_id: 15368 }));
 const CONTROL = 'groundwork';
 const PROJECT = 'widget';
 const TOKEN = 'installation-token';
@@ -63,17 +65,21 @@ function readRoutes(repo, { kitInstalled = true, setupState = 'configured', live
     [`GET ${base}/actions/variables?per_page=100`]: { status: 200, data: { variables } },
     [`GET ${base}/labels?per_page=100`]: { status: 200, data: labels },
     'GET /users/wianvdm': { status: 200, data: { id: 11 } },
-    'GET /apps/wimdotgg-release': { status: 200, data: { id: 4242 } },
+    'GET /apps/wimdotgg-release': { status: 200, data: { id: KEEPER_ID } },
+    [`GET ${base}/pulls?direction=desc&per_page=30&sort=updated&state=all`]: { status: 200, data: [] },
   };
   routes[`GET ${base}/contents/.github/groundwork/kit-version.txt`] = kitInstalled ? OK : { status: 404, data: { message: 'Not Found' } };
   for (const summary of liveRulesets) {
     const rules = summary.name === 'main' ? mainRules : [];
     routes[`GET ${base}/rulesets/${summary.id}`] = { status: 200, data: { ...summary, rules } };
   }
-  for (const name of ['release', 'production', 'admin']) {
+  for (const name of ['release', 'production', 'admin', 'main']) {
     const refs = policies[name] ?? [];
     routes[`GET ${base}/environments/${name}/deployment-branch-policies?per_page=100`] = { status: 200, data: { branch_policies: refs } };
   }
+  const eventPolicy = { id: 7, ...EVENT_POLICY, source_type: 'Repository' };
+  routes[`GET ${base}/actions/policies?has_parents=false&per_page=100`] = { status: 200, data: { policies: [eventPolicy] } };
+  routes[`GET ${base}/actions/policies/7`] = { status: 200, data: eventPolicy };
   return routes;
 }
 
@@ -120,6 +126,82 @@ function succeeded(outcome) {
 const body = (events, line) => events.find((event) => event.line === line)?.body;
 
 const SMALL_LABELS = [{ name: 'accepted', color: '0e8a16', description: 'Epic authorized by the owner' }];
+const EVENT_POLICY = {
+  name: 'protected-labels-events', enforcement: 'active',
+  conditions: { workflow_path: { include: ['.github/workflows/protected-labels.yml'], exclude: [] } },
+  rules: [{ type: 'restrict_action_events', parameters: { allowed_events: ['issues', 'pull_request_target'] } }],
+};
+
+test('applies only the protected-labels event policy', async () => {
+  const root = await makeRoot({ settings: { schemaVersion: 1, actions: { eventPolicies: [EVENT_POLICY] } } });
+  const base = repoPath(CONTROL);
+  const list = `GET ${base}/actions/policies?has_parents=false&per_page=100`;
+  const create = `POST ${base}/actions/policies`;
+  const update = `PUT ${base}/actions/policies/7`;
+  const unrelated = { ...EVENT_POLICY, id: 8, name: 'protected-labels-events-old', source_type: 'Repository' };
+  const summary = { id: 7, ...EVENT_POLICY, source_type: 'Repository' };
+  const reads = (policies, detail = summary) => ({
+    ...readRoutes(CONTROL), [list]: { status: 200, data: { policies } },
+    [`GET ${base}/actions/policies/7`]: { status: 200, data: detail },
+  });
+
+  const created = succeeded(await runOp({ root, groups: ['settings'], reads: reads([unrelated]), writes: okWrites([create]) }));
+  assert.deepEqual(body(created.events, create), EVENT_POLICY);
+  assert.match(created.result.summary, /actions: .*1 created/);
+
+  const updated = succeeded(await runOp({
+    root, groups: ['settings'],
+    reads: reads([unrelated, summary], { ...summary, enforcement: 'evaluate' }), writes: okWrites([update]),
+  }));
+  assert.deepEqual(body(updated.events, update), EVENT_POLICY);
+  assert.match(updated.result.summary, /actions: .*1 updated/);
+
+  const unchanged = succeeded(await runOp({ root, groups: ['settings'], reads: reads([unrelated, summary]) }));
+  assert.match(unchanged.result.summary, /actions: .*1 unchanged/);
+  for (const [outcome, expected] of [[created, [create]], [updated, [update]], [unchanged, []]]) {
+    const writes = outcome.events.filter((event) => event.line.includes('/actions/policies')).map((event) => event.line);
+    assert.deepEqual(writes, expected);
+    assert.equal(outcome.events.some((event) => event.line.startsWith('DELETE')), false);
+  }
+});
+
+test('denied or ambiguous event policy reads stop before every write', async () => {
+  const root = await makeRoot({
+    settings: { schemaVersion: 1, repository: { has_issues: true }, actions: { eventPolicies: [EVENT_POLICY] } },
+  });
+  const base = repoPath(CONTROL);
+  const list = `GET ${base}/actions/policies?has_parents=false&per_page=100`;
+  const detail = `GET ${base}/actions/policies/7`;
+  const summary = { id: 7, ...EVENT_POLICY, source_type: 'Repository' };
+  const response = (data) => ({ status: 200, data });
+  const denied = (status) => ({ status, data: { message: 'denied' } });
+  const cases = [
+    ['list 403', denied(403)], ['list 404', denied(404)],
+    ['detail 403', response({ policies: [summary] }), denied(403)], ['detail 404', response({ policies: [summary] }), denied(404)],
+    ['duplicate', response({ policies: [summary, summary] })],
+    ['case-only', response({ policies: [{ ...summary, name: 'Protected-Labels-Events' }] })],
+    ['non-repository', response({ policies: [{ ...summary, source_type: 'Organization' }] })],
+    ['non-integer id', response({ policies: [{ ...summary, id: '7' }] })],
+    ['detail renamed', response({ policies: [summary] }), response({ ...summary, name: 'other' })],
+    ['detail non-repository', response({ policies: [summary] }), response({ ...summary, source_type: 'Organization' })],
+  ];
+  for (const [name, listResult, detailResult] of cases) {
+    const reads = { ...readRoutes(CONTROL), [list]: listResult };
+    if (detailResult) reads[detail] = detailResult;
+    const outcome = await runOp({ root, groups: ['settings'], reads, writes: okWrites([`PATCH ${base}`]) });
+    assert.ok(outcome.error, name);
+    assert.deepEqual(outcome.events, [], name);
+  }
+});
+
+test('an empty event policy list sends no policy request and reports endpoints only', async () => {
+  const root = await makeRoot({ settings: { schemaVersion: 1, actions: { eventPolicies: [] } } });
+  const reads = readRoutes(CONTROL);
+  delete reads[`GET ${repoPath(CONTROL)}/actions/policies?has_parents=false&per_page=100`];
+  const outcome = succeeded(await runOp({ root, groups: ['settings'], reads }));
+  assert.match(outcome.result.summary, /actions: 0 endpoint\(s\) applied$/m);
+  assert.equal(outcome.events.some((event) => event.line.startsWith('DELETE')), false);
+});
 
 test('exports the admin op contract', () => {
   assert.equal(OP, 'apply-settings');
@@ -132,6 +214,9 @@ test('exports the admin op contract', () => {
 
 test('validateArgs accepts an empty object and rejects unknown keys and non-objects', () => {
   assert.deepEqual(validateArgs({}), []);
+  assert.deepEqual(validateArgs({ requiredChecks: 'old' }), []);
+  for (const value of ['gate', 'OLD', '', true, null]) assert.deepEqual(validateArgs({ requiredChecks: value }), ['requiredChecks must be "old" when given']);
+  assert.deepEqual(validateArgs({ requiredChecks: 'old', ref: 'abc' }), ['unknown key "ref"']);
   assert.deepEqual(validateArgs({ ref: 'abc' }), ['unknown key "ref"']);
   assert.deepEqual(validateArgs(null), ['args must be a JSON object']);
   assert.deepEqual(validateArgs([]), ['args must be a JSON object']);
@@ -153,10 +238,13 @@ test('control repo: full apply in spec order with rulesets last and controlRepos
     `POST ${base}/environments/release/deployment-branch-policies`,
     `PUT ${base}/environments/admin`,
     `POST ${base}/environments/admin/deployment-branch-policies`,
+    `PUT ${base}/environments/main`,
+    `POST ${base}/environments/main/deployment-branch-policies`,
     `gh secret set RELEASE_APP_KEY --env release --repo wimdotgg/${CONTROL}`,
     `gh variable set RELEASE_APP_CLIENT_ID --env release --repo wimdotgg/${CONTROL}`,
     `POST ${base}/labels`,
     `DELETE ${base}/labels/bug`,
+    `POST ${base}/rulesets`,
     `POST ${base}/rulesets`,
     `POST ${base}/rulesets`,
     `POST ${base}/rulesets`,
@@ -195,9 +283,12 @@ test('project repo: no controlRepository fields and project environments only', 
     `POST ${base}/environments/release/deployment-branch-policies`,
     `PUT ${base}/environments/production`,
     `POST ${base}/environments/production/deployment-branch-policies`,
+    `PUT ${base}/environments/main`,
+    `POST ${base}/environments/main/deployment-branch-policies`,
     `gh secret set RELEASE_APP_KEY --env release --repo wimdotgg/${PROJECT}`,
     `gh variable set RELEASE_APP_CLIENT_ID --env release --repo wimdotgg/${PROJECT}`,
     `POST ${base}/labels`,
+    `POST ${base}/rulesets`,
     `POST ${base}/rulesets`,
     `POST ${base}/rulesets`,
     `POST ${base}/rulesets`,
@@ -294,7 +385,7 @@ test('rulesets: updated by id when present, created otherwise, placeholders reso
   const outcome = succeeded(await runOp({ root, reads, writes: okWrites(expected) }));
   const rulesetEvents = outcome.events.filter((event) => event.line.includes('/rulesets'));
   assert.deepEqual(rulesetEvents.map((event) => event.line), expected);
-  assert.equal(rulesetEvents[1].body.bypass_actors[0].actor_id, 4242);
+  assert.equal(rulesetEvents[1].body.bypass_actors[0].actor_id, KEEPER_ID);
   assert.equal(Object.hasOwn(rulesetEvents[0].body, 'id'), false);
 });
 
@@ -473,6 +564,7 @@ test('no log line or summary holds a secret value', async () => {
     `POST ${base}/actions/variables`,
     `PUT ${base}/environments/release`, `POST ${base}/environments/release/deployment-branch-policies`,
     `PUT ${base}/environments/admin`, `POST ${base}/environments/admin/deployment-branch-policies`,
+    `PUT ${base}/environments/main`, `POST ${base}/environments/main/deployment-branch-policies`,
     `POST ${base}/labels`, `POST ${base}/rulesets`,
   ]);
   const outcome = succeeded(await runOp({ root, reads: readRoutes(CONTROL), writes }));
@@ -603,6 +695,61 @@ test('rulesets: a live summary without source_type is kept, not deleted', async 
   assert.match(outcome.result.summary, /rulesets: 1 updated$/m);
 });
 
+const requiredRule = (ruleset) => ruleset.rules.find((rule) => rule.type === 'required_status_checks');
+
+/** The shipped rulesets as a run sends them; `checks`, when given, stand in for the required ones of both branch rulesets. */
+async function shippedBodies(checks) {
+  const { rulesets } = await loadDesiredState({ root: REAL_ROOT });
+  const context = { client: createFixtureClient(readRoutes(CONTROL)), config: CONFIG };
+  const bodies = await Promise.all(rulesets.map((ruleset) => resolvePlaceholders(ruleset, context)));
+  if (checks) for (const rule of bodies.map(requiredRule).filter(Boolean)) rule.parameters.required_status_checks = checks;
+  return bodies;
+}
+
+test('#564 AC1-AC2: a control apply writes the old checks until Gate has passed a pull request, then the files, after a way back too', async () => {
+  const root = await makeShippedRoot(SMALL_LABELS);
+  const base = repoPath(CONTROL);
+  const writes = okWrites([createMain(CONTROL)]);
+  const sent = (outcome) => outcome.events.map((event) => event.body);
+  const without = succeeded(await runOp({ root, groups: ['rulesets'], reads: readRoutes(CONTROL), writes }));
+  assert.deepEqual(sent(without), await shippedBodies(OLD_CHECKS));
+  assert.match(without.result.summary, /^- rulesets: 5 created; .*epic-branches, main.*wimdotgg\/groundwork.*Gate sweep: owner only.*apply-settings.*$/m);
+
+  const passed = { id: 1, name: 'Gate', status: 'completed', app: { slug: CONFIG.apps.release }, output: { title: 'passed', summary: 'Gate' } };
+  const old = (await shippedBodies(OLD_CHECKS)).find((ruleset) => ruleset.name === 'main');
+  const reads = {
+    ...readRoutes(CONTROL, { liveRulesets: [{ id: 5, name: 'main', target: 'branch', enforcement: 'active' }], mainRules: old.rules }),
+    [`GET ${base}/pulls?direction=desc&per_page=30&sort=updated&state=all`]: { status: 200, data: [{ head: { sha: 'a1' }, base: { ref: 'main' } }] },
+    [`GET ${base}/commits/a1/check-runs?filter=all&per_page=100`]: { status: 200, data: { check_runs: [passed] } },
+  };
+  const working = succeeded(await runOp({ root, groups: ['rulesets'], reads, writes: { ...writes, ...okWrites([`PUT ${base}/rulesets/5`]) } }));
+  assert.deepEqual(sent(working), await shippedBodies());
+  assert.match(working.result.summary, /^- rulesets: 4 created, 1 updated$/m);
+});
+
+test('#564: the way back creates missing branch rulesets without a deferred rule, and refuses when no file requires Gate', async () => {
+  const env = { INPUT_ARGS: '{"requiredChecks":"old"}' };
+  const writes = okWrites([createMain(CONTROL)]);
+  const back = succeeded(await runOp({ root: await makeShippedRoot([]), reads: readRoutes(CONTROL, { setupState: 'not_configured' }), writes, env }));
+  const expected = (await shippedBodies(OLD_CHECKS)).filter(requiredRule);
+  for (const ruleset of expected) ruleset.rules = ruleset.rules.filter((rule) => rule.type !== 'code_scanning');
+  assert.deepEqual(back.events, expected.map((sent) => ({ line: createMain(CONTROL), body: sent })));
+  assert.match(back.result.summary, /^- rulesets: 2 created; .*epic-branches, main; only these/m);
+
+  const refused = await runOp({ root: await makeRoot(), reads: readRoutes(CONTROL), env });
+  assert.match(refused.error.message, /no ruleset file requires Gate/);
+  assert.deepEqual(refused.events, []);
+});
+
+test('#564 AC3: a keeper with another App ID stops the run before any ruleset write', async () => {
+  const root = await makeShippedRoot(SMALL_LABELS);
+  const reads = { ...readRoutes(CONTROL), 'GET /apps/wimdotgg-release': { status: 200, data: { id: 4242 } } };
+  const outcome = await runOp({ root, groups: ['rulesets'], reads });
+  assert.ok(outcome.error instanceof SettingsError);
+  assert.match(outcome.error.message, /^step 1\/1 rulesets: .*5796650.*4242/);
+  assert.deepEqual(outcome.events, []);
+});
+
 const PROJECT_BASE = repoPath(PROJECT);
 const SECTION_WRITES = {
   labels: [`POST ${PROJECT_BASE}/labels`],
@@ -618,11 +765,12 @@ const SECTION_WRITES = {
     `POST ${PROJECT_BASE}/environments/release/deployment-branch-policies`,
     `PUT ${PROJECT_BASE}/environments/production`,
     `POST ${PROJECT_BASE}/environments/production/deployment-branch-policies`,
+    `PUT ${PROJECT_BASE}/environments/main`, `POST ${PROJECT_BASE}/environments/main/deployment-branch-policies`,
     `gh secret set RELEASE_APP_KEY --env release --repo wimdotgg/${PROJECT}`,
     `gh variable set RELEASE_APP_CLIENT_ID --env release --repo wimdotgg/${PROJECT}`,
   ],
   variables: [`POST ${PROJECT_BASE}/actions/variables`],
-  rulesets: Array(4).fill(`POST ${PROJECT_BASE}/rulesets`),
+  rulesets: Array(5).fill(`POST ${PROJECT_BASE}/rulesets`),
 };
 
 async function runGroups(groups) {

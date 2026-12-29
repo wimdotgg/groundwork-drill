@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { appendFile as appendFileDefault, readFile as readFileDefault } from 'node:fs/promises';
 import { loadConfig, repoRoot } from './config.mjs';
 import { apiPath, createClient as createClientDefault, repoFromEnv } from './github.mjs';
@@ -96,6 +97,17 @@ function oneLine(error) {
   return String(error?.message ?? error).replace(/\s*[\r\n]+\s*/g, ' ').trim();
 }
 
+function writeJobLog(stdout, text, env) {
+  if (!text) return;
+  if (env.GITHUB_ACTIONS !== 'true') {
+    stdout(text);
+    return;
+  }
+  const token = randomUUID();
+  const newline = text.endsWith('\n') ? '' : '\n';
+  stdout(`::stop-commands::${token}\n${text}${newline}::${token}::\n`);
+}
+
 async function buildContext(validator, { argv, env, scriptUrl, createClient, readFile }) {
   const payloadPath = argv[2] ?? env.GITHUB_EVENT_PATH;
   if (!payloadPath) throw new Error('no event payload: pass a path as the first argument or set GITHUB_EVENT_PATH');
@@ -165,14 +177,18 @@ export async function runValidator(validator, options) {
   }
   if (setExitCode) process.exitCode = outcome.exitCode;
   const logLines = outcome.result?.log ?? [];
-  if (logLines.length > 0 && env.GITHUB_STEP_SUMMARY) stdout(`${logLines.join('\n')}\n`);
+  const logs = logLines.length > 0 ? `${logLines.join('\n')}\n` : '';
+  let output = `${summary}\n`;
   try {
-    if (env.GITHUB_STEP_SUMMARY) await appendFile(env.GITHUB_STEP_SUMMARY, `${summary}\n`);
-    else stdout(`${summary}\n`);
+    if (env.GITHUB_STEP_SUMMARY) {
+      await appendFile(env.GITHUB_STEP_SUMMARY, `${summary}\n`);
+      output = outcome.exitCode === EXIT_OK ? logs : `${logs}${summary}\n`;
+    }
   } catch (error) {
-    stdout(`${summary}\nsummary write failed: ${oneLine(error)}\n`);
+    output = `${logs}${summary}\nsummary write failed: ${oneLine(error)}\n`;
     outcome.exitCode = EXIT_ERROR;
   }
+  writeJobLog(stdout, output, env);
   if (setExitCode) process.exitCode = outcome.exitCode;
   return outcome.exitCode;
 }

@@ -3,6 +3,7 @@
 // From setup-state.json the steps read only org and consent.answeredAt, which setup.mjs validates before any step runs.
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
+import { GROUNDWORK_ONLY_KEYS, withoutGroundworkOnlyKeys } from '../lib/config.mjs';
 
 const CONTROL_CHARACTERS = /\p{Cc}/gu;
 const CONFIG_PATH = '.github/groundwork/config.json';
@@ -58,12 +59,24 @@ export const APP_PAGES = {
     role: 'release',
     repository: ['Contents RW', 'Pull requests RW', 'Issues RW', 'Metadata R'],
     organization: [],
-    key: 'admin-secrets sends it to the admin environment',
+    key: 'admin-secrets sends it to the admin environment; keep the file after that, Gate needs it too',
   },
 };
 const ADMIN_SECRETS = [
   { role: 'admin', secret: 'ADMIN_APP_KEY', variable: 'ADMIN_APP_CLIENT_ID' },
   { role: 'release', secret: 'RELEASE_APP_KEY', variable: 'RELEASE_APP_CLIENT_ID' },
+];
+
+// The order of docs/setup.md, "apply-settings", for a new organization.
+const NEXT_STEPS = [
+  'Next, in this order:',
+  '  1. Put the release App ID in rulesets/main.json and rulesets/epic-branches.json under .github/groundwork, commit both, push to main.',
+  '  2. issue-types and apply-settings. The rulesets keep the old checks, because Gate has not passed a PR yet.',
+  '  3. release-dispatch, then release-merge.',
+  '  4. "Gate sweep: owner only" in docs/setup.md, with GATE_MODE shadow.',
+  '  5. Merge a PR that adds checks.required to .github/groundwork/config.json.',
+  '  6. Set GATE_MODE to active and get one PR passed by Gate.',
+  '  7. apply-settings once more. The rulesets now require Gate.',
 ];
 
 const refuse = (reason) => { throw new Error(reason); };
@@ -228,14 +241,25 @@ function fillCodeowners(text, owner) {
 
 const nestedJson = (value) => JSON.stringify(value, null, 2).replaceAll('\n', '\n  ');
 
-// Rewrites only org, accounts and apps, so the rest of the file keeps its layout and upstream merges stay clean.
+// A top-level member on its own lines, as the kit writes it, whose value holds no nested object.
+const withoutMember = (text, key) => text.replace(new RegExp(`^  "${key}": (?:\\[[^\\]]*\\]|\\{[^{}]*\\}),\\r?\\n`, 'm'), '');
+
+function updateProblem(written, wanted) {
+  const left = GROUNDWORK_ONLY_KEYS.filter((key) => Object.hasOwn(written, key));
+  if (left.length) return `cannot rewrite ${CONFIG_PATH} in place: delete ${left.join(' and ')} from it, then rerun`;
+  const stale = Object.keys(wanted).filter((key) => !isDeepStrictEqual(written[key], wanted[key]));
+  return `cannot update ${stale.join(' and ')} in ${CONFIG_PATH} in place`;
+}
+
+// Edits in place, so the rest of the file keeps its layout and upstream merges stay clean.
 function updateConfigText(text, { org, accounts, apps }) {
-  const updated = text
+  const updated = GROUNDWORK_ONLY_KEYS.reduce(withoutMember, text)
     .replace(/("org":\s*)"[^"]*"/, (_, key) => `${key}${JSON.stringify(org)}`)
     .replace(/("accounts":\s*)\{[^{}]*\}/, (_, key) => `${key}${nestedJson(accounts)}`)
     .replace(/("apps":\s*)\{[^{}]*\}/, (_, key) => `${key}${nestedJson(apps)}`);
-  const expected = { ...JSON.parse(text), org, accounts, apps };
-  return isDeepStrictEqual(JSON.parse(updated), expected) ? updated : refuse(`cannot update org, accounts and apps in ${CONFIG_PATH} in place`);
+  const written = JSON.parse(updated);
+  const expected = { ...withoutGroundworkOnlyKeys(JSON.parse(text)), org, accounts, apps };
+  return isDeepStrictEqual(written, expected) ? updated : refuse(updateProblem(written, { org, accounts, apps }));
 }
 
 async function writeSetupFiles(io, org) {
@@ -253,6 +277,8 @@ async function writeSetupFiles(io, org) {
   const updated = updateConfigText(configText, { org, accounts, apps });
   io.print(`write ${CONFIG_PATH}:`);
   printBlock(io, JSON.stringify({ org, accounts, apps }, null, 2));
+  const dropped = GROUNDWORK_ONLY_KEYS.filter((key) => Object.hasOwn(JSON.parse(configText), key));
+  if (dropped.length) io.print(`remove from it, as groundwork's own settings: ${dropped.join(', ')}`);
   io.print(`write ${CODEOWNERS_PATH}: every owner becomes @${owner}`);
   if (!(await confirm(io, 'Write them? y/N '))) return false;
   io.writeText(fromRoot(io, CONFIG_PATH), updated);
@@ -481,7 +507,7 @@ async function adminEnvironment(io, context) {
 async function adminSecrets(io, context) {
   const repo = `${context.state.org}/${CONTROL_REPO}`;
   const config = readConfig(io);
-  const keyFiles = [];
+  const keyFiles = {};
   for (const { role, secret, variable } of ADMIN_SECRETS) {
     const slug = appSlug(config, role);
     const key = await readKey(io, slug);
@@ -489,9 +515,11 @@ async function adminSecrets(io, context) {
     if (!(await confirmRun(io, setSecret))) return false;
     const id = await askMatching(io, { question: `${slug} client ID or App ID: `, pattern: CLIENT_ID });
     if (!(await confirmRun(io, { command: 'gh', args: ['variable', 'set', variable, '--env', 'admin', '--repo', repo, '--body', id] }))) return false;
-    keyFiles.push(key.file);
+    keyFiles[role] = key.file;
   }
-  for (const file of keyFiles) await offerDelete(io, file);
+  await offerDelete(io, keyFiles.admin);
+  io.print(`Keep ${clean(keyFiles.release)} until "Gate sweep: owner only" in docs/setup.md has stored it as KEEPER_APP_KEY; delete it then.`);
+  for (const line of NEXT_STEPS) io.print(line);
   return true;
 }
 

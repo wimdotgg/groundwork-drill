@@ -7,7 +7,7 @@
     "has_wiki": false,
     "has_discussions": false,
     "allow_squash_merge": true,
-    "allow_merge_commit": false,
+    "allow_merge_commit": true,
     "allow_rebase_merge": false,
     "squash_merge_commit_title": "PR_TITLE",
     "squash_merge_commit_message": "BLANK",
@@ -22,7 +22,6 @@
   "controlRepository": {
     "is_template": true
   },
-  "teamAccess": [],
   "security": {
     "private_vulnerability_reporting": true,
     "vulnerability_alerts": true,
@@ -41,7 +40,27 @@
     },
     "fork_pr_contributor_approval": {
       "approval_policy": "all_external_contributors"
-    }
+    },
+    "eventPolicies": [
+      {
+        "name": "protected-labels-events",
+        "enforcement": "active",
+        "conditions": {
+          "workflow_path": {
+            "include": [".github/workflows/protected-labels.yml"],
+            "exclude": []
+          }
+        },
+        "rules": [
+          {
+            "type": "restrict_action_events",
+            "parameters": {
+              "allowed_events": ["issues", "pull_request_target"]
+            }
+          }
+        ]
+      }
+    ]
   },
   "variables": {
     "GROUNDWORK_READY": { "value": "true", "assertWhen": "kitInstalled" },
@@ -74,6 +93,15 @@
       "deployment_refs": [ { "name": "main", "type": "branch" } ],
       "secrets": ["ADMIN_APP_KEY", "RELEASE_APP_KEY"],
       "variables": ["ADMIN_APP_CLIENT_ID", "RELEASE_APP_CLIENT_ID"]
+    },
+    "main": {
+      "repos": "all",
+      "reviewers": [],
+      "prevent_self_review": false,
+      "can_admins_bypass": true,
+      "deployment_refs": [ { "name": "main", "type": "branch" } ],
+      "secrets": ["KEEPER_APP_KEY"],
+      "variables": ["KEEPER_APP_CLIENT_ID"]
     }
   }
 }

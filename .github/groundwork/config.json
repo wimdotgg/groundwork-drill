@@ -27,7 +27,28 @@
     "dependencies": "dependabot[bot]",
     "automated": "app:release"
   },
+  "issueTypeLabels": {
+    "type:epic": "Epic",
+    "type:feature": "Feature",
+    "type:bug": "Bug",
+    "type:chore": "Chore",
+    "type:spike": "Spike"
+  },
   "deploy": "none",
+  "legacyEpics": [334],
+  "checks": {
+    "required": [
+      "verify / verify",
+      "scripts",
+      "settings-plan",
+      "security / actionlint",
+      "security / dependency-review",
+      "security / gitleaks",
+      "security / osv-scanner",
+      "security / zizmor"
+    ]
+  },
+  "dependency": { "majorApproval": "on" },
   "limits": {
     "hierarchyDepth": 2,
     "hierarchyDepthWithIntermediate": 3,
@@ -35,16 +56,14 @@
     "prChangedLines": 400,
     "prFiles": 20,
     "tasksPerWorker": 1,
-    "activeWorkers": 4,
     "draftLeaseMinutes": 240,
     "claimWithoutPrMinutes": 15,
-    "reviewRounds": 3,
-    "sameFailureAttempts": 3,
-    "ciReruns": 1,
     "stateLines": 40,
     "journalLines": 10,
     "resumeLines": 300
   },
+  "staleHours": 4,
+  "failureAttempts": 3,
   "sizeExcludeGlobs": [
     "**/package-lock.json",
     "**/npm-shrinkwrap.json",

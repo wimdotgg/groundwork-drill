@@ -20,8 +20,11 @@ concurrency:
 
 jobs:
   plan-lint:
-    # Issue events lint Epics only; a dispatch names its epic and lints whatever it is.
-    if: github.event_name == 'workflow_dispatch' || github.event.issue.type.name == 'Epic'
+    # Issue events lint Epics only. Without a native type only the script can read the type from the labels,
+    # so it skips a non-Epic there. A dispatch names its epic and lints whatever it is.
+    if: >-
+      github.event_name == 'workflow_dispatch' || github.event.issue.type.name == 'Epic'
+      || (!github.event.issue.type && github.event.issue.labels[0])
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -39,6 +42,7 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
           GITHUB_REPOSITORY: ${{ github.repository }}
           EPIC: ${{ github.event.issue.number || inputs.epic }}
+          SKIP_NON_EPIC: ${{ github.event_name == 'issues' && '--skip-non-epic' || '' }}
         run: |
           if ! [[ "$EPIC" =~ ^[0-9]+$ ]]; then
             echo "::error::epic must be an issue number"
@@ -47,6 +51,6 @@ jobs:
           # Exit 1 covers both a lint failure and an error. Only a lint failure carries `failures`
           # and has already posted its report; any other result fails the job.
           result="$RUNNER_TEMP/plan-lint.json"
-          node scripts/agent/plan-lint.mjs "$EPIC" --post --json > "$result" || true
+          node scripts/agent/plan-lint.mjs "$EPIC" --post --json ${SKIP_NON_EPIC:+"$SKIP_NON_EPIC"} > "$result" || true
           cat "$result"
           jq -e '.ok or has("failures")' "$result" > /dev/null

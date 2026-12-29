@@ -264,9 +264,23 @@ function requireWizardConsent({ consent }, step) {
   if (step.kind === 'wizard' && !consent.classes.includes('wizard')) refuse(`consent ${consent.answer} keeps ${step.id} in the browser; do it there, rerun and skip it with a note`);
 }
 
+function printEventPolicy(io) {
+  const file = path.join(ROOT, '.github', 'groundwork', 'settings.json');
+  const settings = JSON.parse(io.readText(file) ?? '{}');
+  const policy = settings.actions?.eventPolicies?.[0];
+  if (!policy) return;
+  const workflow = policy.conditions.workflow_path.include[0];
+  const events = policy.rules[0].parameters.allowed_events.join(', ');
+  io.print(`Actions policy ${policy.name}: enforcement ${policy.enforcement}; workflow ${workflow}; events ${events}; no actor allowlist.`);
+  io.print('apply-settings creates it on the control repository and every generated public repository (Settings -> Actions -> Policies); manual creation is only for immediate recovery.');
+}
+
 // Returns true to continue the walk, false to end it with the step pending.
 async function runStep(io, context, step) {
-  if (step.kind === 'app') return stop(io, `${step.id} is the agent's: ${step.request}`);
+  if (step.kind === 'app') {
+    if (step.id === 'apply-settings') printEventPolicy(io);
+    return stop(io, `${step.id} is the agent's: ${step.request}`);
+  }
   const handler = handlerFor(step.id);
   if (!handler) return stop(io, `${step.id} is not in this wizard version; see docs/setup.md`);
   if (step.id !== 'org-create' && context.state.org === null) refuse(`${step.id} needs the org: finish org-create first`);

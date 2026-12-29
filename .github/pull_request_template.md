@@ -3,6 +3,8 @@ Closes #<issue>
 ## Summary
 - Problem:
 - Change:
+<!-- Only plan/E and epic/E PRs may fill the next line; other PRs leave it empty. -->
+- Epic plan:
 
 ## Evidence
 | Criterion | Evidence (test name, command output, run link, screenshot link) |
@@ -18,6 +20,9 @@ Closes #<issue>
 ## Risk and rollback
 - Risk: low | medium | high
 - Rollback:
+
+<!-- Only plan/E and epic/E PRs use this section; other PRs leave it empty. An empty section keeps the squash body empty. -->
+## Release notes
 
 ## State  (checkpoint <checkpoint> · <time> · <agent> · session <session>)
 Done:        <done>

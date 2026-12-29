@@ -1,7 +1,8 @@
 import { parseArgs } from 'node:util';
+import { UNADOPTED, loadAdoption } from '../lib/adoption.mjs';
 import { GitHubError, apiPath, createClient, currentRepo, repoFromEnv } from '../lib/github.mjs';
 import { loadConfig, repoRoot } from '../lib/config.mjs';
-import { deriveStatus, isValidSessionId, loadIssueFacts, parseFooter } from '../lib/issue-model.mjs';
+import { DEFAULT_BASE, deriveStatus, footerRefusal, isValidSessionId, loadIssueFacts, normalizeIssueBody, parseFooter } from '../lib/issue-model.mjs';
 import { hasMarker, parseSections, parseStateSection, removeMarker } from '../lib/markdown.mjs';
 import { isTrustedAuthor, sameLogin, untrustedBlock } from '../lib/trust.mjs';
 import './token.mjs'; // exits on an unsupported Node before the script runs
@@ -44,7 +45,7 @@ function issueSection({ facts }, config) {
 
 function epicSection({ epic }, config) {
   if (!epic) return section('Epic');
-  const { byName } = parseSections(epic.body);
+  const { byName } = parseSections(normalizeIssueBody('Epic', epic.body));
   const parts = ['Goal', 'Decisions'].map((name) => `## ${name}\n${byName[name]?.trim() ?? '(missing)'}`);
   return section('Epic', textBlock(`Epic #${epic.number} ${epic.title}\n\n${parts.join('\n\n')}`, { login: epic.author, kind: 'issue' }, config));
 }
@@ -69,12 +70,21 @@ function journalSection({ comments }, config) {
   return section('Journal', ...entries.map((comment) => textBlock(removeMarker(comment.body, 'checkpoint').trim(), { login: comment.user.login, kind: 'comment' }, config)));
 }
 
+function diffGuidance(base) {
+  if (base !== DEFAULT_BASE && !/^epic\/\d+$/.test(base)) {
+    return plain(`PR base ${base} is unexpected; stop and ask before updating`);
+  }
+  return plain(`Update from the base with git merge origin/${base}; never rebase`);
+}
+
 function diffSection({ pull, files }, config) {
-  if (!pull) return noPullRequest('Diff against main');
+  if (!pull) return noPullRequest('Diff');
+  const base = oneLine(pull.base.ref);
   const added = files.reduce((sum, file) => sum + file.additions, 0);
   const deleted = files.reduce((sum, file) => sum + file.deletions, 0);
   const rows = files.map((file) => `${file.filename} +${file.additions} -${file.deletions}`);
-  return section('Diff against main', textBlock([`${files.length} files, +${added} -${deleted}`, ...rows].join('\n'), { login: pull.user?.login, kind: 'pull-request' }, config));
+  const summary = textBlock([`${files.length} files, +${added} -${deleted}`, ...rows].join('\n'), { login: pull.user?.login, kind: 'pull-request' }, config);
+  return section(`Diff against ${base}`, diffGuidance(base), summary);
 }
 
 function ciSection({ checks }) {
@@ -217,20 +227,21 @@ async function loadPullData(client, repoRef, pull) {
 /**
  * @param {import('../lib/github.mjs').GitHubClient} client
  * @param {{ owner: string, repo: string, number: number, session: string|null }} target
- * @param {{ config: object, now?: Date }} context
+ * @param {{ config: object, now?: Date, adoption?: import('../lib/adoption.mjs').Adoption }} context
  * @returns {Promise<{ exitCode: number, result: object }>}   exit 3 when the PR footer names another session
  */
-export async function resume(client, { owner, repo, number, session }, { config, now = new Date() }) {
+export async function resume(client, { owner, repo, number, session }, { config, now = new Date(), adoption = UNADOPTED }) {
   if (config.limits.resumeLines < MIN_RESUME_LINES) {
     throw new GitHubError(`limits.resumeLines is ${config.limits.resumeLines}, below the ${MIN_RESUME_LINES} lines the briefing format needs`);
   }
   const repoRef = { owner, repo };
-  const facts = await loadIssueFacts(client, { ...repoRef, number }, { config });
+  const facts = await loadIssueFacts(client, { ...repoRef, number }, { config, adoption });
   const pullPath = facts.pr ? apiPath(`${REPO_PATH}/pulls/{number}`, { ...repoRef, number: facts.pr.number }) : null;
   const pull = pullPath ? (await client.request('GET', pullPath)).data : null;
   const heldBy = parseFooter(pull?.body)?.session ?? null;
   if (session !== null && pull && heldBy === null) {
-    return { exitCode: EXIT_ERROR, result: { ok: false, reason: `PR #${pull.number} has no Agent footer, so session ${session} cannot be checked`, number, session: null } };
+    const reason = `${footerRefusal(pull.body, pull.number)}; so session ${session} cannot be checked`;
+    return { exitCode: EXIT_ERROR, result: { ok: false, reason, number, session: null } };
   }
   if (session !== null && heldBy !== null && heldBy !== session) {
     return { exitCode: EXIT_OTHER_SESSION, result: { ok: false, reason: `PR #${pull.number} footer names session ${heldBy}, not ${session}`, number, session: heldBy } };
@@ -256,7 +267,7 @@ function parseCliArguments(argv, env) {
 function report({ exitCode, result }, json) {
   if (json) process.stdout.write(`${JSON.stringify(result)}\n`);
   else if (result.ok) process.stdout.write(`${result.briefing}\n`);
-  else console.error(result.reason);
+  if (!result.ok) console.error(result.reason);
   return exitCode;
 }
 
@@ -264,7 +275,8 @@ async function main(argv) {
   const { number, session, json } = parseCliArguments(argv, process.env);
   const config = await loadConfig({ root: repoRoot(import.meta.url) });
   const repoRef = process.env.GITHUB_REPOSITORY ? repoFromEnv(process.env) : await currentRepo();
-  const outcome = await resume(createClient({ env: process.env }), { ...repoRef, number, session }, { config });
+  const client = createClient({ env: process.env });
+  const outcome = await resume(client, { ...repoRef, number, session }, { config, adoption: await loadAdoption(client, repoRef) });
   return report(outcome, json);
 }
 

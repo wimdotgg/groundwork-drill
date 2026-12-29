@@ -1,0 +1,58 @@
+{
+  "prUrl": "https://github.com/wimdotgg/groundwork/pull/7",
+  "headSha": "6017cf795003aa9e9ad831adc5f0bb4fa71930f7",
+  "pr": { "number": 7, "author": "wimdotgg-agent[bot]", "headSha": "6017cf795003aa9e9ad831adc5f0bb4fa71930f7" },
+  "needed": [
+    { "kind": "protected", "item": ".github/workflows/ci.yml" },
+    { "kind": "adoption", "item": "#12" },
+    { "kind": "major-update", "item": "actions/checkout" },
+    { "kind": "size", "item": "450/2" },
+    { "kind": "integrity", "item": "scripts/a.test.mjs" }
+  ],
+  "approval": { "author": "wianvdm", "state": "APPROVED", "commitId": "6017cf795003aa9e9ad831adc5f0bb4fa71930f7", "submittedAt": "2026-12-25T10:00:00Z", "givenFor": ["6017cf795003aa9e9ad831adc5f0bb4fa71930f7"] },
+  "approvalCases": [
+    { "description": "owner approval of the head passes", "reviews": [{}] },
+    { "description": "a later comment keeps the approval", "reviews": [{}, { "state": "COMMENTED", "submittedAt": "2026-12-25T11:00:00Z" }] },
+    { "description": "an approval after requested changes passes, whatever the list order", "reviews": [{ "submittedAt": "2026-12-25T11:00:00Z" }, { "state": "CHANGES_REQUESTED" }] },
+    { "description": "no review fails", "reviews": [], "why": "No approval by the owner" },
+    { "description": "an agent approval fails", "reviews": [{ "author": "wimdotgg-agent[bot]" }], "why": "No approval by the owner" },
+    { "description": "another account's approval fails", "reviews": [{ "author": "somebody" }], "why": "No approval by the owner" },
+    { "description": "an approval of an earlier head fails", "reviews": [{ "commitId": "763238b95b40aad083e43f7d9ad00c2e8faecd52", "givenFor": ["763238b95b40aad083e43f7d9ad00c2e8faecd52"] }], "why": "Only a clean base update keeps" },
+    { "description": "an approval of an unknown commit fails", "reviews": [{ "commitId": null, "givenFor": null }], "why": "could not be read from the branch activity" },
+    { "description": "later requested changes void the approval", "reviews": [{}, { "state": "CHANGES_REQUESTED", "submittedAt": "2026-12-25T11:00:00Z" }], "why": "CHANGES_REQUESTED" },
+    { "description": "requested changes tied with an approval fail, approval first", "reviews": [{}, { "state": "CHANGES_REQUESTED" }], "why": "CHANGES_REQUESTED" },
+    { "description": "requested changes tied with an approval fail, approval last", "reviews": [{ "state": "CHANGES_REQUESTED" }, {}], "why": "CHANGES_REQUESTED" },
+    { "description": "an approval of an earlier head tied with one of the head fails", "reviews": [{ "commitId": "763238b95b40aad083e43f7d9ad00c2e8faecd52", "givenFor": ["763238b95b40aad083e43f7d9ad00c2e8faecd52"] }, {}], "why": "not the current head" },
+    { "description": "a dismissed approval fails", "reviews": [{}, { "state": "DISMISSED", "submittedAt": "2026-12-25T11:00:00Z" }], "why": "DISMISSED" },
+    { "description": "an unreadable review time fails", "reviews": [{}, { "state": "CHANGES_REQUESTED", "submittedAt": null }], "why": "could not be read" },
+    { "description": "a pending review does not decide, with or without a time", "reviews": [{}, { "state": "PENDING", "submittedAt": null }, { "state": "PENDING", "submittedAt": "2026-12-25T11:00:00Z" }] },
+    { "description": "a state with a newline is quoted", "reviews": [{ "state": "CHANGES\nREQUESTED" }], "why": "`CHANGES REQUESTED`" },
+    { "description": "a self-approval by an owner author fails", "reviews": [{}], "pr": { "author": "wianvdm" }, "why": "self-approval" },
+    { "description": "one login for owner and agent fails", "reviews": [{}], "agent": "wianvdm", "why": "same login" }
+  ],
+  "drillPull57": {
+    "submittedAt": "2026-12-26T07:16:23Z", "hiddenEdit": ["push", "ffffffffffffffffffffffffffffffffffffffff", "2026-12-26T07:55:00Z"],
+    "activity": [
+      ["pr_merge","4742e1cd00000000000000000000000000000000","2026-12-26T07:47:04Z"], ["push","682f332c639a0432ab33adc493d25c9d1ab0b750","2026-12-26T07:36:34Z"], ["push","be9831932525f7417b5356c836ff3aaf278f0b2e","2026-12-25T21:41:34Z"],
+      ["push","b111829312b58034438009a28988b1a0ea9ba239","2026-12-25T19:18:04Z"], ["branch_creation","4781c34dce8745e931d541c59598c01ce19c99a6","2026-12-25T16:48:34Z"]
+    ]
+  },
+  "viewCases": [
+    {"description":"a clean update that moved commit_id keeps the approval","head":"b","commitId":"b","activity":[["push","b","07:36:34"],["push","a","05:00:00"]],"givenFor":["a"],"cleanFrom":["a"]},
+    {"description":"a moved commit_id on a head that is no clean update is refused","head":"c","commitId":"c","activity":[["push","c","07:36:34"],["push","a","05:00:00"]],"givenFor":["a"],"cleanFrom":[],"why":"Only a clean base update"},
+    {"description":"a clean update pushed in the second of the approval counts as later and keeps it","head":"b","commitId":"b","activity":[["push","b","07:16:23"],["push","a","05:00:00"]],"givenFor":["b","a"],"cleanFrom":["a"]},
+    {"description":"another push in the second of the approval holds the head before it and is refused","head":"c","commitId":"c","activity":[["push","c","07:16:23"],["push","a","05:00:00"]],"givenFor":["c","a"],"cleanFrom":[],"why":"Only a clean base update"},
+    {"description":"a moved commit_id within 15 minutes of a push holds the replaced head too","head":"c","commitId":"c","activity":[["push","c","07:36:34"],["push","b","07:10:00"],["push","a","05:00:00"]],"givenFor":["b","a"],"cleanFrom":["b"],"why":"had `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` in view"},
+    {"description":"every head in view reached by clean updates counts","head":"c","commitId":"c","activity":[["push","c","07:36:34"],["push","b","07:10:00"],["push","a","05:00:00"]],"givenFor":["b","a"],"cleanFrom":["b","a"]},
+    {"description":"a force push is refused","head":"c","commitId":"c","activity":[["force_push","c","07:36:34"],["push","a","05:00:00"]],"givenFor":["a"],"cleanFrom":[],"why":"Only a clean base update"},
+    {"description":"a push back to the approved commit counts, and a deletion puts no commit on the branch","head":"a","commitId":"a","activity":[["force_push","a","07:50:00"],["branch_deletion","0","07:40:00"],["force_push","c","07:36:34"],["push","a","05:00:00"]],"givenFor":["a"],"cleanFrom":[]},
+    {"description":"a push back to an earlier commit that the owner did not have in view is refused","head":"d","commitId":"d","activity":[["force_push","d","07:36:34"],["push","a","05:00:00"],["push","d","04:00:00"]],"givenFor":["a","d"],"cleanFrom":[],"why":"Only a clean base update"},
+    {"description":"an activity type that Gate does not know counts as an arrival","head":"c","commitId":"c","activity":[["teleport","c","07:36:34"],["push","a","05:00:00"]],"givenFor":["a"],"cleanFrom":[],"why":"Only a clean base update"},
+    {"description":"an approval from before a base change never counts","head":"b","commitId":"b","activity":[["push","b","07:36:34"],["push","a","05:00:00"]],"givenFor":["a"],"cleanFrom":["a"],"baseChangedAt":"2026-12-26T07:20:00Z","why":"before the base of this PR changed"},
+    {"description":"activity that does not reach back to the approval is refused","head":"b","commitId":"b","activity":[["push","b","07:36:34"]],"givenFor":null,"cleanFrom":["a"],"why":"could not be read from the branch activity"},
+    {"description":"a commit that never arrived is refused","head":"a","commitId":"d","activity":[["push","a","05:00:00"]],"givenFor":null,"cleanFrom":[],"why":"could not be read from the branch activity"},
+    {"description":"a listing whose newest entry is not the head is refused","head":"c","commitId":"c","activity":[["push","a","05:00:00"]],"givenFor":null,"cleanFrom":["a"],"why":"could not be read from the branch activity"},
+    {"description":"unread activity is refused","head":"a","commitId":"a","activity":null,"givenFor":null,"cleanFrom":[],"why":"could not be read from the branch activity"},
+    {"description":"clean updates that were not computed are refused","head":"b","commitId":"b","activity":[["push","b","07:36:34"],["push","a","05:00:00"]],"givenFor":["a"],"cleanFrom":null,"why":"could not be computed"}
+  ]
+}

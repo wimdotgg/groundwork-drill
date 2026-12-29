@@ -1,3 +1,4 @@
+import { withoutGroundworkOnlyKeys } from '../lib/config.mjs';
 import { SettingsError } from '../lib/settings.mjs';
 
 /** @typedef {{ path: string, mode: string, sha: string }} ReleaseEntry */
@@ -87,15 +88,25 @@ function requireContent(contents, path) {
   return text;
 }
 
-// The project's CODEOWNERS owner is the one its own config.json names, so `check` finds them equal.
-function configuredOwner(contents) {
-  let owner;
+function releaseConfig(contents) {
+  const text = requireContent(contents, CONFIG_PATH);
   try {
-    owner = JSON.parse(requireContent(contents, CONFIG_PATH)).accounts?.owner;
-  } catch (error) {
-    if (error instanceof SettingsError) throw error;
+    return JSON.parse(text);
+  } catch {
     throw new SettingsError(`${CONFIG_PATH} is not valid JSON`, CONFIG_PATH);
   }
+}
+
+function projectConfigEntry(entry, contents) {
+  const config = releaseConfig(contents);
+  const kept = withoutGroundworkOnlyKeys(config);
+  if (Object.keys(kept).length === Object.keys(config).length) return entry;
+  return { path: entry.path, mode: entry.mode, content: `${JSON.stringify(kept, null, 2)}\n` };
+}
+
+// The project's CODEOWNERS owner is the one its own config.json names, so `check` finds them equal.
+function configuredOwner(contents) {
+  const owner = releaseConfig(contents)?.accounts?.owner;
   if (typeof owner !== 'string' || !LOGIN_PATTERN.test(owner)) {
     throw new SettingsError(`${CONFIG_PATH} needs accounts.owner to be a GitHub login to fill ${CODEOWNERS_PATH}`, CONFIG_PATH);
   }
@@ -149,6 +160,7 @@ function isReplacedByStub(path, stubs, generated) {
 }
 
 function keptEntry(entry, contents, names) {
+  if (entry.path === CONFIG_PATH) return projectConfigEntry(entry, contents);
   if (isUnder(entry.path, SETTINGS_DIR) || !isUnder(entry.path, '.github/')) return entry;
   const original = requireContent(contents, entry.path);
   const filled = fillPlaceholders(rewriteReusableReferences(original, names), entry.path, names);

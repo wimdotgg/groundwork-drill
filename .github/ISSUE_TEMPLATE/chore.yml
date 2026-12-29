@@ -13,9 +13,9 @@ body:
     id: serves
     attributes:
       label: Serves
-      description: "Epic criteria advanced, e.g. E2."
+      description: "Standalone task from a trusted author, no parent: leave this empty. Child task: name only E ids that exist in its nearest Epic, e.g. E1 E2; an empty or unknown id fails readiness."
     validations:
-      required: true
+      required: false
   - type: textarea
     id: scope
     attributes:
