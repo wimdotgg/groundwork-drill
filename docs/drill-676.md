@@ -5,6 +5,7 @@ A trial for [wimdotgg/groundwork#676](https://github.com/wimdotgg/groundwork/iss
 | Question | Run | Result |
 |---|---|---|
 | Does Gate post on a new head? | [gate 52818955959](https://github.com/wimdotgg/groundwork-drill/actions/runs/52818955959) | Yes, on PR 219: the check and the comment by `wimdotgg-release` |
+| Does Gate pass a PR that is in order? | [gate 52821041197](https://github.com/wimdotgg/groundwork-drill/actions/runs/52821041197) | Yes, on PR 219 at head ea8f5d20 |
 | Does the full sweep run? | [gate-sweep 52818686262](https://github.com/wimdotgg/groundwork-drill/actions/runs/52818686262) | Green; `drift` got its key |
 | Does the sweep post? | [gate-sweep 52819356055](https://github.com/wimdotgg/groundwork-drill/actions/runs/52819356055) | Yes, on PR 219, with the key passed to the called workflow |
 | Does the release job get its key? | [release-please 52818593638](https://github.com/wimdotgg/groundwork-drill/actions/runs/52818593638) | Yes, from `release` |
