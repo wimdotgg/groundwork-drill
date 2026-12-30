@@ -89,7 +89,7 @@ test('only post names the keeper key or an environment, and its token writes onl
   for (const name of ['mode', 'judge']) assert.doesNotMatch(job(name), /KEEPER_APP_KEY|secrets|environment:/);
   assert.equal(count(GATE, 'secrets'), 1);
   assert.equal(count(GATE, 'environment:'), 1);
-  assert.match(job('post'), /^ {4}environment: main$/m);
+  assert.match(job('post'), /^ {4}environment: \{name: main, deployment: false\}$/m);
   assert.deepEqual(entries(stepsOf('post').find((step) => step.includes(APP_TOKEN)), '        with:'), [
     'client-id: Iv23liaJleQs0W1ikljd', 'private-key: ${{ secrets.KEEPER_APP_KEY }}',
     'permission-checks: write', 'permission-pull-requests: write',

@@ -18,7 +18,7 @@ jobs:
       vars.GROUNDWORK_READY == 'true' &&
       vars.GATE_MODE == 'active' &&
       (github.event_name == 'schedule' || github.ref_name == github.event.repository.default_branch)
-    environment: main
+    environment: {name: main, deployment: false}
     permissions: {}
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -37,7 +37,7 @@ jobs:
   release:
     needs: lane
     if: needs.lane.outputs.release == 'true'
-    environment: release
+    environment: {name: release, deployment: false}
     # Not the group `release-please`: a waiting job here would cancel a release run queued there.
     concurrency:
       group: release-sweep

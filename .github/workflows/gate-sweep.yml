@@ -51,7 +51,7 @@ jobs:
     if: needs.plan.outputs.mode != '' && github.event_name != 'workflow_run'
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    environment: main
+    environment: {name: main, deployment: false}
     permissions:
       contents: read
       issues: write
@@ -113,7 +113,7 @@ jobs:
     if: always() && needs.plan.outputs.mode != ''
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    environment: main
+    environment: {name: main, deployment: false}
     permissions:
       actions: read
       checks: read
@@ -144,7 +144,7 @@ jobs:
     if: needs.plan.outputs.mode == 'active' && needs.choose.outputs.steps != '' && !cancelled()
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    environment: main
+    environment: {name: main, deployment: false}
     # Each of the two groups runs one sweep at a time, so at most one act waits here and none is pushed out.
     concurrency:
       group: gate-sweep-act
