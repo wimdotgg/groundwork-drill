@@ -70,7 +70,7 @@ jobs:
       contains(fromJSON('["pull_request","pull_request_review","merge_group"]'), github.event.workflow_run.event)
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    environment: main
+    environment: {name: main, deployment: false}
     permissions:
       contents: read
     steps:

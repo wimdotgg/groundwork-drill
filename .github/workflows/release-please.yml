@@ -46,7 +46,9 @@ jobs:
       cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    environment: release
+    environment:
+      name: release
+      deployment: false
     permissions:
       contents: read
     steps:

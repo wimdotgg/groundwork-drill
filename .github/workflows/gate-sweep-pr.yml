@@ -44,7 +44,7 @@ jobs:
     if: always() && needs.judge.outputs.verdict != 'none'
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    environment: main
+    environment: {name: main, deployment: false}
     permissions:
       contents: read
     steps:

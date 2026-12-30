@@ -578,9 +578,9 @@ test('#406: release-sweep.yml keeps its triggers, conditions, environments and r
   assert.equal(top, "name: release-sweep\n\non:\n  schedule:\n    - cron: '47 * * * *'\n  workflow_dispatch:\n  workflow_run: # zizmor: ignore[dangerous-triggers] only a start: runs the default branch, checks nothing out and reads nothing of that run\n    workflows: [gate, release-please]\n    types: [completed]\n\npermissions: {}\n\njobs:\n");
   for (const name of ['gate', 'release-please']) assert.ok(workflowText(`.github/workflows/${name}.yml`).startsWith(`name: ${name}\n`), name);
   const condition = "vars.GROUNDWORK_READY == 'true' &&\n      vars.GATE_MODE == 'active' &&\n      (github.event_name == 'schedule' || github.ref_name == github.event.repository.default_branch)";
-  assert.ok(lane.startsWith(`    if: >-\n      ${condition}\n    environment: main\n    permissions: {}\n`), lane);
+  assert.ok(lane.startsWith(`    if: >-\n      ${condition}\n    environment: {name: main, deployment: false}\n    permissions: {}\n`), lane);
   assert.match(lane, /^ {6}release: \$\{\{ steps\.lanes\.outputs\.release \}\}$/m);
-  assert.ok(release.startsWith(`    needs: lane\n    if: needs.lane.outputs.release == 'true'\n    environment: release\n    concurrency:\n      group: release-sweep\n      cancel-in-progress: false\n    permissions:\n      actions: read\n      checks: read\n      contents: read\n    runs-on:`), release);
+  assert.ok(release.startsWith(`    needs: lane\n    if: needs.lane.outputs.release == 'true'\n    environment: {name: release, deployment: false}\n    concurrency:\n      group: release-sweep\n      cancel-in-progress: false\n    permissions:\n      actions: read\n      checks: read\n      contents: read\n    runs-on:`), release);
   assert.deepEqual(text.match(/permission-.*/g), ['permission-contents: write', 'permission-pull-requests: write']);
   const pin = /uses: actions\/create-github-app-token@.*/;
   assert.equal(pin.exec(text)[0], pin.exec(workflowText('.github/workflows/release-please.yml'))[0]);
